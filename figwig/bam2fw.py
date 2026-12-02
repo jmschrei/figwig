@@ -19,6 +19,7 @@ import argparse
 import collections
 import importlib.util
 import os
+import sys
 
 import numpy
 
@@ -394,6 +395,7 @@ def _cells_main(args, prog, cores, chrom_sizes):
 	cell."""
 
 	from ._cells import _read_cells
+	from .bam2bw import _left_out
 
 	try:
 		_check_cell_arguments(args)
@@ -408,14 +410,15 @@ def _cells_main(args, prog, cores, chrom_sizes):
 	files, barcodes_per_file, dropped = [], [], collections.defaultdict(int)
 	for idx, filename in enumerate(args.filename):
 		try:
-			counts, barcodes, missing, file_dropped, skipped = _read_cells(filename,
-				args, chrom_sizes, field, listed, cores, idx, args.tile)
-			if len(barcodes) == 0 and len(missing) > 0:
-				raise ValueError(("no fragment of {} is on a chromosome of {}; the "
-					"file's chromosomes include {}.").format(filename, args.sizes,
-					", ".join(repr(name) for name in missing[:3])))
+			counts, barcodes, missing, file_dropped, skipped, lines = _read_cells(
+				filename, args, chrom_sizes, field, listed, cores, idx, args.tile)
+			message, refuse = _left_out(filename, args.sizes, chrom_sizes, lines)
+			if refuse:
+				raise ValueError(message)
 		except (ValueError, TypeError, OSError) as e:
 			raise _exit(prog, e)
+		if message is not None:
+			print("{}: warning: {}".format(prog, message), file=sys.stderr)
 
 		if args.verbose:
 			for chrom in missing:
@@ -480,6 +483,23 @@ def _cells_main(args, prog, cores, chrom_sizes):
 				offset += len(barcodes)
 	except (ValueError, TypeError, OSError) as e:
 		raise _exit(prog, e)
+
+
+def _report_left_out(args, prog, chrom_sizes, lines):
+	"""Say, on stderr, how many lines of each BED/tsv file are on chromosomes
+	not in the sizes, given `lines` per file as read_files gives them, and
+	refuse a file when the sizes name its chromosomes the other way or none of
+	its lines is kept (see bam2bw._left_out), as _check_bam_headers refuses a
+	BAM of other names."""
+
+	from .bam2bw import _left_out
+
+	for filename, file_lines in zip(args.filename, lines):
+		message, refuse = _left_out(filename, args.sizes, chrom_sizes, file_lines)
+		if refuse:
+			raise _exit(prog, ValueError(message))
+		if message is not None:
+			print("{}: warning: {}".format(prog, message), file=sys.stderr)
 
 
 def _check_bam_headers(filenames, chrom_sizes):
@@ -582,11 +602,12 @@ def main(argv=None, prog='figwig bam2fw'):
 	# pysam raises for a file that is not a BAM, or is cut short, as the
 	# scanners do for a bad fragments file: a message, not a traceback.
 	try:
-		reads = read_files(args, chrom_sizes, cores)
+		reads, lines = read_files(args, chrom_sizes, cores)
 	except (ValueError, TypeError, OSError) as e:
 		raise _exit(prog, e)
 	if args.verbose:
 		print("\n" * len(args.filename))
+	_report_left_out(args, prog, chrom_sizes, lines)
 
 	files, discarded = _trim_counts(reads, chrom_sizes, args.unstranded,
 		args.coverage)
