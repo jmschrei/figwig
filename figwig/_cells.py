@@ -47,6 +47,7 @@ from .bam2bw import _NotBlockGzip
 from .bam2bw import _bgzf_units
 from .bam2bw import _inflate_engine
 from .bam2bw import _jit
+from .bam2bw import _tally
 from .bam2bw import _text_units
 from .bam2bw import _tqdm
 
@@ -59,9 +60,9 @@ _BGZF_EOF = (b'\x1f\x8b\x08\x04\x00\x00\x00\x00\x00\xff\x06\x00BC\x02\x00'
 
 
 def _scan_cells(buf, n, i, n_lines, keys, n_keys, table_hash, table_name,
-	name_data, name_offsets, name_slots, cell_hash, cell_name, cell_data,
-	cell_offsets, cell_slots, field, cell_bits, tile_bits, sizes, dropped,
-	skipped, keep_all, mode, pos_shift, neg_shift):
+	name_data, name_offsets, name_slots, name_counts, cell_hash, cell_name,
+	cell_data, cell_offsets, cell_slots, field, cell_bits, tile_bits, sizes,
+	dropped, skipped, keep_all, mode, pos_shift, neg_shift):
 	"""Scan the lines of buf[i:n], which ends at a newline or at the end of
 	the file, appending one key per recorded end of each fragment whose
 	barcode, in column `field` (from 0), has a cell number in the barcode
@@ -79,7 +80,9 @@ def _scan_cells(buf, n, i, n_lines, keys, n_keys, table_hash, table_name,
 
 	mode is 0 to record the start, 1 to record end - 1, and 2 to record both.
 	An end that falls outside its chromosome is counted in dropped[slot]; a
-	fragment of a barcode whose cell number is -1 is counted in skipped[0].
+	fragment of a barcode whose cell number is -1 is counted in skipped[0];
+	each line that names a chromosome is counted in name_counts at the
+	name's entry, whether or not the chromosome is in the sizes.
 	"""
 
 	mask = table_hash.shape[0] - 1
@@ -88,6 +91,7 @@ def _scan_cells(buf, n, i, n_lines, keys, n_keys, table_hash, table_name,
 	prev_a = 0
 	prev_b = -1
 	prev_slot = -1
+	prev_found = -1
 	cell_a = 0
 	cell_b = -1
 	cell_prev = -1
@@ -176,6 +180,7 @@ def _scan_cells(buf, n, i, n_lines, keys, n_keys, table_hash, table_name,
 
 		if same:
 			slot = prev_slot
+			entry = prev_found
 		else:
 			h = _FNV_OFFSET
 			for k in range(a0, b0):
@@ -210,8 +215,13 @@ def _scan_cells(buf, n, i, n_lines, keys, n_keys, table_hash, table_name,
 			prev_a = a0
 			prev_b = b0
 			prev_slot = slot
+			prev_found = found
+			entry = found
 
+		# Counted once the line can no longer be handed back to resume from,
+		# as a new barcode hands it back.
 		if slot < 0:
+			name_counts[entry] += 1
 			i = next_i
 			n_lines += 1
 			continue
@@ -264,6 +274,7 @@ def _scan_cells(buf, n, i, n_lines, keys, n_keys, table_hash, table_name,
 			cell_b = b3
 			cell_prev = cell
 
+		name_counts[entry] += 1
 		if cell < 0:
 			skipped[0] += 1
 			i = next_i
@@ -381,7 +392,7 @@ class _Barcodes(_NameTable):
 	def copy(self):
 		other = _Barcodes.__new__(_Barcodes)
 		for attr in ('table_hash', 'table_name', 'name_data', 'name_offsets',
-			'name_slots'):
+			'name_slots', 'name_counts'):
 			setattr(other, attr, getattr(self, attr).copy())
 
 		other.names = None
@@ -417,6 +428,9 @@ class _CellScan:
 		self.dropped = numpy.zeros(len(chroms), dtype=numpy.int64)
 		self.skipped = numpy.zeros(1, dtype=numpy.int64)
 		self.missing = []
+		# The name tables scanned with, for their line counts: this one, or
+		# each thread's copy of it.
+		self.tables = []
 		self.scan = _cell_scanner()
 
 	def scan_lines(self, buf, i, end, keys, n_keys, table, cells, missing,
@@ -433,11 +447,11 @@ class _CellScan:
 		while True:
 			status, i, n_lines, n_keys, a, b = self.scan(buf, end, i, n_lines,
 				keys, n_keys, table.table_hash, table.table_name, table.name_data,
-				table.name_offsets, table.name_slots, cells.table_hash,
-				cells.table_name, cells.name_data, cells.name_offsets,
-				cells.name_slots, self.field, self.cell_bits, self.tile_bits,
-				self.sizes, dropped, skipped, self.keep_all, self.mode,
-				args.pos_shift, args.neg_shift)
+				table.name_offsets, table.name_slots, table.name_counts,
+				cells.table_hash, cells.table_name, cells.name_data,
+				cells.name_offsets, cells.name_slots, self.field, self.cell_bits,
+				self.tile_bits, self.sizes, dropped, skipped, self.keep_all,
+				self.mode, args.pos_shift, args.neg_shift)
 
 			if status == 0:
 				return keys, n_keys, n_lines
@@ -535,6 +549,7 @@ def _scan_file_units(state, compressed, bar, threads):
 		table = getattr(local, 'table', None)
 		if table is None:
 			table = local.table = state.table.copy()
+			state.tables.append(table)
 		if cells is None:
 			# Listed barcodes: one table, read by every thread and added to
 			# by none.
@@ -561,6 +576,7 @@ def _scan_file_units(state, compressed, bar, threads):
 	parts = []
 	carry = bytearray()
 	carry_table = state.table.copy()
+	state.tables.append(carry_table)
 
 	def scan_carry():
 		keys = numpy.empty(16, dtype=numpy.int64)
@@ -628,6 +644,7 @@ def _scan_file_stream(state, compressed, bar):
 
 	keys = numpy.empty(1 << 22, dtype=numpy.int64)
 	n_keys = 0
+	state.tables.append(state.table)
 	with handle:
 		pending = bytearray()
 		while True:
@@ -814,6 +831,11 @@ def _read_cells(filename, args, chrom_sizes, field, barcodes, threads, idx=0,
 
 	skipped: int
 		Fragments of barcodes not in `barcodes`.
+
+	lines: tuple
+		(total, missing): the lines that name a chromosome, and a dict from
+		each chromosome not in `chrom_sizes` to its lines (see
+		bam2bw._left_out).
 	"""
 
 	chroms = [chrom for chrom, _ in chrom_sizes]
@@ -855,6 +877,7 @@ def _read_cells(filename, args, chrom_sizes, field, barcodes, threads, idx=0,
 				parts, presorted = _scan_file_units(state, compressed, bar, threads)
 			except _NotBlockGzip:
 				bar.reset()
+				state.tables = []
 		if parts is None:
 			parts, presorted = _scan_file_stream(state, compressed, bar)
 	except (EOFError, IsalError, zlib.error) as e:
@@ -875,4 +898,5 @@ def _read_cells(filename, args, chrom_sizes, field, barcodes, threads, idx=0,
 
 	dropped = {chroms[slot]: int(state.dropped[slot]) for slot in
 		numpy.flatnonzero(state.dropped)}
-	return counts, list(barcodes), state.missing, dropped, int(state.skipped[0])
+	return (counts, list(barcodes), state.missing, dropped,
+		int(state.skipped[0]), _tally(state.tables))
