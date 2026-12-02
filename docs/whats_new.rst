@@ -6,6 +6,20 @@ Release History
 ===============
 
 
+Version 0.3.3 (unreleased)
+==========================
+
+The files every command writes are the same to the byte as 0.3.2's. ``figwig bam2fw`` now refuses some BED/tsv inputs it used to convert almost empty, and every BED/tsv conversion reports on stderr the lines it leaves out.
+
+Converters and commands
+-----------------------
+
+	- ``figwig bam2bw`` and ``figwig bam2fw`` report on stderr how many lines of a BED/tsv file are on chromosomes the sizes do not list, and which chromosomes have the most of them. Before, only ``-v`` listed their names, and the commands ended as if they had worked. A 10x fragments file of 10.9 million fragments, converted with the sizes of Ensembl's FASTA index (``1`` where the file has ``chr1``), kept the 2,595 fragments on the GenBank contigs both name alike and exited 0. With UCSC's sizes, the 35 cells whose only fragments are on such contigs were left out without a word.
+
+	- ``figwig bam2fw`` refuses a BED/tsv file when the sizes name its chromosomes the other way (``1`` against ``chr1``, ``MT`` against ``chrM``), or when none of its lines is kept, as it refuses a BAM whose header shares no chromosome with the sizes. The second rule also covers ``--barcode-column``, where it replaces the message ``no fragment of X is on a chromosome of SIZES``. ``figwig bam2bw`` warns and goes on, as bam2bw 0.5.1 would.
+
+	- The per-line loop that reads BED/tsv files the fast readers decline now closes its file.
+
 Version 0.3.2
 =============
 
