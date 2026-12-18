@@ -21,6 +21,7 @@ import pybigtools
 
 import figwig
 import figwig._isal
+import figwig._cast
 import figwig._kernels
 
 from figwig import BigWigReader
@@ -1800,11 +1801,11 @@ def float16_test_bits():
 	return numpy.concatenate([sampled, near.view(numpy.uint32)])
 
 
-def test_half_bits_matches_numpy():
+def test_half_from_double_matches_numpy():
 	bits = float16_test_bits()
 	values = bits.view(numpy.float32)
-	got = numpy.array([figwig._kernels._half_bits(numpy.uint32(b)) for b in
-		bits.tolist()], dtype=object)
+	got = numpy.array([figwig._cast._half_from_double(float(v)) for v in
+		values.tolist()], dtype=object)
 	half = numpy.array(got[:, 0].tolist(), dtype=numpy.uint16)
 	capped = got[:, 1].astype(bool)
 	rounded = got[:, 2].astype(bool)

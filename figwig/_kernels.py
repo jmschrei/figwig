@@ -15,6 +15,8 @@ import threading
 import numba
 import numpy
 
+from ._cast import _half_from_double
+
 
 # zlib's uncompress() through ctypes, loaded on the first read.
 _ZLIB_UNCOMPRESS = []
@@ -928,41 +930,6 @@ def _check_block(words, begin, end, chrom, base_start, base_end):
 
 
 @numba.njit(nogil=True, cache=True)
-def _half_bits(bits):
-	"""The float16 nearest the float32 whose bits are `bits`, ties to even,
-	as its bits, with whether the float32 was capped and whether it was
-	rounded. A finite value beyond 65504, the largest float16, is capped to
-	+-65504; infinities and NaN are kept, and are neither."""
-
-	sign = numpy.uint16((bits >> 16) & 0x8000)
-	a = bits & 0x7FFFFFFF
-	if a >= 0x7F800000:
-		if a == 0x7F800000:
-			return sign | numpy.uint16(0x7C00), False, False
-		return sign | numpy.uint16(0x7E00 | ((a >> 13) & 0x3FF)), False, False
-	if a > 0x477FE000:
-		return sign | numpy.uint16(0x7BFF), True, False
-
-	e = a >> 23
-	if e >= 113:
-		h = ((e - 112) << 10) | ((a & 0x7FFFFF) >> 13)
-		rest = a & 0x1FFF
-		if rest > 0x1000 or (rest == 0x1000 and (h & 1) == 1):
-			h += 1
-		return sign | numpy.uint16(h), False, rest != 0
-	if e >= 102:
-		m = (a & 0x7FFFFF) | 0x800000
-		shift = 126 - e
-		h = m >> shift
-		rest = m & ((numpy.uint32(1) << shift) - 1)
-		half = numpy.uint32(1) << (shift - 1)
-		if rest > half or (rest == half and (h & 1) == 1):
-			h += 1
-		return sign | numpy.uint16(h), False, rest != 0
-	return sign, False, a != 0
-
-
-@numba.njit(nogil=True, cache=True)
 def _read_windows(words, blocks, windows, out, signal, failed, missing,
 	keep_nan, oob, mode, low, high, low_out, high_out, fill_flags, counts):
 	"""Write the per-base values of bigWig windows into rows of `out`.
@@ -987,8 +954,8 @@ def _read_windows(words, blocks, windows, out, signal, failed, missing,
 	`mode` is how an item's value is stored: 0 as it is, into float32 or
 	float64; 1 into an integer dtype, `high_out` above `high` and `low_out`
 	below `low`, the largest and smallest float64 in its range, and otherwise the
-	nearest integer, ties to even; 2 into float16, as `_half_bits` gives
-	its bits, into `out` viewed as uint16. `missing` and `oob` are given
+	nearest integer, ties to even; 2 into float16, as `_half_from_double`
+	gives its bits, into `out` viewed as uint16. `missing` and `oob` are given
 	already stored. In modes 1 and 2 counts[0] and counts[1] are raised by
 	the bases capped and rounded, among them those of `missing` and `oob`,
 	whose capped and rounded flags are rows 0 and 1 of `fill_flags`.
@@ -1110,7 +1077,7 @@ def _read_windows(words, blocks, windows, out, signal, failed, missing,
 									out[row, signal, p] = w
 						else:
 							covered += p1 - p0
-							h, capped, rounded = _half_bits(words[at])
+							h, capped, rounded = _half_from_double(numpy.float64(value))
 							if capped:
 								n_capped += p1 - p0
 							elif rounded:

@@ -10,6 +10,7 @@ import struct
 import zlib
 import subprocess
 import time
+import warnings
 
 import numpy
 import pytest
@@ -30,6 +31,10 @@ from figwig import SparseWindows
 from figwig._figwig_kernels import _check_chunks
 from figwig._figwig_kernels import _encode_tiles
 from figwig._figwig_kernels import _read_tiles
+
+from .test_bigwig import DTYPES
+from .test_bigwig import SPECIAL_VALUES
+from .test_bigwig import assert_same_values
 
 
 CHROM_SIZES = {'chr1': 5000, 'chr2': 3001, 'chrM': 70}
@@ -1266,7 +1271,8 @@ def test_read_tiles_zero_chunk_writes_zeros():
 		dtype=numpy.int64), numpy.zeros(0, dtype=numpy.uint8), 2,
 		numpy.array([1, -1]), numpy.array([-1]), numpy.array([0]),
 		numpy.array([4]), numpy.array([0]), out, False, numpy.zeros((0, 0)), 1,
-		numpy.zeros(0, dtype=numpy.int64), 0)
+		numpy.zeros(0, dtype=numpy.int64), 0, numpy.zeros(4), numpy.zeros(2,
+		dtype=numpy.int32), numpy.zeros((2, 3), dtype=numpy.int64))
 	numpy.testing.assert_array_equal(out[0, 1], 0)
 	numpy.testing.assert_array_equal(out[0, 0], 9)
 
@@ -5470,3 +5476,402 @@ def test_read_absent_zero_held_tracks_and_read_figwig(fw):
 		tracks=[2, 0], absent='zero'), got)
 	with pytest.raises(ValueError, match="'chrX' is not one of the file's"):
 		read_figwig(fw, ['chrX'], [0], 10)
+
+
+###
+# Dtypes
+###
+
+CAST_LENGTH = 4096
+CAST_GROUPS = [['f32', 'twin'], ['f64'], ['i32', 'u32', 'i16', 'u8']]
+CAST_DTYPES = ['float32', 'float64', 'int32', 'uint32', 'int16', 'uint8',
+	'float32']
+CAST_NAMES = ['f32', 'f64', 'i32', 'u32', 'i16', 'u8', 'twin']
+
+
+def cast_values_reference(x, dtype):
+	"""x, float64 values with no NaN, in `dtype` with cast='round', and the
+	values capped and rounded, worked out with Python's integers and round()
+	for an integer type, numpy's float16 for float16 and numpy's float32
+	for float32."""
+
+	dtype = numpy.dtype(dtype)
+	flat = x.ravel().tolist()
+	stored = numpy.empty(len(flat), dtype=dtype)
+	capped = rounded = 0
+	for i, v in enumerate(flat):
+		if dtype.kind in 'iu':
+			info = numpy.iinfo(dtype)
+			if v > info.max:
+				stored[i], capped = info.max, capped + 1
+			elif v < info.min:
+				stored[i], capped = info.min, capped + 1
+			else:
+				stored[i], rounded = round(v), rounded + (round(v) != v)
+		elif dtype.itemsize < 8:
+			top = float(numpy.finfo(dtype).max)
+			if abs(v) > top:
+				stored[i], capped = numpy.copysign(top, v), capped + 1
+			else:
+				stored[i] = v
+				rounded += float(stored[i]) != v
+		else:
+			stored[i] = v
+	return stored.reshape(x.shape), capped, rounded
+
+
+def cast_tracks():
+	"""Seven tracks of CAST_LENGTH bases: float32 values of every special
+	value but NaN and the infinities, scattered, dense and as a run; a
+	float64 track beyond float32's range; int32, uint32, int16 and uint8
+	tracks with values beyond narrower types; and a float32 twin of the
+	first track's positions, so that their group holds matrix chunks."""
+
+	rng = numpy.random.default_rng(3)
+	special = numpy.array([v for v in SPECIAL_VALUES if numpy.isfinite(v)])
+	values = numpy.zeros((7, CAST_LENGTH))
+	at = rng.choice(CAST_LENGTH, 400, replace=False)
+	values[0, at] = rng.choice(special, 400)
+	values[0, 1024:1088] = numpy.resize(special, 64)
+	values[0, 2048:2112] = 2.5
+	values[1, at[:100]] = rng.choice([1e300, -1e300, 1e39, 0.1, 2.5, 1e-300,
+		3.3, 70000.5], 100)
+	values[1, 3000:3064] = rng.normal(0, 1e5, 64)
+	values[2, at[100:200]] = rng.choice([-2 ** 31, 2 ** 31 - 1, -129, 300,
+		70000, 2 ** 24 + 1], 100)
+	values[3, 500:564] = numpy.arange(64) + 4294967000.0
+	values[4, at[200:300]] = rng.choice([-30000, 255, -1, 128], 100)
+	values[5, at[300:]] = rng.choice([1, 200, 255], 100)
+	values[6, at] = rng.choice(special, 400)
+	for i, dtype in enumerate(CAST_DTYPES):
+		values[i] = values[i].astype(dtype).astype(numpy.float64)
+	values[values == 0] = 0.0
+	return values
+
+
+@pytest.fixture(scope='module', params=['positions', 'tracks'])
+def cast_fw(request, tmp_path_factory):
+	values = cast_tracks()
+	path = str(tmp_path_factory.mktemp('cast') / 'cast.fw')
+	tracks = [{'name': n, 'dtype': d} for n, d in zip(CAST_NAMES, CAST_DTYPES)]
+	with warnings.catch_warnings():
+		# The track-order writer keeps float32 tile sums, which overflow for
+		# the float64 track's values beyond float32's range.
+		warnings.simplefilter('ignore', RuntimeWarning)
+		with FigWigWriter(path, {'chr1': CAST_LENGTH}, tracks, tile=64,
+				groups=CAST_GROUPS, order=request.param) as writer:
+			writer.write('chr1', [0], values[None])
+	return path, values
+
+
+# Windows of 200 bases every 23, so that many fall on each chunk and are
+# read through the scratch tile, and two that run past the end.
+CAST_STARTS = numpy.concatenate([numpy.arange(0, CAST_LENGTH - 200, 23),
+	[CAST_LENGTH - 50, CAST_LENGTH - 10]])
+
+
+def cast_truth(values, starts, width):
+	"""The windows' values, NaN past the end."""
+
+	truth = numpy.full((len(starts), values.shape[0], width), numpy.nan)
+	for j, start in enumerate(starts):
+		piece = values[:, start:start + width]
+		truth[j, :, :piece.shape[1]] = piece
+	return truth
+
+
+def cast_expected(truth, dtype, sparse=False):
+	"""What a read of `truth` with cast='round' gives, and its counts: NaN
+	past the end in a float type and 0 in an integer one, or no entry."""
+
+	past = numpy.isnan(truth)
+	expected, capped, rounded = cast_values_reference(numpy.where(past, 0,
+		truth), dtype)
+	if numpy.dtype(dtype).kind == 'f' and not sparse:
+		expected[past] = numpy.nan
+	return expected, capped, rounded
+
+
+def dense_of(entries):
+	"""A SparseWindows as a dense array, 0 where there is no entry."""
+
+	dense = numpy.zeros(entries.shape, dtype=entries.values.dtype)
+	dense[entries.rows, entries.channels, entries.offsets] = entries.values
+	return dense
+
+
+@pytest.mark.parametrize('dtype', DTYPES)
+@pytest.mark.parametrize('scratch', [True, False])
+def test_read_cast_round_matches_reference(cast_fw, dtype, scratch,
+	monkeypatch):
+	"""Every dtype, from every kind of chunk and block, through the scratch
+	tile and straight into the output, dense and as entries."""
+
+	path, values = cast_fw
+	if not scratch:
+		monkeypatch.setattr(figwig.figwig, '_SCRATCH_BYTES', 0)
+	reader = FigWigReader(path)
+	truth = cast_truth(values, CAST_STARTS, 200)
+	expected, capped, rounded = cast_expected(truth, dtype)
+	y, n_capped, n_rounded = reader.read('chr1', CAST_STARTS, 200, dtype=dtype,
+		cast='round', return_counts=True, n_jobs=2)
+	assert_same_values(y, expected)
+	assert (n_capped, n_rounded) == (capped, rounded)
+
+	expected, capped, rounded = cast_expected(truth, dtype, sparse=True)
+	entries, n_capped, n_rounded = reader.read('chr1', CAST_STARTS, 200,
+		dtype=dtype, cast='round', return_counts=True, sparse=True, n_jobs=2)
+	assert entries.values.dtype == numpy.dtype(dtype)
+	assert_same_values(dense_of(entries), expected)
+	assert (n_capped, n_rounded) == (capped, rounded)
+
+
+def test_read_cast_chunk_kinds(cast_fw):
+	"""The position-order file holds every kind of chunk but matrix chunks,
+	which the next test reads, so that the test above reads each."""
+
+	path, _ = cast_fw
+	reader = FigWigReader(path)
+	if reader.order != 'positions':
+		pytest.skip("blocks have one kind")
+	kinds = set()
+	for g in range(len(CAST_GROUPS)):
+		kinds |= {int(k & 7) for k in reader._group_index(g)[0]}
+	assert kinds == {0, 1, 2, 4}
+
+
+@pytest.mark.parametrize('sparse', [False, True])
+def test_read_cast_matrix_chunks(cells, sparse):
+	"""float16 stores every value it reads from matrix chunks."""
+
+	ref, _, paths = cells
+	reader = FigWigReader(paths['positions', 120])
+	assert (reader._group_index(0)[0] & 7 == 3).any()
+	rng = numpy.random.default_rng(32)
+	chroms, starts = random_windows(rng, 60, 200)
+	exact = reader.read(chroms, starts, 200, dtype='float64', sparse=sparse)
+	y, n_capped, n_rounded = reader.read(chroms, starts, 200, dtype='float16',
+		sparse=sparse, return_counts=True)
+	if sparse:
+		exact, y = dense_of(exact), dense_of(y)
+	assert_same_values(y, exact.astype(numpy.float16))
+	assert (n_capped, n_rounded) == (0, 0)
+
+
+@pytest.mark.parametrize('n_jobs', [1, 8])
+def test_read_cast_threads_and_batches(cast_fw, n_jobs, read_batching):
+	path, values = cast_fw
+	reader = FigWigReader(path)
+	expected, capped, rounded = cast_expected(cast_truth(values, CAST_STARTS,
+		200), 'uint8')
+	y, n_capped, n_rounded = reader.read('chr1', CAST_STARTS, 200,
+		dtype='uint8', cast='round', return_counts=True, n_jobs=n_jobs)
+	assert_same_values(y, expected)
+	assert (n_capped, n_rounded) == (capped, rounded)
+
+
+def test_read_cast_track_subsets_and_repeats(cast_fw):
+	"""A track read twice is stored and counted in each of its channels."""
+
+	path, values = cast_fw
+	reader = FigWigReader(path)
+	order = [3, 0, 3, 6]
+	truth = cast_truth(values, CAST_STARTS, 200)[:, order]
+	expected, capped, rounded = cast_expected(truth, 'int16')
+	y, n_capped, n_rounded = reader.read('chr1', CAST_STARTS, 200, tracks=order,
+		dtype='int16', cast='round', return_counts=True)
+	assert_same_values(y, expected)
+	assert (n_capped, n_rounded) == (capped, rounded)
+
+	expected, capped, rounded = cast_expected(truth[:, 1], 'float16')
+	y, n_capped, n_rounded = reader.read('chr1', CAST_STARTS, 200, tracks=0,
+		dtype='float16', cast='round', return_counts=True)
+	assert_same_values(y, expected)
+	assert (n_capped, n_rounded) == (capped, rounded)
+
+
+def test_read_cast_raise_rules(cast_fw):
+	"""cast='raise' keeps figwig's rule: an integer type must hold every
+	track read, and float16 raises for a value beyond its range."""
+
+	path, values = cast_fw
+	reader = FigWigReader(path)
+	with pytest.raises(ValueError, match="cannot be read as uint16; pass "
+			"cast='round'"):
+		reader.read('chr1', [0], 10, tracks='f32', dtype='uint16')
+	with pytest.raises(ValueError, match="which int8 does not hold; pass "
+			"cast='round'"):
+		reader.read('chr1', [0], 10, tracks='i16', dtype='int8')
+	with pytest.raises(ValueError, match="lie beyond \\+-65504"):
+		reader.read('chr1', CAST_STARTS, 200, tracks='i32', dtype='float16')
+
+	# Values that fit read under 'raise' with nothing counted.
+	y, n_capped, n_rounded = reader.read('chr1', CAST_STARTS, 200,
+		tracks=['i16', 'u8'], dtype='int32', return_counts=True)
+	assert_same_values(y, numpy.nan_to_num(cast_truth(values, CAST_STARTS,
+		200)[:, [4, 5]]).astype(numpy.int32))
+	assert (n_capped, n_rounded) == (0, 0)
+
+	# float16 rounds under 'raise' when no value lies beyond its range.
+	expected, _, rounded = cast_expected(cast_truth(values, CAST_STARTS, 200)[
+		:, 5], 'float16')
+	y, n_capped, n_rounded = reader.read('chr1', CAST_STARTS, 200, tracks='u8',
+		dtype='float16', return_counts=True)
+	assert_same_values(y, expected)
+	assert (n_capped, n_rounded) == (0, rounded)
+
+
+def test_read_float32_of_float64_track(cast_fw):
+	"""A float64 track read as float32 rounds as it always has, with values
+	beyond float32's range infinite, and counted when asked; cast='round'
+	caps them."""
+
+	path, values = cast_fw
+	reader = FigWigReader(path)
+	truth = cast_truth(values, CAST_STARTS, 200)[:, 1]
+	with warnings.catch_warnings():
+		warnings.simplefilter('ignore', RuntimeWarning)
+		as_is = truth.astype(numpy.float32)
+	y = reader.read('chr1', CAST_STARTS, 200, tracks='f64', dtype='float32')
+	assert_same_values(y, as_is)
+
+	beyond = numpy.abs(numpy.nan_to_num(truth)) > numpy.finfo(numpy.float32).max
+	assert beyond.any()
+	_, _, rounded = cast_values_reference(numpy.nan_to_num(truth), 'float32')
+	y, n_capped, n_rounded = reader.read('chr1', CAST_STARTS, 200, tracks='f64',
+		dtype='float32', return_counts=True)
+	assert_same_values(y, as_is)
+	assert (n_capped, n_rounded) == (int(beyond.sum()), rounded)
+
+	expected, capped, rounded = cast_expected(truth, 'float32')
+	y, n_capped, n_rounded = reader.read('chr1', CAST_STARTS, 200, tracks='f64',
+		dtype='float32', cast='round', return_counts=True)
+	assert_same_values(y, expected)
+	assert (n_capped, n_rounded) == (capped, rounded)
+
+
+def test_read_cast_nan_into_integer_raises(fw, ref):
+	"""An integer type holds no NaN, so a NaN base raises after the read
+	even with cast='round'; float16 keeps it."""
+
+	reader = FigWigReader(fw)
+	with pytest.raises(ValueError, match="1 values read are NaN, which uint8 "
+			"does not hold"):
+		reader.read('chr1', [700], 100, tracks='signal', dtype='uint8',
+			cast='round')
+	with pytest.raises(ValueError, match="NaN, which int16 does not hold"):
+		reader.read('chr1', [700], 100, tracks='signal', dtype='int16',
+			cast='round', sparse=True)
+	y = reader.read('chr1', [700], 100, tracks='signal', dtype='float16')
+	assert numpy.isnan(y[0, 77]) and numpy.isnan(y).sum() == 1
+	y = reader.read('chr1', [800], 100, tracks='signal', dtype='int8',
+		cast='round')
+	numpy.testing.assert_array_equal(y[0], cast_values_reference(ref['chr1'][2,
+		800:900], 'int8')[0])
+
+
+def test_read_cast_past_the_end(cast_fw):
+	"""Bases past a chromosome's end are NaN in float16 and 0 in an integer
+	type, and are not counted."""
+
+	path, _ = cast_fw
+	reader = FigWigReader(path)
+	y, n_capped, n_rounded = reader.read('chr1', [CAST_LENGTH - 10], 20,
+		tracks='u8', dtype='float16', return_counts=True)
+	assert numpy.isnan(y[0, 10:]).all() and not numpy.isnan(y[0, :10]).any()
+	y = reader.read('chr1', [CAST_LENGTH - 10], 20, tracks='f32', dtype='uint8',
+		cast='round')
+	assert (y[0, 10:] == 0).all()
+
+
+def test_read_cast_into_out(cast_fw):
+	path, values = cast_fw
+	reader = FigWigReader(path)
+	expected, _, _ = cast_expected(cast_truth(values, CAST_STARTS, 200),
+		'float16')
+	out = numpy.full(expected.shape, 7, dtype=numpy.float16)
+	got = reader.read('chr1', CAST_STARTS, 200, out=out, dtype='float16',
+		cast='round')
+	assert got is out
+	assert_same_values(out, expected)
+	with pytest.raises(ValueError, match="out must be"):
+		reader.read('chr1', CAST_STARTS, 200, out=out, dtype='uint16',
+			cast='round')
+
+
+def test_read_cast_absent_and_items(fw, ref):
+	"""absent='zero', channels and items and read_figwig take cast and give
+	the counts of the windows they read."""
+
+	reader = FigWigReader(fw)
+	chroms = ['chr1', 'chrZ', 'chr2']
+	starts = [790, 0, 100]
+	y, n_capped, n_rounded = reader.read(chroms, starts, 50, tracks='signal',
+		dtype='int8', cast='round', return_counts=True, absent='zero')
+	assert y.dtype == numpy.int8 and (y[1] == 0).all()
+	held = numpy.stack([ref['chr1'][2, 790:840], ref['chr2'][2, 100:150]])
+	expected, capped, rounded = cast_values_reference(held, 'int8')
+	numpy.testing.assert_array_equal(y[[0, 2]], expected)
+	assert (n_capped, n_rounded) == (capped, rounded)
+
+	got = read_figwig(fw, chroms, starts, 50, tracks='signal', dtype='int8',
+		cast='round', return_counts=True, absent='zero')
+	assert_same_values(got[0], y)
+	assert got[1:] == (n_capped, n_rounded)
+
+
+def test_read_cast_sums_keep_their_rules(fw):
+	"""Sums per label or bin refuse float16 and ignore cast."""
+
+	reader = FigWigReader(fw)
+	with pytest.raises(ValueError, match="32 or 64 bits"):
+		reader.read('chr1', [0], 64, bins=8, dtype='float16')
+	with pytest.raises(ValueError, match="cannot be read as"):
+		reader.read('chr1', [0], 64, bins=8, tracks='signal', dtype='int64',
+			cast='round')
+	y, n_capped, n_rounded = reader.read('chr1', [0], 64, bins=8,
+		return_counts=True)
+	assert (n_capped, n_rounded) == (0, 0)
+
+
+def test_read_cast_argument_errors(fw):
+	reader = FigWigReader(fw)
+	with pytest.raises(ValueError, match="cast must be 'raise' or 'round'"):
+		reader.read('chr1', [0], 10, cast='clip')
+	with pytest.raises(ValueError, match="bfloat16"):
+		reader.read('chr1', [0], 10, dtype='bfloat16')
+	with pytest.raises(ValueError, match="at most 64 bits"):
+		reader.read('chr1', [0], 10, dtype='complex64')
+
+
+def test_bigwig_and_figwig_read_alike(tmp_path):
+	"""A bigWig and the figwig file of its values give the same values and
+	counts at every dtype, as one switches from one to the other."""
+
+	special = numpy.array([v for v in SPECIAL_VALUES if numpy.isfinite(v) and
+		v != 0], dtype=numpy.float32)
+	rng = numpy.random.default_rng(5)
+	values = numpy.zeros((1, 3000), dtype=numpy.float32)
+	values[0, rng.choice(3000, 500, replace=False)] = rng.choice(special, 500)
+	values[0, 1000:1300] = numpy.resize(special, 300)
+	bw = str(tmp_path / 'v.bw')
+	fw = str(tmp_path / 'v.fw')
+	figwig.write_bigwig(bw, {'chr1': 3000}, 'chr1', [0], values, zooms=0,
+		n_jobs=1)
+	write_figwig(fw, {'chr1': 3000}, [{'name': 'v', 'dtype': 'float32'}],
+		'chr1', [0], values[:, None], tile=64)
+
+	starts = numpy.arange(0, 2800, 37)
+	from figwig import BigWigReader
+	for dtype in DTYPES:
+		a = BigWigReader(bw).read('chr1', starts, 200, dtype=dtype, cast='round',
+			return_counts=True)
+		b = FigWigReader(fw).read('chr1', starts, 200, tracks='v', dtype=dtype,
+			cast='round', return_counts=True)
+		assert_same_values(a[0], b[0])
+		assert a[1:] == b[1:], dtype
+	for dtype in ('uint16', 'int32'):
+		with pytest.raises(ValueError, match="cast='round'"):
+			BigWigReader(bw).read('chr1', starts, 200, dtype=dtype)
+		with pytest.raises(ValueError, match="cast='round'"):
+			FigWigReader(fw).read('chr1', starts, 200, tracks='v', dtype=dtype)
