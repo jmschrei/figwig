@@ -6,6 +6,18 @@ Release History
 ===============
 
 
+Version 0.3.3
+=============
+
+figwig 0.3.3 reads bigWigs and figwig files into any integer type, float16, float32 or float64, storing each value in that type as it is decoded. It is back-compatible: a read without the new arguments gives the same values as in 0.3.2.
+
+Reading
+-------
+
+	- ``BigWigReader.read``, ``read_bigwig``, ``FigWigReader.read`` and ``read_figwig`` take ``dtype``, ``cast`` and ``return_counts``, with the same rules for both kinds of file. Each value is stored in the output's type as it is decoded, so a uint8 or float16 read takes no more memory than its output, with no float32 or float64 copy on the way. An integer type that does not hold every value raises unless ``cast="round"``, which caps each value to the type's range and rounds it to the nearest integer, ties to even; a bigWig holds float32 values, so an integer read of one needs ``cast="round"``. float16 rounds each value to the nearest float16 and raises for one beyond +-65504 unless ``cast="round"`` caps it. ``return_counts=True`` also returns the number of bases capped and the number rounded. See :doc:`reading` and :doc:`figwig`.
+
+	- ``FigWigReader.read`` takes float16 for a read of values, where it raised. Sums per label or bin still refuse it.
+
 Version 0.3.2
 =============
 

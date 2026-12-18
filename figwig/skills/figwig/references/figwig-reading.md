@@ -59,13 +59,19 @@ are the same, and a file without the index is read whole as before.
 
 - Mixed tracks come back in the narrowest type holding every one exactly
   (float32 for uint8 + float32, float64 for uint32 + float32). `dtype=`
-  asks for another and raises for an integer type that cannot hold a
-  track; a torch dtype is accepted. Which native type comes back depends on
+  asks for another (any integer type, float16, float32, float64; a torch
+  dtype is accepted), each value stored in it as it is decoded. An integer
+  type that cannot hold a track raises unless `cast="round"` (cap to the
+  range, round to nearest, ties to even); a NaN read into one raises.
+  float16 raises for a value beyond +-65504 unless `cast="round"`.
+  `return_counts=True` returns `(y, n_capped, n_rounded)`. bigWig reads
+  take the same arguments and rules. Which native type comes back depends on
   the tracks asked for, so a training path passes `dtype="float32"` or
   casts at once: numpy and torch uint8/uint16 arithmetic wraps, and torch's
   uint16 lacks `mean` and `mse_loss`.
 - Sums come back float64 for integer tracks (counts pass 2**24) and
   float32 for float32 tracks; an integer `dtype=` is checked for overflow.
+  Sums refuse float16 and ignore `cast`.
 - A base never written is 0. Past a chromosome's end is NaN in a float
   output and 0 in an integer one, except in `bins=` sums, which count those
   bases as 0 as `sums` does, so a chromosome's last, partial bin is its

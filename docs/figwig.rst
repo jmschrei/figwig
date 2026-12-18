@@ -85,8 +85,16 @@ one.
 The output's dtype is the tracks' own when they share one, and otherwise
 the narrowest type that holds every one of them exactly: float32 for a
 uint8, int16 or uint16 track read with a float32 one, float64 for a uint32 or int32
-track read with a float32 one. ``dtype=`` asks for another, and raises for
-an integer type that cannot hold a track's values. ``out=`` fills an array
+track read with a float32 one. ``dtype=`` asks for another, any integer
+type, float16, float32 or float64, and each value is stored in it as it is
+decoded, with no copy in another type on the way. An integer type that
+cannot hold a track's values raises unless ``cast="round"``, which caps each
+value to the type's range and rounds it to the nearest integer, ties to
+even; a NaN read into one raises after the read. float16 rounds each value
+to the nearest float16 and raises for one beyond +-65504 unless
+``cast="round"`` caps it. ``return_counts=True`` also returns the number of
+bases capped and the number rounded. These are the rules of a bigWig read
+(:doc:`reading`), where a track is float32. ``out=`` fills an array
 rather than allocating one, such as a numpy view of a pinned torch tensor:
 
 .. code-block:: python

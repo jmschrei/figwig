@@ -169,6 +169,44 @@ own names. ``set(chroms) - set(bw.chrom_sizes)``
 finds the names before reading. Under pytest's ``filterwarnings = error``,
 the warning is an exception.
 
+Reading into another dtype
+--------------------------
+
+A read gives float32 by default. ``dtype=`` reads into another type, and
+each value is stored in it as it is decoded, so a uint8 read takes a quarter
+of the memory of a float32 one and makes no float32 copy on the way.
+``return_counts=True`` also returns how many bases had a value the type does
+not hold, capped to its range or rounded:
+
+.. code-block:: python
+
+    import numpy
+    from figwig import BigWigReader
+
+    bw = BigWigReader("ENCFF830RWF.bigWig")
+    starts = numpy.arange(1_000_000, 2_000_000, 1000)
+    y, n_capped, n_rounded = bw.read("chr1", starts, width=1000, dtype="uint8",
+        cast="round", return_counts=True)
+    print(y.dtype, y.nbytes, n_capped, n_rounded)
+    # uint8 1000000 0 0
+
+This track holds whole numbers below 256, so uint8 holds every value. A
+bigWig stores float32 values, and figwig does not look at them before
+reading, so an integer ``dtype`` needs ``cast="round"``, which caps each
+value to the type's range and rounds it to the nearest integer, ties to
+even; without it the read raises. float16 rounds each value to the nearest
+float16, and raises after the read for a value beyond +-65504, its largest,
+unless ``cast="round"`` caps it. float64 holds every value. ``out=`` must
+have the ``dtype``, and ``read_bigwig`` takes the same arguments, its counts
+summed over the files.
+
+An integer type holds no NaN, so with one ``keep_nan=True`` and
+``missing=numpy.nan`` raise, as does ``oob=numpy.nan``, the default, when a
+window runs past the end of its chromosome: pass ``oob=0.0``. The
+``missing`` and ``oob`` values are stored and counted as a value read is.
+figwig files take the same ``dtype``, ``cast`` and ``return_counts``; see
+:doc:`figwig`.
+
 Binned values
 -------------
 
