@@ -1404,3 +1404,421 @@ def test_too_many_open_files_says_so(dense_bw, monkeypatch):
 	monkeypatch.setattr(figwig.bigwig.os, 'open', full)
 	with pytest.raises(OSError, match='ulimit -n'):
 		bw.read('chr1', [0], 100, n_jobs=1)
+
+
+###
+# Dtypes
+###
+
+DTYPES = ['int8', 'uint8', 'int16', 'uint16', 'int32', 'uint32', 'int64',
+	'uint64', 'float16', 'float32', 'float64']
+INTEGER_DTYPES = [d for d in DTYPES if d[0] in 'iu']
+
+# Ties, the ends of every type's range and the values beside them, float16's
+# subnormals and the values that round into or out of them, infinities and
+# NaN, all as float32 values.
+SPECIAL_VALUES = [0.0, -0.0, 0.5, 1.5, 2.5, -0.5, -1.5, -2.5, 0.25, 0.75,
+	0.1, 2.7, -2.7, 126.5, 127.0, 127.5, 128.0, -128.0, -128.5, -129.0, 254.5,
+	255.0, 255.5, 256.0, -1.0, 32767.0, 32767.5, -32768.0, -32769.0, 65504.0,
+	65519.0, 65520.0, 65535.0, 65535.5, 65536.0, 2147483520.0, 2147483648.0,
+	-2147483648.0, -2147483904.0, 4294967040.0, 4294967296.0, 2.0 ** 63,
+	-2.0 ** 63, 2.0 ** 64, -2.0 ** 64, 1e30, -1e30, 3.4e38, -3.4e38, 1e-5,
+	6e-8, 5.96e-8, 3e-8, 2.98e-8, 2.9e-8, 1e-45, -6e-8, 2049.0, 2050.5, 4097.0,
+	float('inf'), float('-inf'), float('nan')]
+
+
+def cast_reference(x, dtype):
+	"""x, float32 values, in `dtype` with cast='round', and the values
+	capped and rounded, worked out with Python's integers and round() for
+	an integer type and with numpy's float16 for float16."""
+
+	# Unique by bits, so that -0.0 and 0.0 stay apart.
+	dtype = numpy.dtype(dtype)
+	bits, inverse = numpy.unique(x.view(numpy.uint32), return_inverse=True)
+	unique = bits.view(numpy.float32).astype(numpy.float64)
+	stored = numpy.empty(len(unique), dtype=dtype)
+	capped = numpy.zeros(len(unique), dtype=bool)
+	rounded = numpy.zeros(len(unique), dtype=bool)
+	for i, v in enumerate(unique.tolist()):
+		if dtype.kind in 'iu':
+			info = numpy.iinfo(dtype)
+			assert v == v, "an integer type holds no NaN"
+			if v > info.max:
+				stored[i], capped[i] = info.max, True
+			elif v < info.min:
+				stored[i], capped[i] = info.min, True
+			else:
+				w = round(v)
+				stored[i], rounded[i] = w, w != v
+		elif dtype == numpy.float16:
+			if v == v and abs(v) != float('inf') and abs(v) > 65504:
+				stored[i], capped[i] = numpy.float16(numpy.copysign(65504.0, v)), True
+			else:
+				stored[i] = numpy.float16(v)
+				rounded[i] = v == v and abs(v) != float('inf') and float(
+					stored[i]) != v
+		else:
+			stored[i] = v
+
+	inverse = inverse.reshape(x.shape)
+	return stored[inverse], int(capped[inverse].sum()), int(rounded[
+		inverse].sum())
+
+
+def assert_same_values(a, b):
+	"""The same dtype and shape, the same NaN positions, and the same bits
+	everywhere else."""
+
+	assert a.shape == b.shape and a.dtype == b.dtype
+	if a.dtype.kind == 'f':
+		nan_a, nan_b = numpy.isnan(a), numpy.isnan(b)
+		numpy.testing.assert_array_equal(nan_a, nan_b)
+		a, b = a[~nan_a], b[~nan_b]
+	view = 'u{}'.format(a.dtype.itemsize)
+	numpy.testing.assert_array_equal(a.view(view), b.view(view))
+
+
+def special_sections(chrom):
+	"""Every special value in a bedGraph, a varStep and a fixedStep
+	section of `chrom`, with gaps between items, at bases 0 to 1800."""
+
+	values = SPECIAL_VALUES
+	bedgraph = [(7 * i, 7 * i + 3, v) for i, v in enumerate(values)]
+	var = [(500 + 6 * i, v) for i, v in enumerate(values)]
+	return [(chrom, 1, 0, 0, bedgraph), (chrom, 2, 0, 4, var),
+		(chrom, 3, 5, 2, (1000, values))]
+
+
+@pytest.fixture(scope='module')
+def special_bw(tmp_path_factory):
+	path = tmp_path_factory.mktemp('bw') / 'special.bw'
+	chroms = {'chr1': 1400, 'chr2': 2000}
+	write_raw_bigwig(path, chroms, special_sections('chr1') +
+		special_sections('chr2'))
+	return str(path), chroms
+
+
+def special_windows():
+	"""Windows over every special value, some running past their
+	chromosome's end."""
+
+	names = ['chr1'] * 40 + ['chr2'] * 60
+	starts = numpy.concatenate([numpy.arange(40) * 37, numpy.arange(60) * 33])
+	return names, starts
+
+
+def test_special_values_are_in_the_file(special_bw):
+	path, _ = special_bw
+	names, starts = special_windows()
+	x = BigWigReader(path).read(names, starts, 100, keep_nan=True)
+	found = set(x[numpy.isfinite(x)].tolist())
+	for v in SPECIAL_VALUES:
+		v = numpy.float32(v)
+		if numpy.isfinite(v):
+			assert float(v) in found, v
+	assert numpy.isnan(x).any() and numpy.isinf(x).any()
+
+
+@pytest.mark.parametrize('dtype', DTYPES)
+@pytest.mark.parametrize('n_jobs', [1, 4])
+def test_read_dtype_matches_reference(special_bw, dtype, n_jobs, batching):
+	# Every special value of every section kind is stored as the reference
+	# stores it, with the same counts, on any number of threads and batches.
+	path, _ = special_bw
+	names, starts = special_windows()
+	bw = BigWigReader(path)
+	x = bw.read(names, starts, 100, oob=0.0)
+	y, n_capped, n_rounded = bw.read(names, starts, 100, oob=0.0, dtype=dtype,
+		cast='round', return_counts=True, n_jobs=n_jobs)
+
+	expected, expected_capped, expected_rounded = cast_reference(x, dtype)
+	assert_same_values(y, expected)
+	assert (n_capped, n_rounded) == (expected_capped, expected_rounded)
+	assert type(n_capped) is int and type(n_rounded) is int
+	if dtype not in ('float32', 'float64', 'int64'):
+		assert n_capped > 0
+	if dtype not in ('float32', 'float64'):
+		assert n_rounded > 0
+
+
+@pytest.mark.parametrize('fixture', ['dense_bw', 'sparse_bw', 'deep_bw'])
+@pytest.mark.parametrize('dtype', ['uint8', 'int16', 'uint16', 'float16',
+	'float64'])
+def test_read_dtype_matches_reference_on_fixtures(request, fixture, dtype,
+	batching):
+	path, chroms = request.getfixturevalue(fixture)
+	rng = numpy.random.default_rng(3)
+	names, starts = random_windows(rng, chroms, 2000, 200)
+	bw = BigWigReader(path)
+	x = bw.read(names, starts, 200, oob=-3.5)
+	y, n_capped, n_rounded = bw.read(names, starts, 200, oob=-3.5,
+		dtype=dtype, cast='round', return_counts=True)
+
+	expected, expected_capped, expected_rounded = cast_reference(x, dtype)
+	assert_same_values(y, expected)
+	assert (n_capped, n_rounded) == (expected_capped, expected_rounded)
+
+
+@pytest.mark.parametrize('dtype', [None, 'float32', numpy.float32,
+	numpy.dtype('float32')])
+def test_read_dtype_float32_is_the_default(dense_bw, dtype):
+	path, chroms = dense_bw
+	names, starts = random_windows(numpy.random.default_rng(4), chroms, 500,
+		300)
+	bw = BigWigReader(path)
+	x = bw.read(names, starts, 300)
+	y = bw.read(names, starts, 300, dtype=dtype)
+	assert_identical(y, x)
+	y, n_capped, n_rounded = bw.read(names, starts, 300, dtype=dtype,
+		return_counts=True)
+	assert_identical(y, x)
+	assert (n_capped, n_rounded) == (0, 0)
+	assert_identical(read_bigwig(path, names, starts, 300, dtype=dtype), x)
+
+
+def test_read_dtype_float64_holds_every_value(special_bw):
+	path, _ = special_bw
+	names, starts = special_windows()
+	bw = BigWigReader(path)
+	for keep_nan in (False, True):
+		x = bw.read(names, starts, 100, keep_nan=keep_nan)
+		y, n_capped, n_rounded = bw.read(names, starts, 100, keep_nan=keep_nan,
+			dtype='float64', return_counts=True)
+		assert_same_values(y, x.astype(numpy.float64))
+		assert (n_capped, n_rounded) == (0, 0)
+
+
+@pytest.mark.parametrize('dtype', INTEGER_DTYPES)
+def test_read_integer_dtype_raises_without_round(dense_bw, dtype):
+	path, _ = dense_bw
+	bw = BigWigReader(path)
+	with pytest.raises(ValueError, match="holds float32 values, which {} does "
+			"not hold exactly; pass cast='round'".format(dtype)):
+		bw.read('chr1', [0], 10, dtype=dtype)
+	with pytest.raises(ValueError, match="pass cast='round'"):
+		bw.read('chr1', [0], 10, out=numpy.zeros((1, 10), dtype=dtype),
+			dtype=dtype)
+	with pytest.raises(ValueError, match="pass cast='round'"):
+		read_bigwig([path, path], 'chr1', [0], 10, dtype=dtype)
+
+
+def test_read_float16_raises_beyond_its_range(special_bw, dense_bw):
+	# float16 rounds without cast='round', as float32 rounds a float64, but
+	# a value beyond +-65504 raises after the read.
+	path, _ = special_bw
+	names, starts = special_windows()
+	with pytest.raises(ValueError, match=r"values read lie beyond \+-65504, "
+			"which float16 does not hold; pass cast='round'"):
+		BigWigReader(path).read(names, starts, 100, oob=0.0, dtype='float16')
+
+	path, chroms = dense_bw
+	names, starts = random_windows(numpy.random.default_rng(5), chroms, 500,
+		100)
+	bw = BigWigReader(path)
+	y, n_capped, n_rounded = bw.read(names, starts, 100, dtype='float16',
+		return_counts=True)
+	expected = bw.read(names, starts, 100, dtype='float16', cast='round')
+	assert_same_values(y, expected)
+	assert n_capped == 0 and n_rounded > 0
+
+
+@pytest.mark.parametrize('dtype', DTYPES)
+def test_read_dtype_into_out(special_bw, dtype):
+	path, _ = special_bw
+	names, starts = special_windows()
+	bw = BigWigReader(path)
+	expected = bw.read(names, starts, 100, oob=0.0, dtype=dtype, cast='round')
+	out = numpy.full((100, 100), 7, dtype=dtype)
+	y = bw.read(names, starts, 100, oob=0.0, dtype=dtype, cast='round',
+		out=out)
+	assert y is out
+	assert_same_values(out, expected)
+
+	out = numpy.full((100, 2, 100), 7, dtype=dtype)
+	y = read_bigwig([path, path], names, starts, 100, oob=0.0, dtype=dtype,
+		cast='round', out=out)
+	assert y is out
+	assert_same_values(out[:, 0], expected)
+	assert_same_values(out[:, 1], expected)
+
+
+def test_read_out_must_have_the_dtype(dense_bw):
+	path, _ = dense_bw
+	bw = BigWigReader(path)
+	with pytest.raises(ValueError, match="C-contiguous float32 array of shape "
+			r"\(1, 10\); pass dtype= to read as another type"):
+		bw.read('chr1', [0], 10, out=numpy.zeros((1, 10), dtype=numpy.uint16))
+	with pytest.raises(ValueError, match="C-contiguous uint16 array"):
+		bw.read('chr1', [0], 10, out=numpy.zeros((1, 10), dtype=numpy.float32),
+			dtype='uint16', cast='round')
+	with pytest.raises(ValueError, match="C-contiguous float16 array"):
+		bw.read('chr1', [0], 10, out=numpy.zeros((1, 20), dtype=numpy.float16)[
+			:, ::2], dtype='float16')
+
+
+@pytest.mark.parametrize('dtype', [bool, numpy.complex64, 'S4', object,
+	'datetime64[s]', numpy.longdouble])
+def test_read_dtype_not_numeric_raises(dense_bw, dtype):
+	path, _ = dense_bw
+	with pytest.raises(ValueError, match="dtype must be an integer or float "
+			"type of at most 64 bits"):
+		BigWigReader(path).read('chr1', [0], 10, dtype=dtype, cast='round')
+
+
+def test_read_dtype_not_a_dtype_raises(dense_bw):
+	path, _ = dense_bw
+	with pytest.raises(TypeError, match="dtype is not a dtype: 'float17'"):
+		BigWigReader(path).read('chr1', [0], 10, dtype='float17')
+	with pytest.raises(ValueError, match="bfloat16, which numpy does not have"):
+		BigWigReader(path).read('chr1', [0], 10, dtype='bfloat16')
+
+
+@pytest.mark.parametrize('cast', ['clip', 'unsafe', None, 1, True])
+def test_read_cast_must_be_raise_or_round(dense_bw, cast):
+	path, _ = dense_bw
+	with pytest.raises(ValueError, match="cast must be 'raise' or 'round'"):
+		BigWigReader(path).read('chr1', [0], 10, cast=cast)
+
+
+def test_read_dtype_given_as_a_torch_type(dense_bw):
+	torch = pytest.importorskip('torch')
+	path, _ = dense_bw
+	bw = BigWigReader(path)
+	for torch_dtype, dtype in [(torch.float32, 'float32'), (torch.float16,
+			'float16'), (torch.int16, 'int16'), (torch.uint8, 'uint8')]:
+		y = bw.read('chr1', [0, 500], 100, dtype=torch_dtype, cast='round')
+		assert_same_values(y, bw.read('chr1', [0, 500], 100, dtype=dtype,
+			cast='round'))
+
+
+@pytest.mark.parametrize('dtype', ['uint8', 'int16', 'float16'])
+@pytest.mark.parametrize('missing', [0.0, 0.5, -1.0, 300.0, 1e6])
+def test_read_dtype_stores_and_counts_missing_and_oob(special_bw, dtype,
+	missing):
+	# `missing`, on bases no interval covers, on NaN intervals and on
+	# chromosomes the file does not have, and `oob` past a chromosome's end,
+	# are stored and counted as the values read are.
+	path, _ = special_bw
+	names, starts = special_windows()
+	names = names + ['chrZ'] * 3
+	starts = numpy.concatenate([starts, [0, 10, 20]])
+	bw = BigWigReader(path)
+	with pytest.warns(UserWarning, match='chrZ'):
+		x = bw.read(names, starts, 100, missing=missing, oob=missing + 2)
+	with pytest.warns(UserWarning, match='chrZ'):
+		y, n_capped, n_rounded = bw.read(names, starts, 100, missing=missing,
+			oob=missing + 2, dtype=dtype, cast='round', return_counts=True)
+
+	expected, expected_capped, expected_rounded = cast_reference(x, dtype)
+	assert_same_values(y, expected)
+	assert (n_capped, n_rounded) == (expected_capped, expected_rounded)
+
+
+@pytest.mark.parametrize('dtype', INTEGER_DTYPES)
+def test_read_integer_dtype_refuses_nan(special_bw, dense_bw, dtype):
+	path, _ = special_bw
+	names, starts = special_windows()
+	bw = BigWigReader(path)
+	with pytest.raises(ValueError, match="keep_nan=True keeps NaN, which {} "
+			"does not hold".format(dtype)):
+		bw.read(names, starts, 100, oob=0.0, dtype=dtype, cast='round',
+			keep_nan=True)
+	with pytest.raises(ValueError, match="missing is nan, which {} does not "
+			"hold".format(dtype)):
+		bw.read(names, starts, 100, oob=0.0, missing=numpy.nan, dtype=dtype,
+			cast='round')
+	with pytest.raises(ValueError, match="oob is nan, which {} does not hold, "
+			"and some windows run past the end".format(dtype)):
+		bw.read(names, starts, 100, dtype=dtype, cast='round')
+
+	# oob is NaN by default, which is fine where no window runs past the end.
+	inside = starts + 100 <= numpy.array([1400 if n == 'chr1' else 2000 for n
+		in names])
+	y = bw.read(numpy.array(names)[inside], starts[inside], 100, dtype=dtype,
+		cast='round')
+	expected = bw.read(numpy.array(names)[inside], starts[inside], 100,
+		oob=0.0, dtype=dtype, cast='round')
+	assert_same_values(y, expected)
+
+
+def test_read_float_dtype_keeps_nan_and_infinities(special_bw):
+	path, _ = special_bw
+	names, starts = special_windows()
+	bw = BigWigReader(path)
+	for dtype in ('float16', 'float64'):
+		x = bw.read(names, starts, 100, keep_nan=True, missing=numpy.nan)
+		y, n_capped, n_rounded = bw.read(names, starts, 100, keep_nan=True,
+			missing=numpy.nan, dtype=dtype, cast='round', return_counts=True)
+		expected, expected_capped, expected_rounded = cast_reference(x, dtype)
+		assert_same_values(y, expected)
+		assert (n_capped, n_rounded) == (expected_capped, expected_rounded)
+		assert numpy.isnan(y).sum() == numpy.isnan(x).sum()
+		assert numpy.isinf(y).sum() == numpy.isinf(x).sum()
+
+
+@pytest.mark.parametrize('dtype', ['uint16', 'float16'])
+def test_read_bigwig_dtype_sums_counts_over_files(special_bw, dense_bw,
+	dtype):
+	paths = [special_bw[0], dense_bw[0], special_bw[0]]
+	names, starts = ['chr1'] * 30, numpy.arange(30) * 41
+	expected, total_capped, total_rounded = [], 0, 0
+	for path in paths:
+		y, n_capped, n_rounded = BigWigReader(path).read(names, starts, 100,
+			oob=0.0, dtype=dtype, cast='round', return_counts=True)
+		expected.append(y)
+		total_capped += n_capped
+		total_rounded += n_rounded
+
+	for n_jobs in (1, 4):
+		y, n_capped, n_rounded = read_bigwig(paths, names, starts, 100, oob=0.0,
+			dtype=dtype, cast='round', return_counts=True, n_jobs=n_jobs)
+		assert_same_values(y, numpy.stack(expected, axis=1))
+		assert (n_capped, n_rounded) == (total_capped, total_rounded)
+
+
+def test_read_dtype_without_windows(dense_bw):
+	path, _ = dense_bw
+	bw = BigWigReader(path)
+	y, n_capped, n_rounded = bw.read('chr1', [], 10, dtype='uint16',
+		cast='round', return_counts=True)
+	assert y.shape == (0, 10) and y.dtype == numpy.uint16
+	assert (n_capped, n_rounded) == (0, 0)
+
+
+def float16_test_bits():
+	"""Every 4,099th float32 bit pattern, and float16's values, the
+	midpoints between them and the float32 values either side of each."""
+
+	sampled = numpy.arange(0, 2 ** 32, 4099, dtype=numpy.uint64).astype(
+		numpy.uint32)
+	halves = numpy.arange(2 ** 16, dtype=numpy.uint16).view(numpy.float16)
+	halves = numpy.unique(halves[numpy.isfinite(halves)].astype(numpy.float32))
+	mid = ((halves[1:].astype(numpy.float64) + halves[:-1]) / 2).astype(
+		numpy.float32)
+	near = numpy.concatenate([halves, mid, numpy.nextafter(mid, numpy.float32(
+		numpy.inf)), numpy.nextafter(mid, numpy.float32(-numpy.inf))])
+	return numpy.concatenate([sampled, near.view(numpy.uint32)])
+
+
+def test_half_bits_matches_numpy():
+	bits = float16_test_bits()
+	values = bits.view(numpy.float32)
+	got = numpy.array([figwig._kernels._half_bits(numpy.uint32(b)) for b in
+		bits.tolist()], dtype=object)
+	half = numpy.array(got[:, 0].tolist(), dtype=numpy.uint16)
+	capped = got[:, 1].astype(bool)
+	rounded = got[:, 2].astype(bool)
+
+	finite = numpy.isfinite(values)
+	expected_capped = finite & (numpy.abs(values) > 65504)
+	with numpy.errstate(over='ignore'):
+		expected = numpy.where(expected_capped, numpy.copysign(numpy.float32(
+			65504), values), values).astype(numpy.float16)
+	nan = numpy.isnan(values)
+	numpy.testing.assert_array_equal(half[~nan], expected.view(numpy.uint16)[
+		~nan])
+	assert numpy.isnan(half.view(numpy.float16)[nan]).all()
+	numpy.testing.assert_array_equal(capped, expected_capped)
+	numpy.testing.assert_array_equal(rounded, finite & ~expected_capped & (
+		expected.astype(numpy.float32) != values))
+	assert expected_capped.any() and rounded.any()
