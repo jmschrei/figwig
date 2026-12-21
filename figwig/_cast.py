@@ -1,5 +1,5 @@
 # _cast.py
-# Author: Jacob Schreiber <jmschreiber91@gmail.com>
+# Contact: Jacob Schreiber <jmschreiber91@gmail.com>
 
 """The dtypes a read can return its values in, and how a value is stored in
 one, shared by the bigWig and the figwig file readers.
@@ -68,11 +68,7 @@ def _half_from_double(v):
 		return _half_from_single(f)
 
 	sign = numpy.uint16(0x8000) if math.copysign(1.0, v) < 0 else numpy.uint16(0)
-	if v != v:
-		return sign | numpy.uint16(0x7E00), False, False
 	a = abs(v)
-	if a == numpy.inf:
-		return sign | numpy.uint16(0x7C00), False, False
 	if a > 65504.0:
 		return sign | numpy.uint16(0x7BFF), True, False
 
@@ -232,8 +228,8 @@ class _Conversion:
 	`mode` is the kernels' mode, `view` the dtype the kernels write into
 	(uint16 for float16), and `lo`, `hi`, `lo_out` and `hi_out` the bounds
 	of an integer dtype, as float64 and as values of the dtype, which the
-	other modes do not use. `conv` and `ends` are the same as the arrays
-	`_cast_value` takes. `narrow` asks for the float32 mode, which stores
+	other modes do not use. `conv` and `ends` are the arrays
+	`_cast_row` takes. `narrow` asks for the float32 mode, which stores
 	a float32 as `_AS_IS` does but counts what it rounds, and `cap`, with
 	cast='round', caps a float beyond its range.
 	"""
