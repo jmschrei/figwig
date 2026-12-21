@@ -18,6 +18,11 @@ Reading
 
 	- ``FigWigReader.read`` takes float16 for a read of values, where it raised. Sums per label or bin still refuse it.
 
+Platforms
+---------
+
+	- figwig's kernels check each entry they load from numba's on-disk cache, and compile again any whose code is for another signature, writing the right code over it. numba saves an entry with no lock between processes, so two processes that compiled two signatures of one kernel at once, on an empty cache, could file one signature with the other's code; a later read that compiled a kernel calling it failed with a numba ``TypingError``, and a call of it with "can't unbox array", until the cache was cleared. A cache already holding such an entry is repaired the first time the entry is loaded.
+
 Version 0.3.2
 =============
 

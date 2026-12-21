@@ -75,6 +75,7 @@ import numpy
 
 from ._cast import _cast_row
 from ._cast import _cast_value
+from ._numba_cache import _check_cache_loads
 
 
 _ZERO, _DENSE, _SPARSE, _MATRIX, _RUNS = 0, 1, 2, 3, 4
@@ -3725,3 +3726,8 @@ def _batch_cuts(bounds, live, cap, most, continues, binned):
 		a = b
 	return numpy.array(firsts, dtype=numpy.int64), numpy.array(totals,
 		dtype=numpy.int64), cut_inside
+
+
+# Every kernel above checks the entries its numba cache loads; see
+# _numba_cache.
+_check_cache_loads(globals())

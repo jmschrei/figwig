@@ -15,6 +15,7 @@ import math
 
 import numba
 import numpy
+from ._numba_cache import _check_cache_loads
 
 
 # How the kernels store a value: as it is; into an integer dtype; into
@@ -296,3 +297,8 @@ class _Conversion:
 		"""`out` as the kernels write into it."""
 
 		return out.view(self.view)
+
+
+# Every kernel above checks the entries its numba cache loads; see
+# _numba_cache.
+_check_cache_loads(globals())

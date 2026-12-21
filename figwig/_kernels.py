@@ -16,6 +16,7 @@ import numba
 import numpy
 
 from ._cast import _half_from_double
+from ._numba_cache import _check_cache_loads
 
 
 # zlib's uncompress() through ctypes, loaded on the first read.
@@ -1115,3 +1116,8 @@ def _libc_pread():
 		except (OSError, AttributeError, TypeError):
 			_LIBC_PREAD.append(None)
 	return _LIBC_PREAD[0]
+
+
+# Every kernel above checks the entries its numba cache loads; see
+# _numba_cache.
+_check_cache_loads(globals())
