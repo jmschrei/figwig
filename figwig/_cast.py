@@ -195,7 +195,9 @@ def _check_dtype(dtype):
 		dtype = numpy.dtype(dtype)
 	except TypeError:
 		raise TypeError("dtype is not a dtype: {!r}.".format(dtype)) from None
-	if dtype.kind not in 'iuf' or dtype.itemsize > 8:
+	# longdouble is refused where it is 64 bits too, as on Windows and on
+	# macOS on arm64, since the kernels do not take it.
+	if dtype.kind not in 'iuf' or dtype.itemsize > 8 or dtype.char == 'g':
 		raise ValueError("dtype must be an integer or float type of at most "
 			"64 bits, not {}.".format(dtype))
 

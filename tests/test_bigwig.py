@@ -1812,7 +1812,7 @@ def test_half_from_double_matches_numpy():
 
 	finite = numpy.isfinite(values)
 	expected_capped = finite & (numpy.abs(values) > 65504)
-	with numpy.errstate(over='ignore'):
+	with numpy.errstate(over='ignore', invalid='ignore'):
 		expected = numpy.where(expected_capped, numpy.copysign(numpy.float32(
 			65504), values), values).astype(numpy.float16)
 	nan = numpy.isnan(values)

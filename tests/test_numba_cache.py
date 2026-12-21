@@ -50,7 +50,10 @@ def test_every_cached_kernel_checks_what_its_cache_loads():
 			continue
 		kernels += [value for value in vars(module).values() if isinstance(value,
 			numba.core.dispatcher.Dispatcher) and value.__module__ == module.__name__]
-	kernels += [get() for get in LAZY_KERNELS]
+	# A lazy kernel is None where the library it calls is absent, as
+	# libdeflate can be.
+	kernels += [kernel for kernel in (get() for get in LAZY_KERNELS) if kernel
+		is not None]
 
 	assert len(kernels) > 100
 	for kernel in kernels:
