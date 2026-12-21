@@ -6,10 +6,10 @@ Release History
 ===============
 
 
-Version 0.3.3
-=============
+Unreleased
+==========
 
-figwig 0.3.3 reads bigWigs and figwig files into any integer type, float16, float32 or float64, storing each value in that type as it is decoded. It is back-compatible: a read without the new arguments gives the same values as in 0.3.2.
+These changes read bigWigs and figwig files into any integer type, float16, float32 or float64, storing each value in that type as it is decoded. They are back-compatible: a read without the new arguments gives the same values as in 0.3.2.
 
 Reading
 -------
