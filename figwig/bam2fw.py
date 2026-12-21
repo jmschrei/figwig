@@ -579,6 +579,13 @@ def main(argv=None, prog='figwig bam2fw'):
 		except (ValueError, TypeError, OSError) as e:
 			raise _exit(prog, e)
 
+	# Fragments files whose chromosomes each come together are counted a
+	# chromosome at a time, in memory that does not grow with the fragments;
+	# any other file goes through read_files.
+	from ._stream import bam2fw_counts
+	if bam2fw_counts(args, chrom_sizes, cores, tracks, groups):
+		return
+
 	# pysam raises for a file that is not a BAM, or is cut short, as the
 	# scanners do for a bad fragments file: a message, not a traceback.
 	try:

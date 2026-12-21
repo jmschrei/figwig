@@ -158,6 +158,16 @@ where entries would cost one per base; ``-c`` is not taken with
 ``--barcode-column``. Sorted, indexed BAM files of 128 MiB and 50,000
 mapped reads or more are read a region at a time on every core when ``-p``
 is 8 or more, as :doc:`bam2bw` describes, into tracks of the same values.
+BED/tsv files of fragments whose lines are grouped by chromosome, as a file
+sorted by chromosome and start is, are counted a chromosome at a time, in memory
+that does not grow with the number of fragments: a dense array of counts for the
+largest chromosome, 4 bytes per base, at most, where the whole-file reader holds
+about 47 bytes per fragment at the peak. The values and the file are the same.
+A file whose chromosomes come in another order than ``-s`` is read once more
+with each chromosome kept in a temporary file (in ``TMPDIR``) until the file ends,
+and one that returns to a chromosome it has left, or that has ``-r``, ``-c``,
+a BAM among its files or a gzip file that is not BGZF beside others, is read
+as a whole.
 
 ``--barcode-column N`` writes a fragments file as one track per cell
 instead: column ``N`` (from 1; 4 in a Cell Ranger fragments file) holds
