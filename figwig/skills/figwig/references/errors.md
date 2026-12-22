@@ -82,6 +82,9 @@ writes nothing; writers stay usable.
 | `x.bam aligns to a chr1 of 249,250,621 bases, but the sizes give it 248,956,422: the reads and the sizes must be on one assembly`, `none of the chromosomes of x.bam is in the sizes` (`bam2fw` refuses; `figwig bam2bw: warning: ...` goes on, leaving the reads outside the sizes out) | `-s` is another assembly's sizes (hg19 reads, hg38 sizes) or another naming's → the assembly the BAM was aligned to |
 | `the dense output would take ... GiB` | → `sparse=True`, `labels=`, fewer windows or `out=` |
 | `a sum lies outside what ... holds`, `has values from ... to ..., which uint8 does not hold`, `pass dtype= to read as another type` | `dtype=` or `out=` too narrow or of another type |
+| `... and cannot be read as uint16; pass cast='round'`, `a bigWig holds float32 values, which uint8 does not hold exactly`, `values read lie beyond +-65504, which float16 does not hold` | an integer `dtype=` of float values, or float16 of large ones → `cast="round"` caps and rounds; `return_counts=True` says how many |
+| `values read are NaN, which int16 does not hold`, `keep_nan=True keeps NaN, which ... does not hold`, `missing is nan, which ...`, `oob is nan, which ... does not hold` | NaN into an integer `dtype=` → a float dtype, or `missing=0.0` / `oob=0.0` for a bigWig |
+| `cast must be 'raise' or 'round'` | |
 | `is not one of the file's chromosomes, 'chr1', ...` | the file holds only the chromosomes it was written with → `read(..., absent="zero")` reads such windows as 0 |
 | `is not one of the reader's tracks`, `track 2 is out of range; there are 2 tracks` | a reader opened with `tracks=` indexes only the tracks it holds; `FigWigReader(path)` for the others |
 | `no track has an attribute` | `select` with a key no track has; the message names the keys |

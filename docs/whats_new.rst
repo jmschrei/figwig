@@ -6,6 +6,23 @@ Release History
 ===============
 
 
+Unreleased
+==========
+
+These changes read bigWigs and figwig files into any integer type, float16, float32 or float64, storing each value in that type as it is decoded. They are back-compatible: a read without the new arguments gives the same values as in 0.3.2.
+
+Reading
+-------
+
+	- ``BigWigReader.read``, ``read_bigwig``, ``FigWigReader.read`` and ``read_figwig`` take ``dtype``, ``cast`` and ``return_counts``, with the same rules for both kinds of file. Each value is stored in the output's type as it is decoded, so a uint8 or float16 read takes no more memory than its output, with no float32 or float64 copy on the way. An integer type that does not hold every value raises unless ``cast="round"``, which caps each value to the type's range and rounds it to the nearest integer, ties to even; a bigWig holds float32 values, so an integer read of one needs ``cast="round"``. float16 rounds each value to the nearest float16 and raises for one beyond +-65504 unless ``cast="round"`` caps it. ``return_counts=True`` also returns the number of bases capped and the number rounded. See :doc:`reading` and :doc:`figwig`.
+
+	- ``FigWigReader.read`` takes float16 for a read of values, where it raised. Sums per label or bin still refuse it.
+
+Platforms
+---------
+
+	- figwig's kernels check each entry they load from numba's on-disk cache, and compile again any whose code is for another signature, writing the right code over it. numba saves an entry with no lock between processes, so two processes that compiled two signatures of one kernel at once, on an empty cache, could file one signature with the other's code; a later read that compiled a kernel calling it failed with a numba ``TypingError``, and a call of it with "can't unbox array", until the cache was cleared. A cache already holding such an entry is repaired the first time the entry is loaded.
+
 Version 0.3.2
 =============
 

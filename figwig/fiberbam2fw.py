@@ -36,6 +36,7 @@ from ._tables import _read_table
 from ._tables import _refuse_existing
 from .figwig import _DEFAULT_TILE
 from .figwig import FigWigWriter
+from ._numba_cache import _check_cache_loads
 
 CHANNELS = ('m6a', 'cpg', 'nuc', 'msp', 'fire')
 
@@ -1503,3 +1504,6 @@ def _write_block(writer, entries, stats, base, n, channels, chroms, problems):
 			continue
 		for local in range(n):
 			writer.tracks[first + local]['n_values'] = int(counts[local])
+
+
+_check_cache_loads(globals())

@@ -96,7 +96,7 @@ def _copy_in(cupy, host, out, stream):
 
 
 def _read_on_device(reader, device, chroms, starts, width, tracks, out, dtype,
-	n_jobs, sparse, labels, bins, stops, nan):
+	n_jobs, sparse, labels, bins, stops, nan, cast='raise', counts=None):
 	"""`FigWigReader.read` or `sums` with its output on `device`."""
 
 	cupy = _cupy()
@@ -106,7 +106,7 @@ def _read_on_device(reader, device, chroms, starts, width, tracks, out, dtype,
 			if out is not None:
 				raise ValueError("out= cannot be given with sparse=True.")
 			entries = reader._read(chroms, starts, width, tracks, None, dtype,
-				n_jobs, True, labels, bins, stops, nan)
+				n_jobs, True, labels, bins, stops, nan, None, cast, counts)
 			moved = type(entries)(cupy.asarray(entries.rows), cupy.asarray(
 				entries.channels), cupy.asarray(entries.offsets), cupy.asarray(
 				entries.values), entries.shape)
@@ -116,7 +116,7 @@ def _read_on_device(reader, device, chroms, starts, width, tracks, out, dtype,
 		# The dense shape and dtype, as the CPU read would give them.
 		ids, single = reader._select(tracks)
 		summing = labels is not None or bins is not None
-		out_dtype = reader._dtype(ids, dtype, summing)
+		out_dtype = reader._dtype(ids, dtype, summing, cast)
 		n = len(numpy.atleast_1d(starts))
 		if labels is not None:
 			channels = int(numpy.max(labels)) + 1 if len(labels) else 0
@@ -131,7 +131,7 @@ def _read_on_device(reader, device, chroms, starts, width, tracks, out, dtype,
 		if dense and _density(reader, ids) < _SCATTER_DENSITY:
 			# Few nonzero bases: list them, move them and scatter.
 			entries = reader._read(chroms, starts, width, tracks, None, out_dtype,
-				n_jobs, True, None, None, None, nan)
+				n_jobs, True, None, None, None, nan, None, cast, counts)
 			result = out if out is not None else cupy.empty(shape, dtype=out_dtype)
 			result.fill(0)
 			if len(entries.values):
@@ -157,7 +157,7 @@ def _read_on_device(reader, device, chroms, starts, width, tracks, out, dtype,
 
 		host = _pinned(reader, shape, out_dtype)
 		reader._read(chroms, starts, width, tracks, host, out_dtype, n_jobs,
-			False, labels, bins, stops, nan)
+			False, labels, bins, stops, nan, None, cast, counts)
 		result = out if out is not None else cupy.empty(shape, dtype=out_dtype)
 		_copy_in(cupy, host, result, stream)
 		stream.synchronize()

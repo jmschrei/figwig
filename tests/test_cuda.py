@@ -199,3 +199,26 @@ def test_held_tracks_and_absent_chromosomes_on_the_device(fw, route):
 	out = cupy.full((4, 2, 60), 5, dtype=cupy.float32)
 	assert reader.read(chroms, starts, 60, out=out, absent='zero', device=0) is out
 	assert_same(out, reader.read(chroms, starts, 60, absent='zero'))
+
+
+def test_dtypes_and_counts_on_the_device(fw, route):
+	"""A read into float16, or into an integer type with cast='round', gives
+	the CPU read's values and counts by both routes, and as entries."""
+
+	reader = FigWigReader(fw)
+	rng = numpy.random.default_rng(4)
+	starts = rng.integers(0, 3000, 30)
+	for kwargs in ({'dtype': 'float16'}, {'dtype': 'uint8', 'cast': 'round'},
+			{'dtype': 'int8', 'cast': 'round', 'tracks': 'signal'}):
+		host = reader.read('chr2', starts, 200, return_counts=True, **kwargs)
+		device = reader.read('chr2', starts, 200, return_counts=True,
+			device='cuda', **kwargs)
+		assert_same(device[0], host[0])
+		assert device[1:] == host[1:]
+		entries = reader.read('chr2', starts, 200, return_counts=True,
+			sparse=True, device='cuda', **kwargs)
+		assert entries[0].values.dtype == host[0].dtype
+		assert entries[1:] == host[1:]
+	with pytest.raises(ValueError, match="NaN, which uint8 does not hold"):
+		reader.read('chr1', [700], 100, tracks='signal', dtype='uint8',
+			cast='round', device='cuda')

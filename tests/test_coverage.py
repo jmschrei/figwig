@@ -814,14 +814,15 @@ def test_dtype_given_as_a_torch_type(fw):
 		).dtype == numpy.float64
 	assert reader.read('chr1', [0], 10, tracks='negative', dtype=torch.int32
 		).dtype == numpy.int32
-	for bad in (torch.bfloat16, torch.float16):
-		with pytest.raises(ValueError, match="read float32 and cast"):
-			reader.read('chr1', [0], 10, dtype=bad)
+	assert reader.read('chr1', [0], 10, tracks='signal', dtype=torch.float16
+		).dtype == numpy.float16
+	with pytest.raises(ValueError, match="read float32 and cast"):
+		reader.read('chr1', [0], 10, dtype=torch.bfloat16)
 	with pytest.raises(ValueError, match="cannot be read as"):
 		reader.read('chr1', [0], 10, tracks='signal', dtype=torch.int64)
 	with pytest.raises(TypeError, match="not a dtype"):
 		reader.read('chr1', [0], 10, dtype='nonsense')
-	with pytest.raises(ValueError, match="32 or 64 bits"):
+	with pytest.raises(ValueError, match="at most 64 bits"):
 		reader.read('chr1', [0], 10, dtype=numpy.complex64)
 	with pytest.raises(ValueError, match="does not hold"):
 		reader.read('chr1', [0], 10, tracks='atac_plus', dtype=numpy.uint8)

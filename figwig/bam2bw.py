@@ -696,7 +696,8 @@ def _jit(func):
 	call, or loaded from numba's cache."""
 
 	import numba
-	return numba.njit(cache=True, nogil=True)(func)
+	from ._numba_cache import _checked
+	return _checked(numba.njit(cache=True, nogil=True)(func))
 
 _bam_kernel_compiled = None
 
