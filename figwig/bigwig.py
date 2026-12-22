@@ -679,8 +679,6 @@ class _Read:
 		n_absent = int(absent.sum()) * windows.width
 		self.absent_counts = (n_absent * int(missing_capped), n_absent * int(
 			missing_rounded))
-		self.past_end = bool((starts[present] + windows.width > sizes[present])
-			.any())
 		order = present[numpy.lexsort((starts[present], ids[present]))]
 		n = len(order)
 
@@ -786,6 +784,16 @@ class _Read:
 				self.windows.describe(j)))
 
 
+def _past_end(bigwig, windows):
+	"""Whether a window on a chromosome of `bigwig` runs past its end."""
+
+	sizes = numpy.array([bigwig._chroms.get(name, (-1, 0))[1] for name in
+		windows.names], dtype=numpy.int64)[windows.codes]
+	present = numpy.array([name in bigwig._chroms for name in windows.names],
+		dtype=bool)[windows.codes]
+	return bool((windows.starts[present] + windows.width > sizes[present]).any())
+
+
 def _read(bigwigs, single, chroms, starts, width, out, n_jobs, missing,
 	keep_nan=False, engine='auto', oob=numpy.nan, dtype=None, cast='raise',
 	return_counts=False):
@@ -842,13 +850,14 @@ def _read(bigwigs, single, chroms, starts, width, out, n_jobs, missing,
 
 	out3 = out.reshape(n, 1, width) if single else out
 	if conversion.mode == _INTEGER and numpy.isnan(oob):
-		# oob is stored only where a window runs past its chromosome's end.
-		reads = [_Read(bigwig, windows, out3, i, missing, decoder, keep_nan,
-			numpy.float32(0), conversion) for i, bigwig in enumerate(bigwigs)]
-		if any(read.past_end for read in reads):
+		# oob is stored only where a window runs past its chromosome's end,
+		# which is checked before anything is written into `out`.
+		if any(_past_end(bigwig, windows) for bigwig in bigwigs):
 			raise ValueError("oob is nan, which {} does not hold, and some "
 				"windows run past the end of their chromosome; pass oob=0.0 or "
 				"another number.".format(dtype))
+		reads = [_Read(bigwig, windows, out3, i, missing, decoder, keep_nan,
+			numpy.float32(0), conversion) for i, bigwig in enumerate(bigwigs)]
 	else:
 		reads = [_Read(bigwig, windows, out3, i, missing, decoder, keep_nan,
 			oob, conversion) for i, bigwig in enumerate(bigwigs)]

@@ -5624,6 +5624,10 @@ def test_read_cast_round_matches_reference(cast_fw, dtype, scratch,
 	assert entries.values.dtype == numpy.dtype(dtype)
 	assert_same_values(dense_of(entries), expected)
 	assert (n_capped, n_rounded) == (capped, rounded)
+	if numpy.dtype(dtype).kind in 'iu' or dtype == 'float16':
+		# A value stored as 0, rounded, capped or underflowed, has no entry.
+		assert (entries.values != 0).all()
+		assert len(entries.values) == numpy.count_nonzero(expected)
 
 
 def test_read_cast_chunk_kinds(cast_fw):
@@ -5779,6 +5783,7 @@ def test_read_cast_past_the_end(cast_fw):
 	y, n_capped, n_rounded = reader.read('chr1', [CAST_LENGTH - 10], 20,
 		tracks='u8', dtype='float16', return_counts=True)
 	assert numpy.isnan(y[0, 10:]).all() and not numpy.isnan(y[0, :10]).any()
+	assert (n_capped, n_rounded) == (0, 0)
 	y = reader.read('chr1', [CAST_LENGTH - 10], 20, tracks='f32', dtype='uint8',
 		cast='round')
 	assert (y[0, 10:] == 0).all()

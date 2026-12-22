@@ -1742,6 +1742,23 @@ def test_read_integer_dtype_refuses_nan(special_bw, dense_bw, dtype):
 	assert_same_values(y, expected)
 
 
+def test_read_oob_nan_raises_before_writing_out(special_bw):
+	"""An integer read with oob=nan and a window past its chromosome's end
+	raises before writing into `out`, even the rows of windows on a
+	chromosome the file does not have."""
+
+	path, _ = special_bw
+	names, starts = special_windows()
+	names = numpy.array(names + ['chrZ'])
+	starts = numpy.concatenate([starts, [0]])
+	out = numpy.full((len(starts), 100), 7, dtype=numpy.uint8)
+	with pytest.warns(UserWarning, match='chrZ'):
+		with pytest.raises(ValueError, match="oob is nan"):
+			BigWigReader(path).read(names, starts, 100, out=out, dtype='uint8',
+				cast='round')
+	assert (out == 7).all()
+
+
 def test_read_float_dtype_keeps_nan_and_infinities(special_bw):
 	path, _ = special_bw
 	names, starts = special_windows()

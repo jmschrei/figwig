@@ -6087,6 +6087,23 @@ class FigWigReader:
 			found[k] += int(counted[0, k])
 		return stored.view(dtype)
 
+	def _entries(self, rows, channels, offsets, values, dtype, conversion,
+		found, shape):
+		"""A `SparseWindows` of these entries, with the values stored in
+		`dtype` as `conversion` says and counted into `found`. An entry
+		whose value an integer or float16 conversion stores as 0, by
+		rounding, capping or underflow, is left out, since a sparse read
+		holds the nonzero bases."""
+
+		values = self._entry_values(values, dtype, conversion, found)
+		if conversion is not None and conversion.mode in (_CAST_INTEGER,
+				_CAST_HALF):
+			keep = values != 0
+			if not keep.all():
+				rows, channels, offsets, values = rows[keep], channels[keep], offsets[
+					keep], values[keep]
+		return SparseWindows(rows, channels, offsets, values, shape)
+
 	def _gather(self, tasks, copies, n, n_channels, width, dtype, n_threads,
 		conversion=None, found=None):
 		"""The entries of a sparse read's tasks, as one `SparseWindows`
@@ -6110,8 +6127,8 @@ class FigWigReader:
 				n_channels, n_channels, n_threads)
 			del parts
 			if ok:
-				return SparseWindows(rows, channels, offsets, self._entry_values(
-					values, dtype, conversion, found), (n, n_channels, width))
+				return self._entries(rows, channels, offsets, values, dtype,
+					conversion, found, (n, n_channels, width))
 		else:
 			if parts:
 				rows = numpy.concatenate([p[0] for p in parts]).astype(numpy.int64,
@@ -6141,17 +6158,16 @@ class FigWigReader:
 				rows_, channels_, offsets_, values_, ok = _bucket_sort(rows,
 					channels, offsets, values, n_channels, n * n_channels)
 				if ok:
-					return SparseWindows(rows_, channels_, offsets_, self._entry_values(
-						values_, dtype, conversion, found), (n, n_channels, width))
+					return self._entries(rows_, channels_, offsets_, values_, dtype,
+						conversion, found, (n, n_channels, width))
 		key = (rows * n_channels + channels) * width + offsets
 		order = numpy.argsort(key)
 		del key
 		rows = rows[order]
 		channels = channels[order]
 		offsets = offsets[order]
-		values = self._entry_values(values[order], dtype, conversion, found)
-		return SparseWindows(rows, channels, offsets, values, (n, n_channels,
-			width))
+		return self._entries(rows, channels, offsets, values[order], dtype,
+			conversion, found, (n, n_channels, width))
 
 	def _bucket_gather(self, parts, n_buckets, n_channels, n_threads):
 		"""The parts' entries sorted by (row, channel) by a counting sort,
