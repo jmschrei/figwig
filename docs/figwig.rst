@@ -262,24 +262,28 @@ An entry is a window's row, the track's channel, the base's offset in the
 window and its value, sorted by row, channel and offset; ``shape`` is what
 the dense array would have been. ``to_scipy`` gives the entries as a scipy
 CSR matrix (the ``scipy`` extra) with a row per window, the dense read
-reshaped to (windows, tracks x width):
+reshaped to (windows, tracks x width). ``sparse="csr"`` reads that matrix
+straight from the file, which is faster and never holds the entries:
 
 .. code-block:: python
 
-    X = found.to_scipy()
+    X = fw.read(chroms, starts, width=2114, tracks=cells, sparse="csr")
     print(X.shape, X.nnz)
     # (64, 3261902) 9631
+    X = found.to_scipy()                            # the same matrix
 
 Base ``b`` of track ``c`` is column ``c * width + b``. A base past the end of
 its chromosome has no entry, so it is 0 in the matrix, where a dense read
 into a float type gives NaN. scipy has no arithmetic for float16, so entries
-read as float16 raise, and so do those read with ``device=``.
+read as float16 raise, and so do those read with ``device=``. A track named
+twice in ``tracks`` is read through the entries.
 
 For a matrix of positions by tracks, ``scipy.sparse.coo_array((values, (rows
 * width + offsets, channels)), shape=(n * width, channels))`` takes the
-arrays as they are, as ``torch.sparse_coo_tensor`` does. A sparse read
-takes about 40 bytes of memory per entry while it sorts them, besides the
-25 of the returned arrays, so it is for tracks that are mostly zero, not for
+arrays as they are, as ``torch.sparse_coo_tensor`` does. A read of entries
+takes about 40 bytes of memory per entry while it sorts them, besides the 25
+of the returned arrays; ``sparse="csr"`` takes the 5 to 12 of the matrix and
+up to a few MB per thread. Both are for tracks that are mostly zero, not for
 dense ones, whose dense read is smaller. ``labels`` gives one integer per track read, from 0, with -1
 leaving a track out, and the sums come back as float64 where a track is
 an integer type, since counts sum past float32's 2**24 in a few windows,
