@@ -11,10 +11,11 @@ to the chromosome they are on. A chromosome with few of them keeps the keys
 and sorts them when the file leaves it, as the whole-file reader does; one
 with more than a key per `_SPARSE_BASES` bases turns them into a dense array
 of counts and adds the rest to it. When the file moves on to another
-chromosome, its counts are written to the figwig file and dropped. The memory
-is a block of keys per thread and, for the largest chromosome, at most one
-array of counts or a key per `_SPARSE_BASES` bases, whatever the number of
-fragments, and the reading does not wait on a sort.
+chromosome, its counts are written to the figwig file and dropped, on a thread
+of their own when there is more than one core, while the next chromosome is
+read. The memory is a block of keys per thread and, for each of the two largest
+chromosomes, at most one array of counts or a key per `_SPARSE_BASES` bases,
+whatever the number of fragments.
 
 It needs the lines of each chromosome to come together, in any order of
 position within them: a file sorted by chromosome and start is one such
@@ -29,9 +30,11 @@ it, a line that only the per-line loop reads, or any error raises, and the
 caller reads the files as before, with nothing written.
 """
 
+import collections
 import os
 import shutil
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy
 
@@ -49,14 +52,15 @@ from .bam2bw import _tqdm
 _FRAGMENT_EXTENSIONS = ('.tsv', '.tsv.gz', '.bed', '.bed.gz')
 
 # The bases of a chromosome's counts written at a time: a multiple of every
-# tile, so that a call never ends in the middle of one.
-_SLICE = 1 << 24
+# tile, so that a call never ends in the middle of one. Each is extracted by
+# one thread.
+_SLICE = 1 << 22
 
 # A chromosome with more keys than its bases divided by this is counted in
 # a dense array of its bases, and otherwise by sorting its keys: an array of
 # a chromosome's bases costs more to make and to scan than a few keys cost to
 # sort.
-_SPARSE_BASES = 32
+_SPARSE_BASES = 8
 
 # The counts of a chromosome are 32-bit until the keys given to it could
 # overflow that.
@@ -105,38 +109,96 @@ def _run_end(keys, i, slot):
 	return i
 
 
+def _nonzero(counts, a, b):
+	"""The number of the bases of counts[a:b] that are not zero."""
+
+	n = 0
+	for i in range(a, b):
+		n += counts[i] != 0
+
+	return n
+
+
+def _fill_nonzero(counts, a, b, scale, positions, values):
+	"""The bases of counts[a:b] that are not zero and their counts times
+	`scale`, into `positions` and `values`, which hold exactly that many."""
+
+	n = 0
+	i = a
+	while i < b:
+		end = min(i + 64, b)
+		# Most blocks of a sparse chromosome are all zero, and this test of
+		# one is vectorized where the loop that fills is not.
+		found = 0
+		for j in range(i, end):
+			found |= counts[j]
+		if found != 0:
+			for j in range(i, end):
+				if counts[j] != 0:
+					positions[n] = j
+					values[n] = counts[j] * scale
+					n += 1
+		i = end
+
+
+def _distinct(keys):
+	"""The number of distinct values in the sorted `keys`, not empty."""
+
+	n = 1
+	for i in range(1, len(keys)):
+		n += keys[i] != keys[i - 1]
+
+	return n
+
+
+def _fill_distinct(keys, base, scale, positions, values):
+	"""Each distinct value of the sorted `keys` less `base`, and how often it
+	occurs times `scale`, into `positions` and `values`."""
+
+	n, start = 0, 0
+	for i in range(1, len(keys) + 1):
+		if i == len(keys) or keys[i] != keys[start]:
+			positions[n] = keys[start] - base
+			values[n] = (i - start) * scale
+			n += 1
+			start = i
+
+
 _compiled = []
 
 
 def _kernels():
-	"""_count_run and _run_end compiled with numba."""
+	"""_count_run, _run_end, _nonzero, _fill_nonzero, _distinct and
+	_fill_distinct compiled with numba."""
 
 	if not _compiled:
-		_compiled.extend([_jit(_count_run), _jit(_run_end)])
+		_compiled.extend([_jit(func) for func in (_count_run, _run_end,
+			_nonzero, _fill_nonzero, _distinct, _fill_distinct)])
 
 	return _compiled
 
 
-def _count_sorted(parts, size):
-	"""The distinct positions of the keys in `parts`, all on one chromosome of
-	`size` bases, that are inside it, with how often each occurs, and the
-	number of keys outside it."""
+def _dense_entries(counts, a, b, scale):
+	"""The (positions, values) of the bases of counts[a:b] with a count."""
 
-	keys = numpy.concatenate(parts) if len(parts) > 1 else parts[0]
-	keys.sort()
-	first = numpy.empty(len(keys), dtype=bool)
-	first[0] = True
-	numpy.not_equal(keys[1:], keys[:-1], out=first[1:])
-	starts = numpy.flatnonzero(first)
-	del first
+	_, _, nonzero, fill, _, _ = _kernels()
+	n = nonzero(counts, a, b)
+	positions = numpy.empty(n, dtype=numpy.int64)
+	values = numpy.empty(n, dtype=numpy.float64)
+	fill(counts, a, b, scale, positions, values)
+	return positions, values
 
-	counts = numpy.diff(starts, append=len(keys))
-	positions = keys[starts]
-	positions &= _IV_KEY_STEP - 1
-	positions -= _IV_KEY_OFFSET
-	lo, hi = numpy.searchsorted(positions, [0, size])
-	lost = int(counts[:lo].sum()) + int(counts[hi:].sum())
-	return positions[lo:hi], counts[lo:hi], lost
+
+def _sorted_entries(keys, base, scale):
+	"""The (positions, values) of the sorted `keys`, whose base 0 is `base`."""
+
+	_, _, _, _, distinct, fill = _kernels()
+	n = distinct(keys) if len(keys) > 0 else 0
+	positions = numpy.empty(n, dtype=numpy.int64)
+	values = numpy.empty(n, dtype=numpy.float64)
+	if n > 0:
+		fill(keys, base, scale, positions, values)
+	return positions, values
 
 
 def _iter_keys(filename, scan, table, mode, args, bar, threads, missing):
@@ -172,19 +234,19 @@ def _iter_keys(filename, scan, table, mode, args, bar, threads, missing):
 
 def count_chromosomes(filename, args, chroms, sizes, idx, name, threads, emit):
 	"""Count the positions a tsv/bed file records, as `_read_intervals`
-	does, and call `emit(chrom, dense, positions, values)` with each
-	chromosome's counts when the file leaves it, as either `dense`, an array
-	of one count per base, or the `positions` of the bases with a count and
-	their `values`, the other two being None; the arrays are not used again.
-	Returns (missing, lost): the names not in `chroms` in the order they
-	were first encountered, and for each chromosome the positions that fell
-	outside its size.
+	does, and call `emit(chrom, dense, parts)` with each chromosome's counts
+	when the file leaves it, as either `dense`, an array of one count per base,
+	or `parts`, a list of arrays of its keys, the other being None; neither is
+	used again. Returns (missing, lost): the names not in `chroms` in the
+	order they were first encountered, and for each chromosome, in the order
+	encountered, the positions outside its size that were counted into a dense
+	array.
 
 	Raises _NotSorted when a chromosome comes back, _UnsupportedIntervals
 	when the file needs the per-line loop, and what reading it raises."""
 
 	scan, table, mode = _interval_setup(args, chroms)
-	count, run_end = _kernels()
+	count, run_end = _kernels()[:2]
 	missing = []
 	lost = {}
 	done = set()
@@ -194,12 +256,9 @@ def count_chromosomes(filename, args, chroms, sizes, idx, name, threads, emit):
 	def leave():
 		# The counts of the chromosome the file has left.
 		if dense is not None:
-			emit(chroms[slot], dense, None, None)
+			emit(chroms[slot], dense, None)
 		elif len(parts) > 0:
-			positions, values, out = _count_sorted(parts, sizes[slot])
-			if out > 0:
-				lost[chroms[slot]] = lost.get(chroms[slot], 0) + out
-			emit(chroms[slot], None, positions, values)
+			emit(chroms[slot], None, parts)
 
 	try:
 		for keys in _iter_keys(filename, scan, table, mode, args, bar, threads,
@@ -212,6 +271,7 @@ def count_chromosomes(filename, args, chroms, sizes, idx, name, threads, emit):
 					if here in done:
 						raise _NotSorted(chroms[here])
 					done.add(here)
+					lost[chroms[here]] = 0
 					slot, dense, counted, parts = here, None, 0, []
 
 				size = sizes[slot]
@@ -229,8 +289,7 @@ def count_chromosomes(filename, args, chroms, sizes, idx, name, threads, emit):
 							else numpy.uint32)
 						for part in parts:
 							_, out = count(part, 0, slot, dense, size)
-							if out > 0:
-								lost[chroms[slot]] = lost.get(chroms[slot], 0) + out
+							lost[chroms[slot]] += out
 						parts = []
 					continue
 
@@ -238,8 +297,7 @@ def count_chromosomes(filename, args, chroms, sizes, idx, name, threads, emit):
 					dense = dense.astype(numpy.uint64)
 				i, out = count(keys, i, slot, dense, size)
 				counted += len(keys)
-				if out > 0:
-					lost[chroms[slot]] = lost.get(chroms[slot], 0) + out
+				lost[chroms[slot]] += out
 
 		leave()
 	except BaseException:
@@ -265,50 +323,69 @@ def usable(args, cores):
 	return len(pooled) == 0
 
 
-def _write_counts(writer, track, chrom, counts, positions, values,
-		scale_factor):
-	"""Write a chromosome's counts into one track: `counts`, one per base,
-	`_SLICE` bases at a time as the entries of the bases that are not zero,
-	or the `values` at `positions`."""
+def _write_counts(writer, track, chrom, size, counts, parts, scale_factor,
+		pool, threads):
+	"""Write a chromosome's counts into one track, `_SLICE` bases at a time:
+	from `counts`, one per base, or from `parts`, its keys, which are emptied.
+	The slices are extracted on the `threads` threads of `pool`, or on this one
+	when it is None, and written in order. Returns the number of keys that
+	fell outside the `size` bases of the chromosome."""
 
+	lost = 0
 	if counts is None:
-		values = values.astype(numpy.float64)
-		values *= scale_factor
-		writer.write_sparse(chrom, positions, track, values)
-		return
+		keys = numpy.concatenate(parts) if len(parts) > 1 else parts[0]
+		parts.clear()
+		keys.sort()
+		base = ((int(keys[0]) >> _IV_KEY_SHIFT) << _IV_KEY_SHIFT) + _IV_KEY_OFFSET
+		edges = numpy.arange(0, size, _SLICE, dtype=numpy.int64)
+		bounds = numpy.searchsorted(keys, base + numpy.append(edges, size))
+		lost = int(bounds[0]) + len(keys) - int(bounds[-1])
+		jobs = [(_sorted_entries, keys[i:j], base, scale_factor)
+			for i, j in zip(bounds[:-1], bounds[1:]) if j > i]
+	else:
+		jobs = [(_dense_entries, counts, a, min(a + _SLICE, size), scale_factor)
+			for a in range(0, size, _SLICE)]
 
-	for a in range(0, len(counts), _SLICE):
-		piece = counts[a:a + _SLICE]
-		positions = numpy.flatnonzero(piece)
-		if len(positions) == 0:
-			continue
+	def write(positions, values):
+		if len(positions) > 0:
+			writer.write_sparse(chrom, positions, track, values)
 
-		values = piece[positions].astype(numpy.float64)
-		values *= scale_factor
-		positions += a
-		writer.write_sparse(chrom, positions, track, values)
+	if pool is None:
+		for job in jobs:
+			write(*job[0](*job[1:]))
+		return lost
+
+	# No more slices wait than there are threads, so that the entries held do
+	# not grow with the chromosome.
+	pending = collections.deque()
+	for job in jobs:
+		pending.append(pool.submit(*job))
+		if len(pending) > threads:
+			write(*pending.popleft().result())
+	while pending:
+		write(*pending.popleft().result())
+
+	return lost
 
 
-def _spill(directory, k, chrom_index, counts, positions, values):
+def _spill(directory, k, chrom_index, counts, parts):
 	"""Keep one chromosome's counts in a file of `directory` for file `k`."""
 
 	stem = os.path.join(directory, "{}.{}".format(k, chrom_index))
 	if counts is not None:
 		numpy.save(stem + ".dense.npy", counts)
 	else:
-		numpy.save(stem + ".positions.npy", positions)
-		numpy.save(stem + ".values.npy", values)
+		numpy.save(stem + ".keys.npy", numpy.concatenate(parts))
 
 
 def _unspill(directory, k, chrom_index):
-	"""The (counts, positions, values) `_spill` kept, or None."""
+	"""The (counts, parts) `_spill` kept, or None."""
 
 	stem = os.path.join(directory, "{}.{}".format(k, chrom_index))
 	if os.path.exists(stem + ".dense.npy"):
-		return numpy.load(stem + ".dense.npy", mmap_mode="r"), None, None
-	if os.path.exists(stem + ".positions.npy"):
-		return None, numpy.load(stem + ".positions.npy"), numpy.load(
-			stem + ".values.npy")
+		return numpy.load(stem + ".dense.npy", mmap_mode="r"), None
+	if os.path.exists(stem + ".keys.npy"):
+		return None, [numpy.load(stem + ".keys.npy")]
 
 
 def _write_file(args, chrom_sizes, cores, tracks, groups, spill):
@@ -325,6 +402,12 @@ def _write_file(args, chrom_sizes, cores, tracks, groups, spill):
 	lost, missing = {}, []
 	directory = tempfile.mkdtemp(prefix="figwig-bam2fw-") if spill else None
 
+	# With one core everything is on this thread. With more, a chromosome is
+	# written on `back` while the next is read, and its slices are extracted on
+	# `pool`.
+	pool = ThreadPoolExecutor(cores) if cores > 1 else None
+	back = ThreadPoolExecutor(1) if cores > 1 else None
+
 	try:
 		with FigWigWriter(args.name + '.fw', chrom_sizes, tracks,
 				genome=args.genome, tile=args.tile, groups=groups, level=args.level,
@@ -336,32 +419,65 @@ def _write_file(args, chrom_sizes, cores, tracks, groups, spill):
 					for name in names]
 				track = writer._select(names)[0][0]
 				last = [-1]
+				writing = []
+				outside = {}
 
-				def emit(chrom, counts, positions, values):
+				def write(chrom, counts, parts):
+					outside[chrom] = _write_counts(writer, track, chrom,
+						sizes[index[chrom]], counts, parts, args.scale_factor, pool,
+						cores)
+
+				def wait():
+					while writing:
+						writing.pop().result()
+
+				def emit(chrom, counts, parts):
+					if not spill:
+						if index[chrom] < last[0]:
+							wait()
+							raise _NotInOrder(chrom)
+						last[0] = index[chrom]
+
+					# One chromosome at most is being written, so that no more
+					# than two are held.
+					wait()
 					if spill:
-						_spill(directory, k, index[chrom], counts, positions, values)
-						return
-					if index[chrom] < last[0]:
-						raise _NotInOrder(chrom)
-					last[0] = index[chrom]
-					_write_counts(writer, track, chrom, counts, positions, values,
-						args.scale_factor)
+						_spill(directory, k, index[chrom], counts, parts)
+					elif back is None:
+						write(chrom, counts, parts)
+					else:
+						writing.append(back.submit(write, chrom, counts, parts))
 
-				file_missing, file_lost = count_chromosomes(filename, args, chroms,
-					sizes, k, filename.split("/")[-1], cores, emit)
+				try:
+					file_missing, file_lost = count_chromosomes(filename, args,
+						chroms, sizes, k, filename.split("/")[-1], cores, emit)
+					wait()
+				finally:
+					# Nothing may still be writing when the writer closes.
+					if writing:
+						writing[0].exception()
+
 				missing.append(file_missing)
-				for chrom, n in file_lost.items():
-					lost[chrom] = lost.get(chrom, 0) + n
 
 				if spill:
 					for chrom in chroms:
 						kept = _unspill(directory, k, index[chrom])
 						if kept is not None:
-							_write_counts(writer, track, chrom, *kept, args.scale_factor)
+							write(chrom, *kept)
+							del kept
 							for name in os.listdir(directory):
 								if name.startswith("{}.{}.".format(k, index[chrom])):
 									os.remove(os.path.join(directory, name))
+
+				for chrom, n in file_lost.items():
+					n += outside.get(chrom, 0)
+					if n > 0:
+						lost[chrom] = lost.get(chrom, 0) + n
 	finally:
+		if back is not None:
+			back.shutdown()
+		if pool is not None:
+			pool.shutdown()
 		if directory is not None:
 			shutil.rmtree(directory, ignore_errors=True)
 

@@ -1930,9 +1930,9 @@ def spy(monkeypatch):
 	def wrapper(filename, args, chroms, sizes, idx, name, threads, emit):
 		record["calls"] += 1
 
-		def watch(chrom, dense, positions, values):
+		def watch(chrom, dense, parts):
 			record["emitted"].append((chrom, dense is not None))
-			emit(chrom, dense, positions, values)
+			emit(chrom, dense, parts)
 
 		return original(filename, args, chroms, sizes, idx, name, threads, watch)
 
@@ -2023,6 +2023,26 @@ def test_dense_and_sorted_counting_agree(tmp_path, stream_sizes, monkeypatch,
 		stream_sizes, monkeypatch, "-f", "-ns", "2", "-p", "1"))
 
 
+@pytest.mark.parametrize("bases", [0, 10**9])
+@pytest.mark.parametrize("cores", ["1", "3"])
+def test_chromosomes_written_in_slices(tmp_path, stream_sizes, monkeypatch,
+		capsys, bases, cores):
+	"""A chromosome extracted a tile at a time, from an array or from its keys,
+	gives the file and the discarded entries of one extracted whole."""
+
+	monkeypatch.setattr(figwig._stream, "_SPARSE_BASES", bases)
+	path = str(write_intervals(tmp_path / "rows.tsv", stream_rows(6)))
+	flags = ("-f", "-t", "1024", "-sf", "2.5", "-p", cores)
+	whole = bam2fw(tmp_path / "one", [path], stream_sizes, *flags)
+	said = capsys.readouterr().out
+	monkeypatch.setattr(figwig._stream, "_SLICE", 1024)
+	sliced = bam2fw(tmp_path / "many", [path], stream_sizes, *flags)
+	assert capsys.readouterr().out == said
+	assert "discarded" in said
+	with open(sliced, "rb") as a, open(whole, "rb") as b:
+		assert a.read() == b.read()
+
+
 def test_dense_counts_turn_into_64_bit(tmp_path, stream_sizes, monkeypatch):
 	monkeypatch.setattr(figwig._stream, "_SPARSE_BASES", 10**9)
 	monkeypatch.setattr(figwig._stream, "_LIMIT", 50)
@@ -2030,10 +2050,9 @@ def test_dense_counts_turn_into_64_bit(tmp_path, stream_sizes, monkeypatch):
 	seen = []
 	original = figwig._stream._write_counts
 
-	def watch(writer, track, chrom, counts, positions, values, scale_factor):
+	def watch(writer, track, chrom, size, counts, *args):
 		seen.append(counts.dtype)
-		return original(writer, track, chrom, counts, positions, values,
-			scale_factor)
+		return original(writer, track, chrom, size, counts, *args)
 
 	monkeypatch.setattr(figwig._stream, "_write_counts", watch)
 	streamed = bam2fw(tmp_path / "stream", [path], stream_sizes, "-f", "-p", "1")
