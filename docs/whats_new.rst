@@ -20,6 +20,10 @@ Reading
 
 	- ``SparseWindows.to_scipy()`` gives the entries of ``FigWigReader.read(..., sparse=True)`` as a scipy CSR matrix with one row per window, the dense read reshaped to (windows, tracks x width), without building the dense array. It needs scipy, which the new ``scipy`` extra installs. See :doc:`figwig`.
 
+	- ``FigWigReader.read`` and ``read_figwig`` take ``sparse="csr"``, which reads that matrix straight from the file. Against ``read(..., sparse=True).to_scipy()`` on 8 threads it takes about half the time and a tenth of the memory for 1,024 windows of 10,246 cells (64 ms and 48 MB, for a matrix of 34 MB), and is at least as fast in every dtype. See :doc:`benchmarks`.
+
+	- A read of distinct tracks from a file in position order no longer builds a dict of them, which took about half of a small read of 100,000 tracks.
+
 Platforms
 ---------
 

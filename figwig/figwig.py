@@ -63,6 +63,13 @@ from ._cast import _Conversion
 from ._cast import _cast_values
 from ._cast import _check_cast
 from ._cast import _check_dtype
+from ._csr import _ASSEMBLE_PER_THREAD
+from ._csr import _CSR_BATCH_BYTES
+from ._csr import _CSR_BLOCK_BYTES
+from ._csr import _Store
+from ._csr import _assemble
+from ._csr import _csr_blocks
+from ._csr import _csr_tiles
 from ._figwig_kernels import _BLOCK_ENTRIES
 from ._figwig_kernels import _CRC_TABLES
 from ._figwig_kernels import _crcs_of
@@ -317,6 +324,30 @@ _LIVE = numpy.dtype([('tile', '<u4'), ('kind', 'u1'), ('size', '<u4'),
 _LIVE_FIELDS = ('tile', 'kind', 'size', 'raw', 'crc')
 
 
+def _csr_array(asker):
+	"""scipy's CSR class, for `asker`, what in the call needs it."""
+
+	try:
+		from scipy.sparse import csr_array
+	except ImportError as e:
+		raise ImportError("{} needs scipy: install figwig[scipy].".format(
+			asker)) from e
+	return csr_array
+
+
+def _check_csr_dtype(dtype):
+	if dtype == numpy.float16:
+		raise ValueError("scipy's sparse arrays do not support float16; read "
+			"with dtype='float32'.")
+
+
+def _index_dtype(largest):
+	"""The type of a CSR matrix's indices, none of them above `largest`."""
+
+	return numpy.int32 if largest <= numpy.iinfo(numpy.int32).max else \
+		numpy.int64
+
+
 class SparseWindows(NamedTuple):
 	"""The nonzero bases of a read of windows, as entries.
 
@@ -341,7 +372,8 @@ class SparseWindows(NamedTuple):
 		dense read reshaped to (windows, channels * width). A window without
 		entries is an empty row, and a NaN value is an entry. A base past
 		the end of its chromosome has no entry and so reads as 0, where a
-		dense read into a float type gives NaN.
+		dense read into a float type gives NaN. A read with `sparse='csr'`
+		gives the same matrix without holding the entries.
 
 		The entries are already in the matrix's order, so nothing is sorted,
 		and the matrix's data is `values` itself, not a copy. Its indices are
@@ -354,21 +386,14 @@ class SparseWindows(NamedTuple):
 			The value of every base of every window, of the dtype of `values`.
 		"""
 
-		try:
-			from scipy.sparse import csr_array
-		except ImportError as e:
-			raise ImportError("to_scipy needs scipy: install figwig[scipy].") from e
+		csr_array = _csr_array("to_scipy")
 		if not isinstance(self.values, numpy.ndarray):
 			raise TypeError("to_scipy takes entries in host memory, not {}; read "
 				"without device=.".format(type(self.values).__name__))
-		if self.values.dtype == numpy.float16:
-			raise ValueError("scipy's sparse arrays do not support float16; read "
-				"with dtype='float32'.")
+		_check_csr_dtype(self.values.dtype)
 
 		n, n_channels, width = self.shape
-		largest = max(n_channels * width, len(self.values))
-		index = numpy.int32 if largest <= numpy.iinfo(numpy.int32).max else \
-			numpy.int64
+		index = _index_dtype(max(n_channels * width, len(self.values)))
 		columns = (self.channels * width + self.offsets).astype(index)
 		bounds = numpy.searchsorted(self.rows, numpy.arange(n + 1)).astype(index)
 		return csr_array((self.values, columns, bounds), shape=(n, n_channels *
@@ -5101,11 +5126,11 @@ class FigWigReader:
 	def read(self, chroms: str | list[str] | numpy.ndarray, starts: list[int] |
 		numpy.ndarray, width: int, tracks: str | int | list | None = None,
 		out: numpy.ndarray | None = None, dtype=None, n_jobs: int = 8,
-		sparse: bool = False, labels: list | numpy.ndarray | None = None,
+		sparse: bool | str = False, labels: list | numpy.ndarray | None = None,
 		bins: int | None = None, nan: str = 'propagate', device: str | int |
 		None = None, channels: str | None = None, items: str | None = None,
 		absent: str = 'raise', cast: str = 'raise', return_counts: bool = False
-		) -> numpy.ndarray | SparseWindows | tuple:
+		) -> numpy.ndarray | SparseWindows | scipy.sparse.csr_array | tuple:
 		"""Read the per-base values of many windows of one width.
 
 		Window j is [starts[j], starts[j] + width) on chroms[j], and its
@@ -5176,9 +5201,14 @@ class FigWigReader:
 			The most threads to use, or -1 for one per CPU; a read uses one
 			thread per 64 chunks it touches, up to this many. Default is 8.
 
-		sparse: bool, optional
-			Whether to return the nonzero bases as entries instead of a dense
-			array. Default is False.
+		sparse: bool or str, optional
+			Whether to return the nonzero bases instead of a dense array: True
+			gives them as entries, and 'csr' as a scipy CSR matrix with a row per
+			window, base b of channel c in column c * width + b, the matrix
+			`SparseWindows.to_scipy` gives. 'csr' builds the matrix straight from
+			the file, in less time and in little more memory than the matrix
+			takes, unless a track is named twice. It needs the `scipy` extra, and
+			takes neither float16 nor `device`. Default is False.
 
 		labels: list or numpy.ndarray of int, or None, optional
 			One label per track read, from 0, or -1 to leave the track out,
@@ -5246,9 +5276,9 @@ class FigWigReader:
 
 		Returns
 		-------
-		out: numpy.ndarray, cupy.ndarray or SparseWindows
+		out: numpy.ndarray, cupy.ndarray, SparseWindows or scipy.sparse.csr_array
 			The value of every base of every window in every track, dense;
-			or the nonzero bases as entries with `sparse`; or the sums per
+			or the nonzero bases as entries or a matrix with `sparse`; or the sums per
 			label with `labels`, or per bin with `bins`; or, with `channels`,
 			(n, items, channels, width).
 
@@ -5300,6 +5330,12 @@ class FigWigReader:
 			xp = _cupy()
 		else:
 			xp = numpy
+		if isinstance(sparse, str):
+			entries = numpy.zeros(n, dtype=y.indptr.dtype)
+			entries[rows] = numpy.diff(y.indptr)
+			bounds = numpy.concatenate([[0], numpy.cumsum(entries)]).astype(
+				y.indptr.dtype)
+			return type(y)((y.data, y.indices, bounds), shape=(n, y.shape[1]))
 		if sparse:
 			return SparseWindows(xp.asarray(rows)[y.rows], y.channels, y.offsets,
 				y.values, (n,) + tuple(y.shape[1:]))
@@ -5751,10 +5787,16 @@ class FigWigReader:
 		if len(unknown) > 0:
 			raise ValueError(_unknown_chromosome(unknown[0], self.chrom_sizes))
 		windows.check_range()
+		if not isinstance(sparse, (bool, numpy.bool_)) and sparse != 'csr':
+			raise ValueError("sparse must be True, False or 'csr', not {!r}.".format(
+				sparse))
+		csr = sparse == 'csr'
 		if sparse and (labels is not None or bins is not None):
 			raise ValueError("sparse cannot be given with labels or bins.")
 		if sparse and out is not None:
 			raise ValueError("out cannot be given with sparse=True.")
+		if csr:
+			csr_array = _csr_array("sparse='csr'")
 
 		if bins is not None:
 			if isinstance(bins, bool) or not isinstance(bins, (int,
@@ -5850,8 +5892,14 @@ class FigWigReader:
 			dtype=numpy.int64)[windows.codes]
 		starts = windows.starts
 		lengths = self._lengths[tids]
+		# A plain read of distinct tracks, each its own channel, needs no dict of
+		# them, which for a read of 100,000 is most of what it takes.
 		first_channel, copies = {}, []
-		for channel, i in enumerate(ids.tolist()):
+		seen = numpy.zeros(len(self._file_tracks), dtype=bool)
+		seen[ids] = True
+		distinct = labels is None and pairs is None and self.order == \
+			'positions' and int(numpy.count_nonzero(seen)) == len(ids)
+		for channel, i in enumerate([] if distinct else ids.tolist()):
 			if i in first_channel:
 				copies.append((channel, first_channel[i]))
 			else:
@@ -5864,14 +5912,24 @@ class FigWigReader:
 
 		# The tasks come first, since the threads and the copies follow
 		# them; they get their output once it is allocated.
-		mode = 'list' if sparse else 'sum' if summing else 'dense'
+		if csr:
+			_check_csr_dtype(dtype)
+			if copies:
+				# A track named twice is an entry in two places, which the entries
+				# are sorted for.
+				return self._read(chroms, starts, width, tracks, None, dtype, n_jobs,
+					True, None, None, None, cast=cast, counts=counts).to_scipy()
+			store = _Store(dtype, conversion, _index_dtype(n_channels * width))
+		mode = 'csr' if csr else 'list' if sparse else 'sum' if summing else \
+			'dense'
 		accumulate = labels is not None
 		cut_inside = False
 		if self.order == 'positions' and pairs is not None:
 			tasks, n_threads, cut_inside = self._plan_paired(pairs, tids, starts,
 				lengths, width, mode, bins or 1, stops, nan_mode, n_jobs)
 		elif self.order == 'positions':
-			read_ids = numpy.array(list(first_channel), dtype=numpy.int64)
+			read_ids = ids if distinct else numpy.array(list(first_channel),
+				dtype=numpy.int64)
 			groups_read = numpy.unique(self._group_of[read_ids]).tolist()
 			tiles = _window_tiles(self.tile, self._tile_offsets, tids, starts,
 				lengths, width, stops)
@@ -5894,7 +5952,8 @@ class FigWigReader:
 					'dense' else 0
 				n_threads = min(n_threads, max(_MIN_READ_THREADS, read_bytes //
 					_THREAD_READ_BYTES + out_bytes // _THREAD_OUT_BYTES))
-			channels = numpy.array(list(first_channel.values()), dtype=numpy.int64)
+			channels = numpy.arange(len(ids)) if distinct else numpy.array(list(
+				first_channel.values()), dtype=numpy.int64)
 			# The tracks read, grouped once: a scan per group would cost
 			# tracks times groups on a read of thousands of each.
 			by_group = numpy.argsort(self._group_of[read_ids], kind='stable')
@@ -6016,6 +6075,22 @@ class FigWigReader:
 					numpy.float32 and not copies and self._exact_sums(ids, terms,
 					2.0 ** 24)):
 				inner = numpy.zeros(shape, dtype=numpy.float64)
+
+		if csr:
+			for task in tasks:
+				task.store = store
+			self._run(tasks, n_threads)
+			if conversion is not None:
+				found = sum((task.entries.tallies[0] for task in tasks), numpy.zeros(
+					3, dtype=numpy.int64))
+				self._settle_counts(conversion, cast, found.tolist(), counts)
+
+			def each(m, task, entries):
+				threads = min(n_threads, m, 1 + entries // _ASSEMBLE_PER_THREAD)
+				_each(self._pool_for(threads) if threads > 1 else None, m, task)
+
+			return csr_array(_assemble(tasks, store, n, dtype, each), shape=(n,
+				n_channels * width))
 
 		if n == 0:
 			if sparse:
@@ -6453,6 +6528,8 @@ class FigWigReader:
 				share = max(share, min(read_bytes // (n_threads *
 					_READ_BATCHES_PER_THREAD), n_threads * _GROUP_BATCH_BYTES))
 			cap = max(int(bounds.max()), min(_BATCH_BYTES, share))
+		if mode == 'csr':
+			cap = max(int(bounds.max()), min(cap, _CSR_BATCH_BYTES))
 
 		# Batches of chunks, cut where a batch would hold too many bytes
 		# before compression or too many chunks; a binned read's batches
@@ -6606,8 +6683,9 @@ class FigWigReader:
 			prepend=-1)), [len(inverse)]])
 
 		cuts, totals, _ = _batch_cuts(bounds, numpy.ones(len(bounds),
-			dtype=numpy.int64), int(_BATCH_BYTES), int(_batch_chunks(len(unique),
-			n_jobs)), numpy.zeros(0, dtype=numpy.bool_), False)
+			dtype=numpy.int64), int(_CSR_BLOCK_BYTES if mode == 'csr' else
+			_BATCH_BYTES), int(_batch_chunks(len(unique), n_jobs)), numpy.zeros(0,
+			dtype=numpy.bool_), False)
 		tasks = []
 		for a, b, total_bytes in zip(cuts[:-1].tolist(), cuts[1:].tolist(),
 				totals.tolist()):
@@ -6801,11 +6879,13 @@ class FigWigReader:
 		# not compiled yet; a kernel another kind of read uses does not
 		# matter, or every read would start with a serial task.
 		if isinstance(tasks[0], _BlockTask):
-			kernels = (_read_blocks, _check_blocks)
+			kernels = (_csr_blocks if tasks[0].mode == 'csr' else _read_blocks,
+				_check_blocks)
 		elif isinstance(tasks[0], _BandTask):
 			kernels = (_read_groups,)
 		else:
-			kernels = (_list_tiles if tasks[0].mode == 'list' else _read_tiles,
+			kernels = (_csr_tiles if tasks[0].mode == 'csr' else _list_tiles if
+				tasks[0].mode == 'list' else _read_tiles,
 				_check_chunks_few if tasks[0].few() else _check_chunks)
 		if _fast_loader() is not None:
 			kernels += (_load_chunks,)
@@ -7429,6 +7509,12 @@ class _Task:
 			data = numpy.zeros(8, dtype=numpy.uint8)
 			positions = numpy.zeros(0, dtype=numpy.int64)
 
+		if self.mode == 'csr':
+			self.entries = self.store.fill(_csr_tiles, (reader.tile, data,
+				positions, self.kinds, len(self.slots), self.slots, pair_chunks,
+				self.pair_bases, self.pair_starts, self.width), len(pair_chunks))
+			return
+
 		if self.mode == 'list':
 			# The count takes empty arrays of the entries' type, so that both
 			# calls are one compile.
@@ -7556,6 +7642,12 @@ class _BlockTask:
 			raise ValueError("a block of {} cannot be read: it is corrupt, or the "
 				"file is truncated.".format(reader.path))
 
+		if self.mode == 'csr':
+			self.entries = self.store.fill(_csr_blocks, (data, positions, kinds,
+				n_entries, self.pair_blocks, self.pair_slots, self.pair_starts,
+				self.width), len(self.pair_blocks))
+			return
+
 		empty = numpy.zeros(0, dtype=numpy.int64)
 		out = self.out if self.out is not None else numpy.zeros((1, 1, 1),
 			dtype=numpy.float32)
@@ -7630,11 +7722,12 @@ def is_figwig(path: str | os.PathLike) -> bool:
 def read_figwig(figwig: str | os.PathLike | FigWigReader, chroms: str |
 	list[str] | numpy.ndarray, starts: list[int] | numpy.ndarray, width: int,
 	tracks: str | int | list | None = None, out: numpy.ndarray | None = None,
-	dtype=None, n_jobs: int = 8, sparse: bool = False, labels: list |
+	dtype=None, n_jobs: int = 8, sparse: bool | str = False, labels: list |
 	numpy.ndarray | None = None, bins: int | None = None, nan: str =
 	'propagate', device: str | int | None = None, channels: str | None = None,
 	items: str | None = None, absent: str = 'raise', cast: str = 'raise',
-	return_counts: bool = False) -> numpy.ndarray | SparseWindows | tuple:
+	return_counts: bool = False) -> (numpy.ndarray | SparseWindows |
+	scipy.sparse.csr_array | tuple):
 	"""Read the per-base values of many windows of one width from a figwig
 	file.
 
@@ -7673,8 +7766,9 @@ def read_figwig(figwig: str | os.PathLike | FigWigReader, chroms: str |
 	n_jobs: int, optional
 		The most threads to use, or -1 for one per CPU. Default is 8.
 
-	sparse: bool, optional
-		Whether to return the nonzero bases as entries; see
+	sparse: bool or str, optional
+		Whether to return the nonzero bases as entries, or with 'csr' as a
+		scipy CSR matrix; see
 		`FigWigReader.read`. Default is False.
 
 	labels: list or numpy.ndarray of int, or None, optional

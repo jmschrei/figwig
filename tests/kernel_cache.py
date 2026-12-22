@@ -151,7 +151,7 @@ TASKS = {
 	'cast': [('cast', dtype) for dtype in CAST_DTYPES] + [('entries', None)] + [
 		('read', dtype) for dtype in ('int32', 'float64')],
 	'rest': [('add', dtype) for dtype in ('int64', 'float32')] + [('read', dtype)
-		for dtype in DTYPES] + [('entries', None)],
+		for dtype in DTYPES] + [('entries', None), ('csr', None)],
 }
 
 
@@ -187,7 +187,8 @@ def compile_one(task):
 				reader.sums('chr1', starts, [40, 90], tracks=[0, 1], paired=True,
 					dtype=dtype, n_jobs=1)
 			else:
-				reader.read('chr1', starts, 50, sparse=True, n_jobs=1)
+				reader.read('chr1', starts, 50, sparse='csr' if kind == 'csr' else
+					True, n_jobs=1)
 	return task
 
 

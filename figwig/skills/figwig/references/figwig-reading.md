@@ -45,6 +45,7 @@ totals = fw.sums(chroms, starts, starts + [900, 2114, 410], tracks=tracks)  # pe
 | `read(chroms, starts, width)` | dense `(n, tracks, width)`; raises past 8 GiB unless `out=` is given |
 | `tracks=` a list of names or indices | channel `i` is `tracks[i]`; one name gives `(n, width)` |
 | `sparse=True` | `SparseWindows(rows, channels, offsets, values, shape)`, sorted by row, channel, offset; `.to_scipy()` gives a CSR matrix `(n, tracks * width)`, a row per window, base `b` of track `c` in column `c * width + b` (needs scipy). For positions by tracks, `scipy.sparse.coo_array((values, (rows * width + offsets, channels)), shape=(n * width, channels))` |
+| `sparse="csr"` | that CSR matrix straight from the file, faster and in little more memory than the matrix; prefer it to `.to_scipy()`. Not float16, not with `device=` |
 | `labels=` one int per track read, -1 skips | `(n, labels, width)` sums: pseudobulks in the read |
 | `bins=` a divisor of `width` | `(n, tracks, width // bins)` sums; `bins=width` is each window's total |
 | `sums(chroms, starts, ends)` | `(n, tracks)` totals over intervals of any lengths |
@@ -117,8 +118,9 @@ unless the file was written so.
 
 Never read thousands of cells densely (64 windows × 2,114 bp × 10,000
 cells is 1.4 GB of zeros as uint8): ask for `labels=` or `sparse=True`. A sparse
-read costs about 40 bytes of memory per entry besides the 25 of the returned
-arrays, so it is for tracks that are mostly zero. `sums(..., paired=True)` takes one track per interval and sums
+read of entries costs about 40 bytes of memory per entry besides the 25 of the
+returned arrays, and `sparse="csr"` the 5 to 12 of the matrix, so they are for
+tracks that are mostly zero. `sums(..., paired=True)` takes one track per interval and sums
 interval `i` over `tracks[i]` alone, for reads whose spans are their own
 tracks; a sum of every read over every interval is quadratic. For per-cell
 slices over the genome (`read_entries`), the file wants track order
