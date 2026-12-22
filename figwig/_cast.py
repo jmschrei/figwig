@@ -177,7 +177,7 @@ def _cast_values(values, out, conv, ends, counts):
 	"""out[i] = values[i] for every i, each stored as `_cast_value` says,
 	counted in row 0 of `counts`."""
 
-	_cast_row(out, values, values.shape[0], conv, ends, counts, 0)
+	_cast_row(out, values, values.shape[0], conv, ends, counts, int(0))
 
 
 _CASTS = ('raise', 'round')
