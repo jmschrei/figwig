@@ -45,8 +45,8 @@ ENV = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
 	MKL_NUM_THREADS="1")
 
 
-# Every test here runs the real command line, `figwig bam2bw`, in a
-# subprocess and reads the bigWigs back. That is the contract users depend on:
+# Most tests here run the real command line, `figwig bam2bw`, and read the
+# bigWigs back. That is the contract users depend on:
 # the flags, the two-or-one output files, and the numbers inside them. These
 # are bam2bw's own tests, run against figwig's version of it.
 #
@@ -75,8 +75,7 @@ ENV = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
 #    minus   chr1 {339: 2, 419: 1}    chr2 {89: 1}
 #
 # for a total of eight counted reads, which is a power of two so that the
-# read-depth normalized values stay exactly representable as float32 and can
-# still be compared to four decimal places.
+# read-depth normalized values are exact in float32 and are compared as such.
 
 CHROM_SIZES = [("chr1", 1000), ("chr2", 500), ("chr3", 200)]
 BAM_CHROM_SIZES = CHROM_SIZES + [("chrUN", 100)]
@@ -456,8 +455,9 @@ def test_requires_an_input_file(run, sizes):
 	assert process.returncode == 2
 
 
-def test_missing_input_file(run, sizes, tmp_path):
-	process = run(tmp_path / "does_not_exist.bam", "-s", sizes)
+@pytest.mark.parametrize("extension", ["bam", "sam"])
+def test_missing_input_file(run, sizes, tmp_path, extension):
+	process = run(tmp_path / ("does_not_exist." + extension), "-s", sizes)
 
 	assert process.returncode != 0
 
@@ -471,49 +471,13 @@ def test_missing_sizes_file(run, bam, tmp_path):
 ## Chromosome sizes and FASTA input
 
 
-def test_chrom_sizes_sets_the_header(stranded, bam, sizes):
-	pos, neg = stranded(bam, "-s", sizes)
-
-	assert list(pos.keys()) == ["chr1", "chr2", "chr3"]
-	assert list(neg.keys()) == ["chr1", "chr2", "chr3"]
-
-
-def test_chrom_not_in_sizes_is_absent_from_output(stranded, bam, sizes):
-	pos, neg = stranded(bam, "-s", sizes)
-
-	assert "chrUN" not in pos
-	assert "chrUN" not in neg
-
-
 @pytest.mark.parametrize("extension", FASTA_EXTENSIONS)
-def test_fasta_is_accepted(stranded, bam, fastas, extension):
-	pos, neg = stranded(bam, "-s", fastas[extension])
-
-	assert list(pos.keys()) == ["chr1", "chr2", "chr3"]
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 200])
-	assert_array_almost_equal(counts, [2, 1], 4)
-
-
-@pytest.mark.parametrize("extension", FASTA_EXTENSIONS)
-def test_fasta_lengths_match_chrom_sizes(run, bam, fastas, tmp_path,
-	extension):
+def test_fasta_is_accepted(stranded, bam, fastas, tmp_path, extension):
 	"""The lengths only reach the bigWig header, so a FASTA read wrongly
 	produces a correct-looking track over a wrong chromosome."""
 
-	process = run(bam, "-s", fastas[extension])
-	assert process.returncode == 0
-
+	assert stranded(bam, "-s", fastas[extension]) == (PLUS, MINUS)
 	assert chrom_lengths(tmp_path / "out.+.bw") == dict(CHROM_SIZES)
-
-
-@pytest.mark.parametrize("extension", FASTA_EXTENSIONS)
-def test_fasta_matches_chrom_sizes(stranded, bam, sizes, fastas, extension):
-	from_sizes, _ = stranded(bam, "-s", sizes, name="sizes")
-	from_fasta, _ = stranded(bam, "-s", fastas[extension], name="fasta")
-
-	assert from_sizes == from_fasta
 
 
 def test_chrom_sizes_order_is_preserved(stranded, bam, tmp_path):
@@ -546,184 +510,129 @@ def test_unstranded_writes_one_file(run, bam, sizes, tmp_path):
 	assert not (tmp_path / "out.-.bw").exists()
 
 
-## BAM: 5' ends, the default behaviour
+## The counts under each flag
 
 
-def test_bam_forward_reads(stranded, bam, sizes):
-	pos, _ = stranded(bam, "-s", sizes)
+def track(chr1, chr2, scale=1):
+	"""What `read_counts` gives for these counts times `scale`: chr3 has no
+	reads and is empty, and chrUN is not in the sizes file and is absent."""
 
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 200])
-	assert_array_almost_equal(counts, [2, 1], 4)
-
-	positions, counts = entries(pos, "chr2")
-	assert_array_almost_equal(positions, [50])
-	assert_array_almost_equal(counts, [1], 4)
+	return {"chr1": {k: v * scale for k, v in chr1.items()}, "chr2": {k: v * scale
+		for k, v in chr2.items()}, "chr3": {}}
 
 
-def test_bam_reverse_reads(stranded, bam, sizes):
-	_, neg = stranded(bam, "-s", sizes)
-
-	positions, counts = entries(neg, "chr1")
-	assert_array_almost_equal(positions, [339, 419])
-	assert_array_almost_equal(counts, [2, 1], 4)
-
-	positions, counts = entries(neg, "chr2")
-	assert_array_almost_equal(positions, [89])
-	assert_array_almost_equal(counts, [1], 4)
+# The 5' ends of READS, and the forward strand of INTERVALS, times a scale.
 
 
-def test_bam_chromosome_without_reads_is_empty(stranded, bam, sizes):
-	pos, neg = stranded(bam, "-s", sizes)
-
-	assert pos["chr3"] == {}
-	assert neg["chr3"] == {}
+def plus(scale=1):
+	return track({100: 2, 200: 1}, {50: 1}, scale)
 
 
-def test_bam_drops_unmapped_and_filtered_reads(stranded, bam, sizes):
-	pos, neg = stranded(bam, "-s", sizes)
-
-	# Nine reads plus one unmapped read go in; the unmapped read and the one
-	# on chrUN are dropped, leaving eight.
-	assert total(pos) + total(neg) == 8
+def minus(scale=1):
+	return track({339: 2, 419: 1}, {89: 1}, scale)
 
 
-## -f/--fragments
+def both(scale=1):
+	return track({100: 2, 200: 1, 339: 2, 419: 1}, {50: 1, 89: 1}, scale)
 
 
-def test_bam_fragments_forward(stranded, bam, sizes):
-	pos, _ = stranded(bam, "-s", sizes, "-f")
+PLUS, MINUS, NOTHING = plus(), minus(), track({}, {})
 
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 149, 200, 229])
-	assert_array_almost_equal(counts, [2, 2, 1, 1], 4)
+# Both ends of each read (-f), as they are and with the Tn5 shifts.
+PLUS_ENDS = track({100: 2, 149: 2, 200: 1, 229: 1}, {50: 1, 74: 1})
+MINUS_ENDS = track({300: 2, 339: 2, 400: 1, 419: 1}, {80: 1, 89: 1})
+PLUS_SHIFTED = track({104: 2, 144: 2, 204: 1, 224: 1}, {54: 1, 69: 1})
+# The reverse read on chr2 is 10 bases long, so its ends shift onto the same
+# position, where the counts add rather than overwrite.
+MINUS_SHIFTED = track({304: 2, 334: 2, 404: 1, 414: 1}, {84: 2})
 
-	positions, counts = entries(pos, "chr2")
-	assert_array_almost_equal(positions, [50, 74])
-	assert_array_almost_equal(counts, [1, 1], 4)
-
-
-def test_bam_fragments_reverse(stranded, bam, sizes):
-	_, neg = stranded(bam, "-s", sizes, "-f")
-
-	positions, counts = entries(neg, "chr1")
-	assert_array_almost_equal(positions, [300, 339, 400, 419])
-	assert_array_almost_equal(counts, [2, 2, 1, 1], 4)
-
-	positions, counts = entries(neg, "chr2")
-	assert_array_almost_equal(positions, [80, 89])
-	assert_array_almost_equal(counts, [1, 1], 4)
+# The Tn5 correction for ATAC-seq, +4 on one strand and -5 on the other. The
+# negative value is easy to break at the argparse level.
+TN5 = "-ps 4 -ns -5"
+CPM = 1000000
 
 
-def test_bam_fragments_double_the_signal(stranded, bam, sizes):
-	pos, neg = stranded(bam, "-s", sizes)
-	pos_f, neg_f = stranded(bam, "-s", sizes, "-f", name="frag")
+@pytest.mark.parametrize("files,flags,forward,reverse", [
+	("bam", "", PLUS, MINUS),
+	("sam", "", PLUS, MINUS),
+	("bed", "", PLUS, NOTHING),
+	# The defaults, given.
+	("bam", "-ps 0 -ns 0 -sf 1", PLUS, MINUS),
+	# Both ends, and the 3' ends, where the strands swap roles.
+	("bam", "-f", PLUS_ENDS, MINUS_ENDS),
+	("sam", "-f", PLUS_ENDS, MINUS_ENDS),
+	("bed", "-f", PLUS_ENDS, NOTHING),
+	("bed_gz", "-f", PLUS_ENDS, NOTHING),
+	("tsv", "-f", PLUS_ENDS, NOTHING),
+	("tsv_gz", "-f", PLUS_ENDS, NOTHING),
+	("bam", "-3p", track({149: 2, 229: 1}, {74: 1}), track({300: 2, 400: 1},
+		{80: 1})),
+	("bed", "-3p", track({149: 2, 229: 1}, {74: 1}), NOTHING),
+	# -ps moves the start of a read alone, and -ns its end alone.
+	("bam", "-ps 4", track({104: 2, 204: 1}, {54: 1}), MINUS),
+	("bam", "-ns 5", PLUS, track({344: 2, 424: 1}, {94: 1})),
+	("bam", TN5, track({104: 2, 204: 1}, {54: 1}), track({334: 2, 414: 1},
+		{84: 1})),
+	("bam", "-f " + TN5, PLUS_SHIFTED, MINUS_SHIFTED),
+	("bed", "-f " + TN5, PLUS_SHIFTED, NOTHING),
+	# A scale of 0 still writes the positions, with a value of 0.
+	("bam", "-sf 10", plus(10), minus(10)),
+	("bam", "-sf 0.5", plus(0.5), minus(0.5)),
+	("bam", "-sf 0", plus(0), minus(0)),
+	# Eight reads are counted, over both strands and every file, so with -r the
+	# values sum to 1, and to the scale with -sf.
+	("bam", "-r", plus(1 / 8), minus(1 / 8)),
+	("bam", "-r -sf 1000000", plus(CPM / 8), minus(CPM / 8)),
+	("bam", "-f -r", track({100: 2, 149: 2, 200: 1, 229: 1}, {50: 1, 74: 1},
+		1 / 16), track({300: 2, 339: 2, 400: 1, 419: 1}, {80: 1, 89: 1}, 1 / 16)),
+	("bam bam", "-r", plus(1 / 8), minus(1 / 8)),
+	("bam bam bam", "-p 3 -r -sf 1000000", plus(CPM / 8), minus(CPM / 8)),
+	# Several files add up, in any order and on any number of cores.
+	("bam", "-p 4", PLUS, MINUS),
+	("bam bam", "", plus(2), minus(2)),
+	("bam bam", "-v -p 2", plus(2), minus(2)),
+	("bam bam bam", "-p 1", plus(3), minus(3)),
+	("bam bam bam", "-p 2", plus(3), minus(3)),
+	("bam bed", "", plus(2), MINUS),
+	("bed bam", "", plus(2), MINUS),
+	("bam", "-z 0", PLUS, MINUS),
+	("bam", "-z 1", PLUS, MINUS),
+	("bam", "-z 4", PLUS, MINUS),
+])
+def test_stranded_counts(stranded, sizes, request, files, flags, forward,
+	reverse):
+	pos, neg = stranded(*map(request.getfixturevalue, files.split()), "-s", sizes,
+		*flags.split())
 
-	assert total(pos_f) + total(neg_f) == 2 * (total(pos) + total(neg))
-
-
-## -u/--unstranded
-
-
-def test_unstranded_merges_both_strands(unstranded, bam, sizes):
-	values = unstranded(bam, "-s", sizes)
-
-	positions, counts = entries(values, "chr1")
-	assert_array_almost_equal(positions, [100, 200, 339, 419])
-	assert_array_almost_equal(counts, [2, 1, 2, 1], 4)
-
-	positions, counts = entries(values, "chr2")
-	assert_array_almost_equal(positions, [50, 89])
-	assert_array_almost_equal(counts, [1, 1], 4)
-
-
-def test_unstranded_equals_sum_of_strands(stranded, unstranded, bam, sizes):
-	pos, neg = stranded(bam, "-s", sizes, name="stranded")
-	values = unstranded(bam, "-s", sizes, name="unstranded")
-
-	for chrom, _ in CHROM_SIZES:
-		merged = dict(pos[chrom])
-		for position, count in neg[chrom].items():
-			merged[position] = merged.get(position, 0) + count
-
-		assert values[chrom] == merged
-
-
-def test_unstranded_fragments(unstranded, bam, sizes):
-	values = unstranded(bam, "-s", sizes, "-f")
-
-	positions, counts = entries(values, "chr1")
-	assert_array_almost_equal(positions, [100, 149, 200, 229, 300, 339, 400,
-		419])
-	assert_array_almost_equal(counts, [2, 2, 1, 1, 2, 2, 1, 1], 4)
-
-	positions, counts = entries(values, "chr2")
-	assert_array_almost_equal(positions, [50, 74, 80, 89])
-	assert_array_almost_equal(counts, [1, 1, 1, 1], 4)
-
-
-## -ps/--pos_shift and -ns/--neg_shift
-
-
-def test_zero_shifts_are_the_default(stranded, bam, sizes):
-	pos, neg = stranded(bam, "-s", sizes, name="default")
-	pos_z, neg_z = stranded(bam, "-s", sizes, "-ps", 0, "-ns", 0, name="zero")
-
-	assert pos == pos_z
-	assert neg == neg_z
+	assert (pos, neg) == (forward, reverse)
+	assert list(pos) == list(neg) == ["chr1", "chr2", "chr3"]
 
 
-def test_pos_shift_moves_only_the_recorded_start(stranded, bam, sizes):
-	pos, neg = stranded(bam, "-s", sizes, "-ps", 4)
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [104, 204])
-	assert_array_almost_equal(counts, [2, 1], 4)
-
-	# Reverse reads record reference_end - 1, which -ps does not touch.
-	positions, counts = entries(neg, "chr1")
-	assert_array_almost_equal(positions, [339, 419])
-	assert_array_almost_equal(counts, [2, 1], 4)
-
-
-def test_neg_shift_moves_only_the_recorded_end(stranded, bam, sizes):
-	pos, neg = stranded(bam, "-s", sizes, "-ns", 5)
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 200])
-	assert_array_almost_equal(counts, [2, 1], 4)
-
-	positions, counts = entries(neg, "chr1")
-	assert_array_almost_equal(positions, [344, 424])
-	assert_array_almost_equal(counts, [2, 1], 4)
-
-
-def test_negative_shifts_are_accepted(stranded, bam, sizes):
-	"""The Tn5 correction for ATAC-seq is +4 on one strand and -5 on the other.
-
-	This is the single most common way `figwig bam2bw` is invoked on ATAC-seq, and a
-	negative value is easy to break at the argparse level without breaking
-	anything else, so it gets its own test rather than only appearing inside a
-	combination.
-	"""
-
-	pos, neg = stranded(bam, "-s", sizes, "-ps", 4, "-ns", -5)
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [104, 204])
-	assert_array_almost_equal(counts, [2, 1], 4)
-
-	positions, counts = entries(neg, "chr1")
-	assert_array_almost_equal(positions, [334, 414])
-	assert_array_almost_equal(counts, [2, 1], 4)
-
-	positions, counts = entries(pos, "chr2")
-	assert_array_almost_equal(positions, [54])
-	assert_array_almost_equal(counts, [1], 4)
-
-	positions, counts = entries(neg, "chr2")
-	assert_array_almost_equal(positions, [84])
-	assert_array_almost_equal(counts, [1], 4)
+@pytest.mark.parametrize("files,flags,expected", [
+	("bam", "", both()),
+	("bam", "-3p", track({149: 2, 229: 1, 300: 2, 400: 1}, {74: 1, 80: 1})),
+	("bam", TN5, track({104: 2, 204: 1, 334: 2, 414: 1}, {54: 1, 84: 1})),
+	("bam", "-f", track({100: 2, 149: 2, 200: 1, 229: 1, 300: 2, 339: 2, 400: 1,
+		419: 1}, {50: 1, 74: 1, 80: 1, 89: 1})),
+	("bam", "-f " + TN5, track({104: 2, 144: 2, 204: 1, 224: 1, 304: 2, 334: 2,
+		404: 1, 414: 1}, {54: 1, 69: 1, 84: 2})),
+	# Read depth is summed over the one merged track, neither halved nor doubled.
+	("bam", "-r", both(1 / 8)),
+	("bam", "-r -sf 1000000", both(CPM / 8)),
+	# Unstranded, the two tracks of a file are one object, so the merge across
+	# files has to avoid counting each file twice.
+	("bam bam", "-p 1", both(2)),
+	("bam bam", "-p 2", both(2)),
+	# A 10x-style fragments.tsv.gz.
+	("tsv_gz", "-f", PLUS_ENDS),
+	("tsv_gz", "-f " + TN5, PLUS_SHIFTED),
+	("bam bam", "-f -r -sf 1000000 -p 2 -z 2 " + TN5, track({104: 2, 144: 2,
+		204: 1, 224: 1, 304: 2, 334: 2, 404: 1, 414: 1}, {54: 1, 69: 1, 84: 2},
+		CPM / 16)),
+])
+def test_unstranded_counts(unstranded, sizes, request, files, flags, expected):
+	assert unstranded(*map(request.getfixturevalue, files.split()), "-s", sizes,
+		*flags.split()) == expected
 
 
 @pytest.mark.parametrize("flag", ["-ps", "-ns", "--pos_shift", "--neg_shift"])
@@ -731,208 +640,6 @@ def test_negative_shift_parses_on_every_spelling(run, bam, sizes, flag):
 	process = run(bam, "-s", sizes, flag, -5)
 
 	assert process.returncode == 0, process.stderr
-
-
-def test_shifts_with_fragments(stranded, bam, sizes):
-	pos, neg = stranded(bam, "-s", sizes, "-f", "-ps", 4, "-ns", -5)
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [104, 144, 204, 224])
-	assert_array_almost_equal(counts, [2, 2, 1, 1], 4)
-
-	positions, counts = entries(neg, "chr1")
-	assert_array_almost_equal(positions, [304, 334, 404, 414])
-	assert_array_almost_equal(counts, [2, 2, 1, 1], 4)
-
-	# The chr2 reverse read is only 10bp long, so shifting both of its ends
-	# inward collapses them onto the same position, where the counts add
-	# rather than overwrite.
-	positions, counts = entries(neg, "chr2")
-	assert_array_almost_equal(positions, [84])
-	assert_array_almost_equal(counts, [2], 4)
-
-
-def test_shifts_preserve_total_signal(stranded, bam, sizes):
-	pos, neg = stranded(bam, "-s", sizes, name="default")
-	pos_s, neg_s = stranded(bam, "-s", sizes, "-ps", 4, "-ns", -5,
-		name="shifted")
-
-	assert total(pos_s) + total(neg_s) == total(pos) + total(neg)
-
-
-## -sf/--scale_factor
-
-
-def test_scale_factor_one_is_the_default(stranded, bam, sizes):
-	pos, neg = stranded(bam, "-s", sizes, name="default")
-	pos_s, neg_s = stranded(bam, "-s", sizes, "-sf", 1, name="scaled")
-
-	assert pos == pos_s
-	assert neg == neg_s
-
-
-def test_scale_factor_multiplies_every_value(stranded, bam, sizes):
-	pos, neg = stranded(bam, "-s", sizes, "-sf", 10)
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 200])
-	assert_array_almost_equal(counts, [20, 10], 4)
-
-	positions, counts = entries(neg, "chr1")
-	assert_array_almost_equal(positions, [339, 419])
-	assert_array_almost_equal(counts, [20, 10], 4)
-
-
-def test_fractional_scale_factor(stranded, bam, sizes):
-	pos, _ = stranded(bam, "-s", sizes, "-sf", 0.5)
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 200])
-	assert_array_almost_equal(counts, [1, 0.5], 4)
-
-
-def test_scale_factor_does_not_move_positions(stranded, bam, sizes):
-	pos, _ = stranded(bam, "-s", sizes, name="default")
-	pos_s, _ = stranded(bam, "-s", sizes, "-sf", 7.5, name="scaled")
-
-	assert sorted(pos["chr1"]) == sorted(pos_s["chr1"])
-
-
-## -r/--read_depth
-
-
-def test_read_depth_normalizes_to_one(stranded, bam, sizes):
-	pos, neg = stranded(bam, "-s", sizes, "-r")
-
-	assert_array_almost_equal(total(pos) + total(neg), 1.0, 4)
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 200])
-	assert_array_almost_equal(counts, [0.25, 0.125], 4)
-
-
-def test_read_depth_counts_both_strands_once(unstranded, stranded, bam, sizes):
-	"""Read depth is summed over both strands when stranded and over the one
-	merged dictionary when not, so the two must agree rather than the
-	unstranded run halving or doubling."""
-
-	pos, neg = stranded(bam, "-s", sizes, "-r", name="stranded")
-	values = unstranded(bam, "-s", sizes, "-r", name="unstranded")
-
-	assert_array_almost_equal(total(pos) + total(neg), 1.0, 4)
-	assert_array_almost_equal(total(values), 1.0, 4)
-
-	positions, counts = entries(values, "chr1")
-	assert_array_almost_equal(positions, [100, 200, 339, 419])
-	assert_array_almost_equal(counts, [0.25, 0.125, 0.25, 0.125], 4)
-
-
-def test_read_depth_with_scale_factor(stranded, bam, sizes):
-	"""The documented way to make the bigWigs sum to a chosen value."""
-
-	pos, neg = stranded(bam, "-s", sizes, "-r", "-sf", 1000000)
-
-	assert_array_almost_equal(total(pos) + total(neg), 1000000, 4)
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 200])
-	assert_array_almost_equal(counts, [250000, 125000], 4)
-
-
-def test_read_depth_with_fragments_normalizes_to_one(stranded, bam, sizes):
-	pos, neg = stranded(bam, "-s", sizes, "-f", "-r")
-
-	assert_array_almost_equal(total(pos) + total(neg), 1.0, 4)
-
-
-## Interval input: .bed, .bed.gz, .tsv, .tsv.gz
-
-
-def test_bed_records_starts(stranded, bed, sizes):
-	pos, _ = stranded(bed, "-s", sizes)
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 200])
-	assert_array_almost_equal(counts, [2, 1], 4)
-
-	positions, counts = entries(pos, "chr2")
-	assert_array_almost_equal(positions, [50])
-	assert_array_almost_equal(counts, [1], 4)
-
-
-def test_bed_has_no_reverse_strand(stranded, bed, sizes):
-	"""Interval files carry no strand, so everything lands on the plus file."""
-
-	_, neg = stranded(bed, "-s", sizes)
-
-	assert total(neg) == 0
-
-
-def test_bed_fragments(stranded, bed, sizes):
-	pos, _ = stranded(bed, "-s", sizes, "-f")
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 149, 200, 229])
-	assert_array_almost_equal(counts, [2, 2, 1, 1], 4)
-
-	positions, counts = entries(pos, "chr2")
-	assert_array_almost_equal(positions, [50, 74])
-	assert_array_almost_equal(counts, [1, 1], 4)
-
-
-def test_bed_drops_chroms_not_in_sizes(stranded, bed, sizes):
-	pos, _ = stranded(bed, "-s", sizes)
-
-	assert "chrUN" not in pos
-	assert total(pos) == 4
-
-
-def test_bed_shifts(stranded, bed, sizes):
-	pos, _ = stranded(bed, "-s", sizes, "-ps", 4, "-ns", -5, "-f")
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [104, 144, 204, 224])
-	assert_array_almost_equal(counts, [2, 2, 1, 1], 4)
-
-
-@pytest.mark.parametrize("other", ["bed_gz", "tsv", "tsv_gz"])
-def test_interval_formats_agree(stranded, bed, sizes, other, request):
-	"""The four interval extensions are the same parser and must agree."""
-
-	other_path = request.getfixturevalue(other)
-
-	from_bed, _ = stranded(bed, "-s", sizes, "-f", name="bed")
-	from_other, _ = stranded(other_path, "-s", sizes, "-f", name="other")
-
-	assert from_bed == from_other
-
-
-def test_bed_float_coordinates(stranded, sizes, tmp_path):
-	"""Fragment files exported from some pipelines carry float coordinates."""
-
-	path = write_intervals(tmp_path / "floats.bed", [
-		("chr1", "100.0", "150.0"),
-		("chr1", "200.0", "230.0")
-	])
-
-	pos, _ = stranded(path, "-s", sizes, "-f")
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 149, 200, 229])
-	assert_array_almost_equal(counts, [1, 1, 1, 1], 4)
-
-
-def test_bed_extra_columns_are_ignored(stranded, sizes, tmp_path):
-	path = write_intervals(tmp_path / "wide.bed", [
-		("chr1", 100, 150, "peak1", 960, "+"),
-		("chr1", 200, 230, "peak2", 12, "-")
-	])
-
-	pos, _ = stranded(path, "-s", sizes)
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 200])
-	assert_array_almost_equal(counts, [1, 1], 4)
 
 
 def test_empty_bed_produces_empty_bigwigs(run, sizes, tmp_path):
@@ -944,89 +651,7 @@ def test_empty_bed_produces_empty_bigwigs(run, sizes, tmp_path):
 	assert total(read_counts(tmp_path / "out.+.bw")) == 0
 
 
-## Multiple input files and -p/--parallel
-
-
-def test_two_files_are_concatenated(stranded, bam, sizes):
-	pos, neg = stranded(bam, bam, "-s", sizes)
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 200])
-	assert_array_almost_equal(counts, [4, 2], 4)
-
-	positions, counts = entries(neg, "chr1")
-	assert_array_almost_equal(positions, [339, 419])
-	assert_array_almost_equal(counts, [4, 2], 4)
-
-
-@pytest.mark.parametrize("n_jobs", [1, 2, 3])
-def test_parallel_matches_serial(stranded, bam, sizes, n_jobs):
-	pos, neg = stranded(bam, bam, bam, "-s", sizes, "-p", 1, name="serial")
-	pos_p, neg_p = stranded(bam, bam, bam, "-s", sizes, "-p", n_jobs,
-		name="parallel")
-
-	assert pos == pos_p
-	assert neg == neg_p
-
-
-def test_parallel_unstranded_matches_serial(unstranded, bam, sizes):
-	"""When unstranded, the two per-file dictionaries are the same object, so
-	the merge across files has to avoid counting each file twice."""
-
-	serial = unstranded(bam, bam, "-s", sizes, "-p", 1, name="serial")
-	parallel = unstranded(bam, bam, "-s", sizes, "-p", 2, name="parallel")
-
-	assert serial == parallel
-
-	positions, counts = entries(serial, "chr1")
-	assert_array_almost_equal(positions, [100, 200, 339, 419])
-	assert_array_almost_equal(counts, [4, 2, 4, 2], 4)
-
-
-def test_more_jobs_than_files(stranded, bam, sizes):
-	pos, _ = stranded(bam, "-s", sizes, "-p", 4)
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 200])
-	assert_array_almost_equal(counts, [2, 1], 4)
-
-
-def test_file_order_does_not_matter(stranded, bam, bed, sizes):
-	first, _ = stranded(bam, bed, "-s", sizes, name="first")
-	second, _ = stranded(bed, bam, "-s", sizes, name="second")
-
-	assert first == second
-
-
-def test_mixed_bam_and_bed(stranded, bam, bed, sizes):
-	pos, neg = stranded(bam, bed, "-s", sizes)
-
-	# The BED entries land on the plus strand alongside the forward reads.
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 200])
-	assert_array_almost_equal(counts, [4, 2], 4)
-
-	positions, counts = entries(neg, "chr1")
-	assert_array_almost_equal(positions, [339, 419])
-	assert_array_almost_equal(counts, [2, 1], 4)
-
-
-def test_read_depth_spans_all_files(stranded, bam, sizes):
-	pos, neg = stranded(bam, bam, "-s", sizes, "-r")
-
-	assert_array_almost_equal(total(pos) + total(neg), 1.0, 4)
-
-
-## -z/--zooms and -v/--verbose
-
-
-@pytest.mark.parametrize("zooms", [0, 1, 4])
-def test_zooms_do_not_change_values(stranded, bam, sizes, zooms):
-	pos, neg = stranded(bam, "-s", sizes, name="default")
-	pos_z, neg_z = stranded(bam, "-s", sizes, "-z", zooms, name="zoomed")
-
-	assert pos == pos_z
-	assert neg == neg_z
+## -v/--verbose
 
 
 def test_verbose_reports_missing_chromosomes(run, bam, sizes):
@@ -1036,128 +661,7 @@ def test_verbose_reports_missing_chromosomes(run, bam, sizes):
 	assert "chrUN" in process.stdout + process.stderr
 
 
-def test_quiet_by_default(run, bam, sizes):
-	process = run(bam, "-s", sizes)
-
-	assert process.returncode == 0
-	assert "chrUN" not in process.stdout
-
-
-## Combinations that occur in practice
-
-
-def test_atac_bam_with_tn5_shift(stranded, bam, sizes):
-	"""ATAC-seq reads, 5' cut sites, Tn5 offset applied per strand."""
-
-	pos, neg = stranded(bam, "-s", sizes, "-ps", 4, "-ns", -5)
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [104, 204])
-	assert_array_almost_equal(counts, [2, 1], 4)
-
-	positions, counts = entries(neg, "chr1")
-	assert_array_almost_equal(positions, [334, 414])
-	assert_array_almost_equal(counts, [2, 1], 4)
-
-
-def test_atac_fragments_unstranded(unstranded, tsv_gz, sizes):
-	"""A 10x-style fragments.tsv.gz, both cut sites, one unstranded track."""
-
-	values = unstranded(tsv_gz, "-s", sizes, "-f")
-
-	positions, counts = entries(values, "chr1")
-	assert_array_almost_equal(positions, [100, 149, 200, 229])
-	assert_array_almost_equal(counts, [2, 2, 1, 1], 4)
-
-	positions, counts = entries(values, "chr2")
-	assert_array_almost_equal(positions, [50, 74])
-	assert_array_almost_equal(counts, [1, 1], 4)
-
-
-def test_atac_fragments_unstranded_shifted(unstranded, tsv_gz, sizes):
-	values = unstranded(tsv_gz, "-s", sizes, "-f", "-ps", 4, "-ns", -5)
-
-	positions, counts = entries(values, "chr1")
-	assert_array_almost_equal(positions, [104, 144, 204, 224])
-	assert_array_almost_equal(counts, [2, 2, 1, 1], 4)
-
-
-def test_chip_seq_unstranded_cpm(unstranded, bam, sizes):
-	"""ChIP-seq 5' ends, strand collapsed, normalized to counts per million."""
-
-	values = unstranded(bam, "-s", sizes, "-r", "-sf", 1000000)
-
-	assert_array_almost_equal(total(values), 1000000, 4)
-
-	positions, counts = entries(values, "chr1")
-	assert_array_almost_equal(positions, [100, 200, 339, 419])
-	assert_array_almost_equal(counts, [250000, 125000, 250000, 125000], 4)
-
-
-def test_merged_replicates_in_parallel(stranded, bam, sizes):
-	"""Three replicate files pooled into one normalized pair of tracks."""
-
-	pos, neg = stranded(bam, bam, bam, "-s", sizes, "-p", 3, "-r", "-sf",
-		1000000)
-
-	assert_array_almost_equal(total(pos) + total(neg), 1000000, 4)
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 200])
-	assert_array_almost_equal(counts, [250000, 125000], 4)
-
-
-def test_every_flag_together(unstranded, bam, sizes):
-	"""Two files, both ends, shifted, pooled in parallel, CPM, zoomed."""
-
-	values = unstranded(bam, bam, "-s", sizes, "-f", "-ps", 4, "-ns", -5,
-		"-r", "-sf", 1000000, "-p", 2, "-z", 2)
-
-	assert_array_almost_equal(total(values), 1000000, 4)
-
-	positions, counts = entries(values, "chr1")
-	assert_array_almost_equal(positions, [104, 144, 204, 224, 304, 334, 404,
-		414])
-	assert_array_almost_equal(counts, [125000, 125000, 62500, 62500, 125000,
-		125000, 62500, 62500], 4)
-
-	positions, counts = entries(values, "chr2")
-	assert_array_almost_equal(positions, [54, 69, 84])
-	assert_array_almost_equal(counts, [62500, 62500, 125000], 4)
-
-
-@pytest.mark.parametrize("is_unstranded", [False, True])
-@pytest.mark.parametrize("fragments", [False, True])
-@pytest.mark.parametrize("shifts", [(0, 0), (4, -5)])
-def test_total_signal_is_conserved(run, tmp_path, bam, sizes, is_unstranded,
-	fragments, shifts):
-	"""Across the whole flag cube, the amount of signal written depends only
-	on how many reads were counted and whether both ends were recorded.
-
-	Shifting moves positions and can collapse two ends onto one another, and
-	going unstranded merges the two dictionaries, but neither may create or
-	destroy signal.
-	"""
-
-	args = [bam, "-s", sizes, "-ps", shifts[0], "-ns", shifts[1]]
-	if fragments:
-		args.append("-f")
-	if is_unstranded:
-		args.append("-u")
-
-	process = run(*args)
-	assert process.returncode == 0, process.stderr
-
-	if is_unstranded:
-		written = total(read_counts(tmp_path / "out.bw"))
-	else:
-		written = (total(read_counts(tmp_path / "out.+.bw"))
-			+ total(read_counts(tmp_path / "out.-.bw")))
-
-	assert written == 8 * (2 if fragments else 1)
-
-
-## CIGAR handling
+## Where a read's ends are
 #
 # The recorded positions come from reference_start and reference_end, so what
 # a read covers on the reference -- not how long the sequenced fragment was --
@@ -1165,52 +669,34 @@ def test_total_signal_is_conserved(run, tmp_path, bam, sizes, is_unstranded,
 # operations that show up in real alignments.
 
 
-@pytest.mark.parametrize("label,cigar,five_prime,three_prime", [
-	("50M exact match", [(0, 50)], 100, 149),
-	("10S30M10S soft clipped", [(4, 10), (0, 30), (4, 10)], 100, 129),
-	("10H30M hard clipped", [(5, 10), (0, 30)], 100, 129),
-	("20M100N20M spliced", [(0, 20), (3, 100), (0, 20)], 100, 239),
-	("20M5D20M deletion", [(0, 20), (2, 5), (0, 20)], 100, 144),
-	("20M5I20M insertion", [(0, 20), (1, 5), (0, 20)], 100, 139)
-])
-def test_cigar_sets_the_reference_span(stranded, sizes, tmp_path, label, cigar,
-	five_prime, three_prime):
-	path = write_bam(tmp_path / "cigar.bam", CHROM_SIZES,
-		[("chr1", 100, 0, False, cigar)])
+@pytest.mark.parametrize("read,five_prime,three_prime", [
+	(("chr1", 100, 0, False, [(0, 50)]), 100, 149),
+	# Adapter bases left on the read must not shift the recorded cut site.
+	(("chr1", 100, 0, False, [(4, 10), (0, 30), (4, 10)]), 100, 129),
+	(("chr1", 100, 0, False, [(5, 10), (0, 30)]), 100, 129),
+	(("chr1", 100, 0, False, [(0, 20), (3, 100), (0, 20)]), 100, 239),
+	(("chr1", 100, 0, False, [(0, 20), (2, 5), (0, 20)]), 100, 144),
+	(("chr1", 100, 0, False, [(0, 20), (1, 5), (0, 20)]), 100, 139),
+	# On the reverse strand the 5' end of a spliced read is on the far side of
+	# the intron, which is the case most likely to be got backwards.
+	(("chr1", 100, 0, True, [(0, 20), (3, 100), (0, 20)]), 239, 100),
+	(("chr1", 0, 50, False), 0, 49),
+	# chr1 is 1000bp, so 999 is the last position a bigWig entry may use.
+	(("chr1", 950, 50, False), 950, 999),
+	(("chr1", 950, 50, True), 999, 950),
+	# A 1bp read's two ends are one position.
+	(("chr1", 100, 1, False), 100, 100)
+], ids=["50M", "10S30M10S", "10H30M", "20M100N20M", "20M5D20M", "20M5I20M",
+	"spliced_reverse", "first_base", "last_base", "last_base_reverse",
+	"one_base"])
+def test_read_ends(stranded, sizes, tmp_path, read, five_prime, three_prime):
+	path = write_bam(tmp_path / "read.bam", CHROM_SIZES, [read])
 
-	pos, _ = stranded(path, "-s", sizes, "-f")
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, sorted([five_prime, three_prime]))
-	assert_array_almost_equal(counts, [1, 1], 4)
-
-
-def test_soft_clips_do_not_move_the_five_prime_end(stranded, sizes, tmp_path):
-	"""Adapter bases left on the read must not shift the recorded cut site."""
-
-	clipped = write_bam(tmp_path / "clipped.bam", CHROM_SIZES,
-		[("chr1", 100, 0, False, [(4, 10), (0, 30), (4, 10)])])
-	plain = write_bam(tmp_path / "plain.bam", CHROM_SIZES,
-		[("chr1", 100, 30, False)])
-
-	from_clipped, _ = stranded(clipped, "-s", sizes, "-f", name="clipped")
-	from_plain, _ = stranded(plain, "-s", sizes, "-f", name="plain")
-
-	assert from_clipped == from_plain
-
-
-def test_spliced_reverse_read(stranded, sizes, tmp_path):
-	"""On the reverse strand the 5' end of a spliced read is on the far side
-	of the intron, which is the case most likely to be got backwards."""
-
-	path = write_bam(tmp_path / "spliced.bam", CHROM_SIZES,
-		[("chr1", 100, 0, True, [(0, 20), (3, 100), (0, 20)])])
-
-	_, neg = stranded(path, "-s", sizes, "-f")
-
-	positions, counts = entries(neg, "chr1")
-	assert_array_almost_equal(positions, [100, 239])
-	assert_array_almost_equal(counts, [1, 1], 4)
+	for flags, ends in (([], [five_prime]), (["-3p"], [three_prime]), (["-f"],
+			[five_prime, three_prime])):
+		tracks = stranded(path, "-s", sizes, *flags)
+		assert tracks[read[3]]["chr1"] == {end: ends.count(end) for end in ends}
+		assert tracks[not read[3]] == NOTHING
 
 
 ## SAM flags
@@ -1222,69 +708,21 @@ def test_spliced_reverse_read(stranded, sizes, tmp_path):
 # deliberate change to a documented behaviour rather than a silent one.
 
 
-@pytest.mark.parametrize("label,flag", [
-	("PCR duplicate", 1024),
-	("secondary alignment", 256),
-	("supplementary alignment", 2048),
-	("QC fail", 512)
-])
-def test_flagged_records_are_still_counted(stranded, sizes, tmp_path, label,
-	flag):
+@pytest.mark.parametrize("flag,mapping_quality", [(1024, 60), (256, 60),
+	(2048, 60), (512, 60), (0, 0), (0, 1), (0, 60)], ids=["PCR duplicate",
+	"secondary alignment", "supplementary alignment", "QC fail", "MAPQ 0",
+	"MAPQ 1", "MAPQ 60"])
+def test_records_are_counted_whatever_their_flag_or_quality(stranded, sizes,
+	tmp_path, flag, mapping_quality):
 	path = write_bam(tmp_path / "flagged.bam", CHROM_SIZES,
-		[("chr1", 100, 50, False, [(0, 50)], flag)])
+		[("chr1", 100, 50, False, [(0, 50)], flag, mapping_quality)])
 
 	pos, _ = stranded(path, "-s", sizes)
 
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100])
-	assert_array_almost_equal(counts, [1], 4)
-
-
-@pytest.mark.parametrize("mapping_quality", [0, 1, 60])
-def test_low_mapping_quality_is_not_filtered(stranded, sizes, tmp_path,
-	mapping_quality):
-	"""There is no -q option, so a multi-mapping read at MAPQ 0 counts the
-	same as a uniquely mapping one."""
-
-	path = write_bam(tmp_path / "mapq.bam", CHROM_SIZES,
-		[("chr1", 100, 50, False, [(0, 50)], 0, mapping_quality)])
-
-	pos, _ = stranded(path, "-s", sizes)
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100])
-	assert_array_almost_equal(counts, [1], 4)
+	assert pos["chr1"] == {100: 1}
 
 
 ## Chromosome boundaries
-
-
-def test_read_at_position_zero(stranded, sizes, tmp_path):
-	path = write_bam(tmp_path / "zero.bam", CHROM_SIZES,
-		[("chr1", 0, 50, False)])
-
-	pos, _ = stranded(path, "-s", sizes, "-f")
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [0, 49])
-	assert_array_almost_equal(counts, [1, 1], 4)
-
-
-def test_read_ending_on_the_last_base(stranded, sizes, tmp_path):
-	"""chr1 is 1000bp, so 999 is the last position a bigWig entry may use."""
-
-	path = write_bam(tmp_path / "last.bam", CHROM_SIZES,
-		[("chr1", 950, 50, False), ("chr1", 950, 50, True)])
-
-	pos, neg = stranded(path, "-s", sizes, "-f")
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [950, 999])
-	assert_array_almost_equal(counts, [1, 1], 4)
-
-	positions, counts = entries(neg, "chr1")
-	assert_array_almost_equal(positions, [950, 999])
-	assert_array_almost_equal(counts, [1, 1], 4)
 
 
 def test_negative_position_from_a_shift_is_reported(run, sizes, tmp_path):
@@ -1306,26 +744,14 @@ def test_negative_position_from_a_shift_is_reported(run, sizes, tmp_path):
 ## Degenerate inputs
 
 
-def test_empty_bam(run, sizes, tmp_path):
-	path = write_bam(tmp_path / "empty.bam", CHROM_SIZES, [])
-
-	process = run(path, "-s", sizes)
-
-	assert process.returncode == 0
-	assert total(read_counts(tmp_path / "out.+.bw")) == 0
-	assert total(read_counts(tmp_path / "out.-.bw")) == 0
-
-
-def test_empty_bam_with_read_depth(run, sizes, tmp_path):
+@pytest.mark.parametrize("flags", [[], ["-r"]])
+def test_empty_bam(stranded, sizes, tmp_path, flags):
 	"""Read-depth normalization divides by the total count, which is zero
 	here, so this is the input that would raise ZeroDivisionError."""
 
 	path = write_bam(tmp_path / "empty.bam", CHROM_SIZES, [])
 
-	process = run(path, "-s", sizes, "-r")
-
-	assert process.returncode == 0
-	assert total(read_counts(tmp_path / "out.+.bw")) == 0
+	assert stranded(path, "-s", sizes, *flags) == (NOTHING, NOTHING)
 
 
 def test_bam_with_no_reads_on_any_listed_chromosome(run, bam, tmp_path):
@@ -1340,65 +766,7 @@ def test_bam_with_no_reads_on_any_listed_chromosome(run, bam, tmp_path):
 	assert total(read_counts(tmp_path / "out.+.bw")) == 0
 
 
-def test_scale_factor_of_zero(stranded, bam, sizes):
-	"""Positions are still written, carrying a value of zero."""
-
-	pos, _ = stranded(bam, "-s", sizes, "-sf", 0)
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 200])
-	assert_array_almost_equal(counts, [0, 0], 4)
-
-
-def test_single_base_read(stranded, sizes, tmp_path):
-	"""A 1bp read has the same 5' and 3' end, so -f records two counts at one
-	position rather than one count at each of two."""
-
-	path = write_bam(tmp_path / "one.bam", CHROM_SIZES,
-		[("chr1", 100, 1, False)])
-
-	pos, _ = stranded(path, "-s", sizes, "-f")
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100])
-	assert_array_almost_equal(counts, [2], 4)
-
-
-def test_zero_length_interval(stranded, sizes, tmp_path):
-	"""Some fragment files contain start == end."""
-
-	path = write_intervals(tmp_path / "zero.bed", [("chr1", 100, 100)])
-
-	pos, _ = stranded(path, "-s", sizes, "-f")
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [99, 100])
-	assert_array_almost_equal(counts, [1, 1], 4)
-
-
 ## chrom_sizes and FASTA parsing robustness
-
-
-def test_crlf_line_endings(stranded, bam, sizes, tmp_path):
-	"""A chrom_sizes file written on Windows."""
-
-	path = tmp_path / "crlf.chrom.sizes"
-	path.write_bytes(b"chr1\t1000\r\nchr2\t500\r\nchr3\t200\r\n")
-
-	expected, _ = stranded(bam, "-s", sizes, name="unix")
-	actual, _ = stranded(bam, "-s", path, name="crlf")
-
-	assert actual == expected
-
-
-def test_space_separated_sizes(stranded, bam, sizes, tmp_path):
-	path = tmp_path / "spaces.chrom.sizes"
-	path.write_text("chr1 1000\nchr2 500\nchr3 200\n")
-
-	expected, _ = stranded(bam, "-s", sizes, name="tabs")
-	actual, _ = stranded(bam, "-s", path, name="spaces")
-
-	assert actual == expected
 
 
 def test_fasta_header_with_a_description(stranded, bam, sizes, tmp_path):
@@ -1431,23 +799,6 @@ def test_bgzipped_fasta(stranded, bam, sizes, fastas, tmp_path):
 	assert actual == expected
 
 
-## Progress reporting under parallelism
-
-
-def test_verbose_with_parallel_files(run, bam, sizes, tmp_path):
-	"""Two files under -v, each with its own progress bar, read one after
-	another in the main process."""
-
-	process = run(bam, bam, "-s", sizes, "-v", "-p", 2)
-
-	assert process.returncode == 0
-
-	pos = read_counts(tmp_path / "out.+.bw")
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 200])
-	assert_array_almost_equal(counts, [4, 2], 4)
-
-
 ## Malformed input is rejected rather than silently mis-parsed
 #
 # These assert only that the run fails, not what it says. The current messages
@@ -1473,20 +824,19 @@ def test_fai_file_is_accepted(stranded, bam, sizes, fastas, tmp_path):
 	("extra columns", "chr1\t1000\tfoo\tbar\nchr2\t500\tx\ty\nchr3\t200\ta\tb\n"),
 	("blank lines", "chr1\t1000\n\nchr2\t500\n\nchr3\t200\n\n"),
 	("comment header", "#genome hg38\nchr1\t1000\nchr2\t500\nchr3\t200\n"),
-	("leading whitespace", "  chr1\t1000\nchr2\t500\nchr3\t200\n")
+	("leading whitespace", "  chr1\t1000\nchr2\t500\nchr3\t200\n"),
+	("spaces", "chr1 1000\nchr2 500\nchr3 200\n"),
+	("written on Windows", "chr1\t1000\r\nchr2\t500\r\nchr3\t200\r\n")
 ])
-def test_tolerated_chrom_sizes_variants(stranded, bam, sizes, tmp_path, label,
+def test_tolerated_chrom_sizes_variants(stranded, bam, tmp_path, label,
 	content):
 	"""Only the first two fields are read, and blank and # lines are skipped,
 	so these all describe the same three chromosomes."""
 
 	path = tmp_path / "variant.chrom.sizes"
-	path.write_text(content)
+	path.write_bytes(content.encode())
 
-	expected, _ = stranded(bam, "-s", sizes, name="plain")
-	actual, _ = stranded(bam, "-s", path, name="variant")
-
-	assert actual == expected
+	assert stranded(bam, "-s", path) == (PLUS, MINUS)
 
 
 @pytest.mark.parametrize("label,content", [
@@ -1535,21 +885,32 @@ def test_plain_gzipped_fasta_is_rejected(run, bam, fastas, tmp_path):
 	("comment header", "# id=sample\n# description=\nchr1\t100\t150\nchr1\t200\t230\n"),
 	("comment between entries", "chr1\t100\t150\n# a note\nchr1\t200\t230\n"),
 	("blank lines", "chr1\t100\t150\n\nchr1\t200\t230\n\n"),
-	("trailing blank line", "chr1\t100\t150\nchr1\t200\t230\n\n")
+	("trailing blank line", "chr1\t100\t150\nchr1\t200\t230\n\n"),
+	("extra columns", "chr1\t100\t150\tpeak1\t960\t+\n"
+		"chr1\t200\t230\tpeak2\t12\t-\n"),
+	("float coordinates", "chr1\t100.0\t150.0\nchr1\t200.0\t230.0\n")
 ])
 def test_tolerated_bed_variants(stranded, sizes, tmp_path, label, content):
-	"""Blank and # lines are skipped, so these all describe the same two
-	intervals. A 10x CellRanger fragments file always opens with a # header,
-	and is the reason this matters."""
+	"""Blank and # lines are skipped, columns past the third are not read, and
+	fragment files exported from some pipelines carry float coordinates, so
+	these all describe the same two intervals. A 10x CellRanger fragments file
+	always opens with a # header."""
 
 	path = tmp_path / "variant.bed"
 	path.write_text(content)
 
-	pos, _ = stranded(path, "-s", sizes)
+	assert stranded(path, "-s", sizes, "-f") == (track({100: 1, 149: 1, 200: 1,
+		229: 1}, {}), NOTHING)
 
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 200])
-	assert_array_almost_equal(counts, [1, 1], 4)
+
+def test_zero_length_interval(stranded, sizes, tmp_path):
+	"""Some fragment files contain start == end."""
+
+	path = write_intervals(tmp_path / "zero.bed", [("chr1", 100, 100)])
+
+	pos, _ = stranded(path, "-s", sizes, "-f")
+
+	assert pos["chr1"] == {99: 1, 100: 1}
 
 
 @pytest.mark.parametrize("label,content", [
@@ -1595,66 +956,6 @@ def test_missing_output_directory_is_rejected(run, bam, sizes, tmp_path):
 # the two strands' roles swapped.
 
 
-def test_three_prime_bam(stranded, bam, sizes):
-	pos, neg = stranded(bam, "-s", sizes, "-3p")
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [149, 229])
-	assert_array_almost_equal(counts, [2, 1], 4)
-
-	positions, counts = entries(pos, "chr2")
-	assert_array_almost_equal(positions, [74])
-	assert_array_almost_equal(counts, [1], 4)
-
-	positions, counts = entries(neg, "chr1")
-	assert_array_almost_equal(positions, [300, 400])
-	assert_array_almost_equal(counts, [2, 1], 4)
-
-	positions, counts = entries(neg, "chr2")
-	assert_array_almost_equal(positions, [80])
-	assert_array_almost_equal(counts, [1], 4)
-
-
-def test_three_prime_is_the_other_end_of_fragments(stranded, bam, sizes):
-	"""-f records both ends, so every position -3p records must be one of
-	them, and the two together must be the -f set."""
-
-	both, both_neg = stranded(bam, "-s", sizes, "-f", name="frag")
-	five, five_neg = stranded(bam, "-s", sizes, name="five")
-	three, three_neg = stranded(bam, "-s", sizes, "-3p", name="three")
-
-	for chrom, _ in CHROM_SIZES:
-		assert set(five[chrom]) | set(three[chrom]) == set(both[chrom])
-		assert set(five_neg[chrom]) | set(three_neg[chrom]) == set(both_neg[chrom])
-
-
-def test_three_prime_bed(stranded, bed, sizes):
-	pos, _ = stranded(bed, "-s", sizes, "-3p")
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [149, 229])
-	assert_array_almost_equal(counts, [2, 1], 4)
-
-	positions, counts = entries(pos, "chr2")
-	assert_array_almost_equal(positions, [74])
-	assert_array_almost_equal(counts, [1], 4)
-
-
-def test_three_prime_unstranded(unstranded, bam, sizes):
-	values = unstranded(bam, "-s", sizes, "-3p")
-
-	positions, counts = entries(values, "chr1")
-	assert_array_almost_equal(positions, [149, 229, 300, 400])
-	assert_array_almost_equal(counts, [2, 1, 2, 1], 4)
-
-
-def test_three_prime_preserves_total_signal(stranded, bam, sizes):
-	pos, neg = stranded(bam, "-s", sizes, name="five")
-	pos_3, neg_3 = stranded(bam, "-s", sizes, "-3p", name="three")
-
-	assert total(pos_3) + total(neg_3) == total(pos) + total(neg)
-
-
 def test_three_prime_and_fragments_are_mutually_exclusive(run, bam, sizes):
 	process = run(bam, "-s", sizes, "-f", "-3p")
 
@@ -1687,6 +988,7 @@ def paired(data_dir):
 
 @pytest.mark.parametrize("flags,pos_chr1,pos_chr2,neg_chr1,neg_chr2", [
 	([], [100], [100], [649], []),
+	(["--rna5", "read1"], [100], [100], [649], []),
 	(["-3p"], [349], [239], [400], []),
 	(["--opposite_strand"], [649], [], [100], [100]),
 	(["-3p", "--opposite_strand"], [400], [], [349], [239]),
@@ -1704,19 +1006,9 @@ def test_mate_pairs_records_one_position_per_pair(stranded, paired, sizes,
 	assert_array_almost_equal(entries(neg, "chr1")[0], neg_chr1)
 	assert_array_almost_equal(entries(neg, "chr2")[0], neg_chr2)
 
-	# Three pairs in, three counts out, wherever they land.
+	# Three pairs in, three counts out, wherever they land. --opposite_strand
+	# adds no track the other two flags cannot produce.
 	assert total(pos) + total(neg) == 3
-
-
-def test_mate_pairs_halves_the_count(stranded, paired, sizes):
-	"""Without -mp each mate is an independent event, which is the doubling
-	the flag exists to remove."""
-
-	pos, neg = stranded(paired, "-s", sizes, name="plain")
-	pos_mp, neg_mp = stranded(paired, "-s", sizes, "-mp", name="paired")
-
-	assert total(pos) + total(neg) == 6
-	assert total(pos_mp) + total(neg_mp) == 3
 
 
 def test_without_mate_pairs_each_mate_counts_separately(stranded, paired,
@@ -1727,6 +1019,7 @@ def test_without_mate_pairs_each_mate_counts_separately(stranded, paired,
 	assert_array_almost_equal(entries(pos, "chr2")[0], [100])
 	assert_array_almost_equal(entries(neg, "chr1")[0], [349, 649])
 	assert_array_almost_equal(entries(neg, "chr2")[0], [239])
+	assert total(pos) + total(neg) == 6
 
 
 def test_mate_pairs_fragments_records_both_ends(stranded, paired, sizes):
@@ -1766,33 +1059,20 @@ def test_mate_pairs_does_not_need_a_name_sorted_bam(stranded, sizes, data_dir,
 	assert first_neg == second_neg
 
 
-@pytest.mark.parametrize("label,extra", [
-	("improper pair", 0),
-	("secondary", 0x2 | 0x100),
-	("supplementary", 0x2 | 0x800)
-])
-def test_mate_pairs_skips_flagged_records(stranded, sizes, tmp_path, label,
-	extra):
+@pytest.mark.parametrize("second,third", [
+	(("chr1", 500, 50, False, 0), ("chr1", 700, 50, True, 0)),
+	(("chr1", 500, 50, False, 0x2 | 0x100), ("chr1", 700, 50, True, 0x2 | 0x100)),
+	(("chr1", 500, 50, False, 0x2 | 0x800), ("chr1", 700, 50, True, 0x2 | 0x800)),
+	(("chr1", 500, 50, False), None)
+], ids=["improper pair", "secondary", "supplementary", "orphan"])
+def test_mate_pairs_skips_what_it_cannot_pair(stranded, sizes, tmp_path, second,
+	third):
 	"""Only one primary alignment per mate can be matched up unambiguously by
-	name, so the rest are dropped."""
+	name, and a mate whose partner never appears contributes nothing."""
 
-	path = write_paired_bam(tmp_path / "flagged.bam", CHROM_SIZES, [
+	path = write_paired_bam(tmp_path / "skipped.bam", CHROM_SIZES, [
 		("good", ("chr1", 100, 50, False), ("chr1", 300, 50, True)),
-		("bad", ("chr1", 500, 50, False, extra), ("chr1", 700, 50, True, extra))
-	])
-
-	pos, neg = stranded(path, "-s", sizes, "-mp")
-
-	assert_array_almost_equal(entries(pos, "chr1")[0], [100])
-	assert total(pos) + total(neg) == 1
-
-
-def test_mate_pairs_skips_orphans(stranded, sizes, tmp_path):
-	"""A mate whose partner never appears contributes nothing."""
-
-	path = write_paired_bam(tmp_path / "orphan.bam", CHROM_SIZES, [
-		("good", ("chr1", 100, 50, False), ("chr1", 300, 50, True)),
-		("orphan", ("chr1", 500, 50, False), None)
+		("bad", second, third)
 	])
 
 	pos, neg = stranded(path, "-s", sizes, "-mp")
@@ -1811,116 +1091,40 @@ def test_mate_pairs_rejects_interval_input(run, sizes, request, other):
 	assert "--mate_pairs only supports BAM/SAM" in process.stderr
 
 
-def test_opposite_strand_duplicates_flipping_rna5_and_three_prime(stranded,
-	paired, sizes):
-	"""--opposite_strand adds no track that the other two flags cannot already
-	produce: the eight combinations collapse to four distinct outputs."""
-
-	tracks = {}
-	for rna5 in ("read1", "read2"):
-		for three_prime in ([], ["-3p"]):
-			for opposite in ([], ["--opposite_strand"]):
-				name = "{}{}{}".format(rna5, "_3p" if three_prime else "",
-					"_opp" if opposite else "")
-				pos, neg = stranded(paired, "-s", sizes, "-mp", "--rna5", rna5,
-					*(three_prime + opposite), name=name)
-				tracks[name] = (sorted(entries(pos, "chr1")[0]),
-					sorted(entries(neg, "chr1")[0]))
-
-	assert tracks["read1"] == tracks["read2_3p_opp"]
-	assert tracks["read1_3p"] == tracks["read2_opp"]
-	assert tracks["read1_opp"] == tracks["read2_3p"]
-	assert tracks["read1_3p_opp"] == tracks["read2"]
-
-	assert len(set(map(str, tracks.values()))) == 4
-
-
-def test_sam_input_is_processed(stranded, sizes, tmp_path, bam):
-	path = tmp_path / "test.sam"
-	with pysam.AlignmentFile(str(bam), "rb") as infile:
-		with pysam.AlignmentFile(str(path), "w", header=infile.header) as out:
-			for alignment in infile:
-				out.write(alignment)
-
-	pos, neg = stranded(path, "-s", sizes)
-
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 200])
-	assert_array_almost_equal(counts, [2, 1], 4)
-
-
-def test_missing_sam_file_errors(run, sizes, tmp_path):
-	process = run(tmp_path / "does_not_exist.sam", "-s", sizes)
-
-	assert process.returncode != 0
-
-
-def test_out_of_range_positions_are_reported(run, tmp_path):
-	"""A chrom_sizes file shorter than the BAM header -- the wrong assembly,
-	or a truncated file -- makes reads near the end of a chromosome vanish."""
-
-	path = write_bam(tmp_path / "far.bam", [("chr1", 3000)],
-		[("chr1", 100, 50, False), ("chr1", 2000, 50, False)])
-	short = write_chrom_sizes(tmp_path / "short.chrom.sizes", [("chr1", 1000)])
-
-	process = run(path, "-s", short, "-v")
-
-	reported = (process.returncode != 0
-		or "chr1" in process.stdout + process.stderr)
-
-	assert reported
-
-
-def test_read_depth_covers_only_what_is_written(run, tmp_path):
-	path = write_bam(tmp_path / "far.bam", [("chr1", 3000)],
-		[("chr1", 100, 50, False), ("chr1", 2000, 50, False)])
-	short = write_chrom_sizes(tmp_path / "short.chrom.sizes", [("chr1", 1000)])
-
-	process = run(path, "-s", short, "-r")
-	assert process.returncode == 0
-
-	written = (total(read_counts(tmp_path / "out.+.bw"))
-		+ total(read_counts(tmp_path / "out.-.bw")))
-
-	assert_array_almost_equal(written, 1.0, 4)
-
-
-def test_in_range_reads_survive_alongside_discarded_ones(run, tmp_path):
-	"""Only the offending entries go; the rest of the chromosome is written."""
+@pytest.mark.parametrize("flags,value", [([], 1), (["-r"], 0.5)])
+def test_in_range_reads_survive_alongside_discarded_ones(run, tmp_path, flags,
+	value):
+	"""Only the offending entries go; the rest of the chromosome is written,
+	and the read depth covers only what is."""
 
 	path = write_bam(tmp_path / "mixed.bam", [("chr1", 3000)],
 		[("chr1", 100, 50, False), ("chr1", 200, 50, False),
 		 ("chr1", 2000, 50, False)])
 	short = write_chrom_sizes(tmp_path / "short.chrom.sizes", [("chr1", 1000)])
 
-	process = run(path, "-s", short)
+	process = run(path, "-s", short, *flags)
 
 	assert process.returncode == 0
 
-	pos = read_counts(tmp_path / "out.+.bw")
-	positions, counts = entries(pos, "chr1")
-	assert_array_almost_equal(positions, [100, 200])
-	assert_array_almost_equal(counts, [1, 1], 4)
+	assert read_counts(tmp_path / "out.+.bw") == {"chr1": {100: value, 200:
+		value}}
 
 
-def test_discard_message_counts_the_entries(run, tmp_path):
+@pytest.mark.parametrize("flags", [[], ["-v"]])
+def test_discard_message_counts_the_entries(run, tmp_path, flags):
+	"""A chrom_sizes file shorter than the BAM header -- the wrong assembly,
+	or a truncated file -- makes reads near the end of a chromosome vanish."""
+
 	path = write_bam(tmp_path / "far.bam", [("chr1", 3000)],
 		[("chr1", 2000, 50, False), ("chr1", 2100, 50, False),
 		 ("chr1", 2200, 50, True)])
 	short = write_chrom_sizes(tmp_path / "short.chrom.sizes", [("chr1", 1000)])
 
-	process = run(path, "-s", short)
+	process = run(path, "-s", short, *flags)
 
 	assert process.returncode == 0
 	assert "3 entries" in process.stdout
 	assert "chr1: 3" in process.stdout
-
-
-def test_nothing_is_reported_when_everything_fits(run, bam, sizes):
-	process = run(bam, "-s", sizes)
-
-	assert process.returncode == 0
-	assert "discarded" not in process.stdout
 
 
 def test_read_depth_is_reported_under_verbose(run, bam, sizes):
@@ -1930,11 +1134,13 @@ def test_read_depth_is_reported_under_verbose(run, bam, sizes):
 	assert "read depth of 8" in process.stdout
 
 
-def test_read_depth_is_not_reported_without_verbose(run, bam, sizes):
-	process = run(bam, "-s", sizes, "-r")
+@pytest.mark.parametrize("flags", [[], ["-r"]])
+def test_quiet_by_default(run, bam, sizes, flags):
+	process = run(bam, "-s", sizes, *flags)
 
 	assert process.returncode == 0
-	assert "read depth" not in process.stdout
+	for text in ("chrUN", "discarded", "read depth"):
+		assert text not in process.stdout
 
 
 def test_discarded_entries_are_excluded_from_read_depth_unstranded(run,
