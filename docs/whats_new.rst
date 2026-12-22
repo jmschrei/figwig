@@ -18,6 +18,8 @@ Reading
 
 	- ``FigWigReader.read`` takes float16 for a read of values, where it raised. Sums per label or bin still refuse it.
 
+	- ``SparseWindows.to_scipy()`` gives the entries of ``FigWigReader.read(..., sparse=True)`` as a scipy CSR matrix with one row per window, the dense read reshaped to (windows, tracks x width), without building the dense array. It needs scipy, which the new ``scipy`` extra installs. See :doc:`figwig`.
+
 Platforms
 ---------
 

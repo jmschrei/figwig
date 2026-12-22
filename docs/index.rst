@@ -86,7 +86,8 @@ To write faster with libdeflate, install the ``fast`` extra, which adds the
 ``deflate`` package; to read bigWigs faster with ISA-L, the ``isal`` extra,
 which adds python-isal; and for ``figwig bam2bw``, the ``bam2bw`` extra, which
 adds pysam, pyfaidx, biopython, tqdm, isal and deflate. ``figwig bam2bw`` runs
-on Linux and macOS, since pysam does not support Windows. To read figwig
+on Linux and macOS, since pysam does not support Windows. The ``scipy`` extra
+adds scipy, for windows as a sparse matrix (``to_scipy``). To read figwig
 files onto a GPU (``device="cuda"``), the ``cuda`` extra adds cupy for CUDA
 12 (``cupy-cuda13x`` or ``cupy-cuda11x`` for CUDA 13 or 11):
 
@@ -95,6 +96,7 @@ files onto a GPU (``device="cuda"``), the ``cuda`` extra adds cupy for CUDA
     pip install "figwig[fast]"
     pip install "figwig[isal]"
     pip install "figwig[bam2bw]"
+    pip install "figwig[scipy]"
     pip install "figwig[cuda]"
 
 Development install

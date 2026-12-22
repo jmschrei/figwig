@@ -14,6 +14,7 @@ import warnings
 
 import numpy
 import pytest
+import scipy.sparse
 
 import figwig
 import figwig.figwig
@@ -1341,6 +1342,85 @@ def test_sparse_read_matches_dense(fw, ref, read_batching):
 	assert found.shape == (200, 1, 150) and found.values.dtype == numpy.float32
 	empty = reader.read([], [], 10, sparse=True)
 	assert empty.shape == (0, 5, 10) and len(empty.values) == 0
+
+
+@pytest.mark.parametrize('dtype', [None, 'float32', 'float64', 'int32'])
+@pytest.mark.parametrize('tracks', [None, ['negative', 'atac_plus',
+	'negative'], 'atac_minus'])
+def test_to_scipy_matches_dense(either_fw, tracks, dtype):
+	"""The matrix is the dense read with each window's channels laid end to
+	end, in both orders, for every track, one repeated and one alone."""
+
+	if tracks is None and dtype == 'int32':
+		tracks = ['atac_plus', 'atac_minus']
+	rng = numpy.random.default_rng(23)
+	chroms, starts = random_windows(rng, 120, 150)
+	reader = FigWigReader(either_fw)
+	found = reader.read(chroms, starts, 150, tracks=tracks, dtype=dtype,
+		sparse=True)
+	X = found.to_scipy()
+	dense = reader.read(chroms, starts, 150, tracks=tracks, dtype=dtype)
+	assert isinstance(X, scipy.sparse.csr_array)
+	assert X.shape == (120, dense.size // 120) and X.dtype == dense.dtype
+	assert X.nnz == len(found.values) > 0
+	X.check_format(full_check=True)
+	assert X.has_canonical_format
+	assert X.indices.dtype == X.indptr.dtype == numpy.int32
+
+	# Bases past a chromosome's end are NaN in a dense float read.
+	lengths = numpy.array([CHROM_SIZES[chrom] for chrom in chroms])
+	past = starts[:, None] + numpy.arange(150) >= lengths[:, None]
+	assert past.any()
+	dense = dense.reshape(120, -1, 150)
+	dense[numpy.broadcast_to(past[:, None, :], dense.shape)] = 0
+	numpy.testing.assert_array_equal(X.toarray(), dense.reshape(120, -1))
+
+
+def test_to_scipy_windows_without_entries(fw):
+	"""Windows on absent chromosomes are empty rows, first, last and
+	between; a read of no windows is a matrix of no rows."""
+
+	reader = FigWigReader(fw)
+	chroms = ['chrX', 'chr1', 'chrX', 'chr1', 'chrX']
+	starts = [0, 10, 5, 300, 9]
+	X = reader.read(chroms, starts, 60, sparse=True, absent='zero').to_scipy()
+	dense = reader.read(chroms, starts, 60, absent='zero')
+	assert X.nnz > 0 and X[[0, 2, 4]].nnz == 0
+	numpy.testing.assert_array_equal(X.toarray(), dense.reshape(5, -1))
+
+	X = reader.read(['chrX'], [0], 60, sparse=True, absent='zero').to_scipy()
+	assert X.shape == (1, 300) and X.nnz == 0
+	X = reader.read([], [], 10, sparse=True).to_scipy()
+	assert X.shape == (0, 50) and X.nnz == 0
+
+
+@pytest.mark.parametrize('width, index', [(2 ** 30 - 1, numpy.int32), (
+	2 ** 30, numpy.int64)])
+def test_to_scipy_wide_indices(width, index):
+	"""Columns past int32 are int64, and do not wrap."""
+
+	found = SparseWindows(numpy.array([0, 2]), numpy.array([0, 1]), numpy.array(
+		[3, width - 1]), numpy.array([5, 7], dtype=numpy.uint8), (3, 2, width))
+	X = found.to_scipy()
+	assert X.shape == (3, 2 * width)
+	assert X.indices.dtype == X.indptr.dtype == index
+	assert X.indices.tolist() == [3, 2 * width - 1]
+	assert X.indptr.tolist() == [0, 1, 1, 2]
+	assert X[2, 2 * width - 1] == 7
+
+
+def test_to_scipy_refuses(fw, monkeypatch):
+	reader = FigWigReader(fw)
+	half = reader.read('chr1', [0], 60, tracks='atac_plus', sparse=True,
+		dtype='float16')
+	with pytest.raises(ValueError, match="do not support float16"):
+		half.to_scipy()
+	found = reader.read('chr1', [0], 60, sparse=True)
+	with pytest.raises(TypeError, match="read without device="):
+		found._replace(values=memoryview(found.values)).to_scipy()
+	monkeypatch.setitem(sys.modules, 'scipy.sparse', None)
+	with pytest.raises(ImportError, match=r"figwig\[scipy\]"):
+		found.to_scipy()
 
 
 @pytest.mark.parametrize('ascending', [True, False])

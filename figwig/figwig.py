@@ -53,6 +53,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait
 from typing import NamedTuple
+from typing import TYPE_CHECKING
 
 import numpy
 
@@ -140,6 +141,9 @@ from ._summary_index import _SummaryIndex
 from ._summary_index import _SummaryIndexError
 from ._summary_index import _SummaryIndexReader
 from ._summary_index import _merge_ranges
+
+if TYPE_CHECKING:
+	import scipy.sparse
 
 
 _FIGWIG_MAGIC = int.from_bytes(b'FIGW', 'little')
@@ -319,9 +323,8 @@ class SparseWindows(NamedTuple):
 	Entry k is base offsets[k] of window rows[k] in channel channels[k], with
 	the value values[k]. `shape` is (windows, channels, width), the shape of
 	the dense array the same read would give. Entries are sorted by row,
-	channel and offset. `scipy.sparse.coo_array((values, (rows * width +
-	offsets, channels)))` and `torch.sparse_coo_tensor` take them as they
-	are.
+	channel and offset. `to_scipy` gives them as a scipy matrix with a row
+	per window, and `torch.sparse_coo_tensor` takes them as they are.
 	"""
 
 	rows: numpy.ndarray
@@ -329,6 +332,47 @@ class SparseWindows(NamedTuple):
 	offsets: numpy.ndarray
 	values: numpy.ndarray
 	shape: tuple
+
+	def to_scipy(self) -> scipy.sparse.csr_array:
+		"""The entries as a scipy CSR matrix with one row per window.
+
+		Row j is window j with its channels laid end to end, so that base b
+		of channel c is column c * width + b, and the matrix equals the
+		dense read reshaped to (windows, channels * width). A window without
+		entries is an empty row, and a NaN value is an entry. A base past
+		the end of its chromosome has no entry and so reads as 0, where a
+		dense read into a float type gives NaN.
+
+		The entries are already in the matrix's order, so nothing is sorted,
+		and the matrix's data is `values` itself, not a copy. Its indices are
+		int32 where they fit and int64 otherwise. scipy has no arithmetic for
+		float16, so entries read as float16 raise.
+
+		Returns
+		-------
+		X: scipy.sparse.csr_array, shape=(windows, channels * width)
+			The value of every base of every window, of the dtype of `values`.
+		"""
+
+		try:
+			from scipy.sparse import csr_array
+		except ImportError as e:
+			raise ImportError("to_scipy needs scipy: install figwig[scipy].") from e
+		if not isinstance(self.values, numpy.ndarray):
+			raise TypeError("to_scipy takes entries in host memory, not {}; read "
+				"without device=.".format(type(self.values).__name__))
+		if self.values.dtype == numpy.float16:
+			raise ValueError("scipy's sparse arrays do not support float16; read "
+				"with dtype='float32'.")
+
+		n, n_channels, width = self.shape
+		largest = max(n_channels * width, len(self.values))
+		index = numpy.int32 if largest <= numpy.iinfo(numpy.int32).max else \
+			numpy.int64
+		columns = (self.channels * width + self.offsets).astype(index)
+		bounds = numpy.searchsorted(self.rows, numpy.arange(n + 1)).astype(index)
+		return csr_array((self.values, columns, bounds), shape=(n, n_channels *
+			width))
 
 
 class SparseEntries(NamedTuple):

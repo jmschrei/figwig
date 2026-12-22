@@ -260,9 +260,24 @@ into one channel, which turns cells into pseudobulks in the read itself:
 
 An entry is a window's row, the track's channel, the base's offset in the
 window and its value, sorted by row, channel and offset; ``shape`` is what
-the dense array would have been, and ``scipy.sparse.coo_array((values,
-(rows * width + offsets, channels)), shape=(n * width, channels))`` or
-``torch.sparse_coo_tensor`` take the arrays as they are. A sparse read
+the dense array would have been. ``to_scipy`` gives the entries as a scipy
+CSR matrix (the ``scipy`` extra) with a row per window, the dense read
+reshaped to (windows, tracks x width):
+
+.. code-block:: python
+
+    X = found.to_scipy()
+    print(X.shape, X.nnz)
+    # (64, 3261902) 9631
+
+Base ``b`` of track ``c`` is column ``c * width + b``. A base past the end of
+its chromosome has no entry, so it is 0 in the matrix, where a dense read
+into a float type gives NaN. scipy has no arithmetic for float16, so entries
+read as float16 raise, and so do those read with ``device=``.
+
+For a matrix of positions by tracks, ``scipy.sparse.coo_array((values, (rows
+* width + offsets, channels)), shape=(n * width, channels))`` takes the
+arrays as they are, as ``torch.sparse_coo_tensor`` does. A sparse read
 takes about 40 bytes of memory per entry while it sorts them, besides the
 25 of the returned arrays, so it is for tracks that are mostly zero, not for
 dense ones, whose dense read is smaller. ``labels`` gives one integer per track read, from 0, with -1

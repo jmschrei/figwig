@@ -93,6 +93,8 @@ Optional extras:
 - `figwig[bam2bw]` adds pysam, pyfaidx, biopython, tqdm, isal and deflate,
   which `figwig bam2bw` needs. `figwig bam2bw` runs on Linux and macOS, since
   pysam does not support Windows.
+- `figwig[scipy]` adds scipy, with which `read(..., sparse=True).to_scipy()`
+  gives a sparse matrix of windows.
 - `figwig[cuda]` adds cupy (for CUDA 12; install `cupy-cuda13x` or
   `cupy-cuda11x` otherwise), with which `FigWigReader.read(..., device="cuda")`
   lands windows in GPU memory, for `torch.from_dlpack` and its JAX and
@@ -102,6 +104,7 @@ Optional extras:
 pip install "figwig[fast]"
 pip install "figwig[isal]"
 pip install "figwig[bam2bw]"
+pip install "figwig[scipy]"
 pip install "figwig[cuda]"
 ```
 

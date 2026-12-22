@@ -44,6 +44,9 @@ fast = [
 isal = [
     "isal>=1.8",
 ]
+scipy = [
+    "scipy>=1.10",
+]
 cuda = [
     "cupy-cuda12x>=13",
 ]
@@ -66,6 +69,7 @@ dev = [
     "pyfaidx>=0.8",
     "biopython>=1.73",
     "tqdm>=4.60",
+    "scipy>=1.10",
     "ruff>=0.4",
     "build>=1.0",
     "twine>=4.0",
