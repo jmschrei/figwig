@@ -1265,6 +1265,7 @@ def test_check_chunks_rejects_short_and_overrunning_chunks():
 		slots, failed) == 3
 
 
+@pytest.mark.cast
 def test_read_tiles_zero_chunk_writes_zeros():
 	out = numpy.full((1, 2, 10), 9, dtype=numpy.int32)
 	_read_tiles(16, numpy.zeros(8, dtype=numpy.uint8), numpy.zeros(0,
@@ -5488,6 +5489,12 @@ CAST_DTYPES = ['float32', 'float64', 'int32', 'uint32', 'int16', 'uint8',
 	'float32']
 CAST_NAMES = ['f32', 'f64', 'i32', 'u32', 'i16', 'u8', 'twin']
 
+# The tests marked `cast` run in a CI job of their own, for the kernels they
+# compile. A cast to one of these three types uses the kernels of a plain read
+# or a sum into it, so it runs with the tests of those.
+CAST_PARAMS = [d if d in ('float32', 'float64', 'int64') else pytest.param(d,
+	marks=pytest.mark.cast) for d in DTYPES]
+
 
 def cast_values_reference(x, dtype):
 	"""x, float64 values with no NaN, in `dtype` with cast='round', and the
@@ -5600,7 +5607,7 @@ def dense_of(entries):
 	return dense
 
 
-@pytest.mark.parametrize('dtype', DTYPES)
+@pytest.mark.parametrize('dtype', CAST_PARAMS)
 @pytest.mark.parametrize('scratch', [True, False])
 def test_read_cast_round_matches_reference(cast_fw, dtype, scratch,
 	monkeypatch):
@@ -5630,6 +5637,7 @@ def test_read_cast_round_matches_reference(cast_fw, dtype, scratch,
 		assert len(entries.values) == numpy.count_nonzero(expected)
 
 
+@pytest.mark.cast
 def test_read_cast_chunk_kinds(cast_fw):
 	"""The position-order file holds every kind of chunk but matrix chunks,
 	which the next test reads, so that the test above reads each."""
@@ -5644,6 +5652,7 @@ def test_read_cast_chunk_kinds(cast_fw):
 	assert kinds == {0, 1, 2, 4}
 
 
+@pytest.mark.cast
 @pytest.mark.parametrize('sparse', [False, True])
 def test_read_cast_matrix_chunks(cells, sparse):
 	"""float16 stores every value it reads from matrix chunks."""
@@ -5662,6 +5671,7 @@ def test_read_cast_matrix_chunks(cells, sparse):
 	assert (n_capped, n_rounded) == (0, 0)
 
 
+@pytest.mark.cast
 @pytest.mark.parametrize('n_jobs', [1, 8])
 def test_read_cast_threads_and_batches(cast_fw, n_jobs, read_batching):
 	path, values = cast_fw
@@ -5674,6 +5684,7 @@ def test_read_cast_threads_and_batches(cast_fw, n_jobs, read_batching):
 	assert (n_capped, n_rounded) == (capped, rounded)
 
 
+@pytest.mark.cast
 def test_read_cast_track_subsets_and_repeats(cast_fw):
 	"""A track read twice is stored and counted in each of its channels."""
 
@@ -5694,6 +5705,7 @@ def test_read_cast_track_subsets_and_repeats(cast_fw):
 	assert (n_capped, n_rounded) == (capped, rounded)
 
 
+@pytest.mark.cast
 def test_read_cast_raise_rules(cast_fw):
 	"""cast='raise' keeps figwig's rule: an integer type must hold every
 	track read, and float16 raises for a value beyond its range."""
@@ -5754,6 +5766,7 @@ def test_read_float32_of_float64_track(cast_fw):
 	assert (n_capped, n_rounded) == (capped, rounded)
 
 
+@pytest.mark.cast
 def test_read_cast_nan_into_integer_raises(fw, ref):
 	"""An integer type holds no NaN, so a NaN base raises after the read
 	even with cast='round'; float16 keeps it."""
@@ -5774,6 +5787,7 @@ def test_read_cast_nan_into_integer_raises(fw, ref):
 		800:900], 'int8')[0])
 
 
+@pytest.mark.cast
 def test_read_cast_past_the_end(cast_fw):
 	"""Bases past a chromosome's end are NaN in float16 and 0 in an integer
 	type, and are not counted."""
@@ -5789,6 +5803,7 @@ def test_read_cast_past_the_end(cast_fw):
 	assert (y[0, 10:] == 0).all()
 
 
+@pytest.mark.cast
 def test_read_cast_into_out(cast_fw):
 	path, values = cast_fw
 	reader = FigWigReader(path)
@@ -5804,6 +5819,7 @@ def test_read_cast_into_out(cast_fw):
 			cast='round')
 
 
+@pytest.mark.cast
 def test_read_cast_absent_and_items(fw, ref):
 	"""absent='zero', channels and items and read_figwig take cast and give
 	the counts of the windows they read."""
@@ -5825,6 +5841,7 @@ def test_read_cast_absent_and_items(fw, ref):
 	assert got[1:] == (n_capped, n_rounded)
 
 
+@pytest.mark.cast
 def test_read_cast_sums_keep_their_rules(fw):
 	"""Sums per label or bin refuse float16 and ignore cast."""
 
@@ -5839,6 +5856,7 @@ def test_read_cast_sums_keep_their_rules(fw):
 	assert (n_capped, n_rounded) == (0, 0)
 
 
+@pytest.mark.cast
 def test_read_cast_argument_errors(fw):
 	reader = FigWigReader(fw)
 	with pytest.raises(ValueError, match="cast must be 'raise' or 'round'"):
@@ -5849,9 +5867,9 @@ def test_read_cast_argument_errors(fw):
 		reader.read('chr1', [0], 10, dtype='complex64')
 
 
-def test_bigwig_and_figwig_read_alike(tmp_path):
-	"""A bigWig and the figwig file of its values give the same values and
-	counts at every dtype, as one switches from one to the other."""
+@pytest.fixture(scope='module')
+def alike(tmp_path_factory):
+	"""A bigWig and the figwig file of its values."""
 
 	special = numpy.array([v for v in SPECIAL_VALUES if numpy.isfinite(v) and
 		v != 0], dtype=numpy.float32)
@@ -5859,24 +5877,34 @@ def test_bigwig_and_figwig_read_alike(tmp_path):
 	values = numpy.zeros((1, 3000), dtype=numpy.float32)
 	values[0, rng.choice(3000, 500, replace=False)] = rng.choice(special, 500)
 	values[0, 1000:1300] = numpy.resize(special, 300)
-	bw = str(tmp_path / 'v.bw')
-	fw = str(tmp_path / 'v.fw')
+	folder = tmp_path_factory.mktemp('alike')
+	bw, fw = str(folder / 'v.bw'), str(folder / 'v.fw')
 	figwig.write_bigwig(bw, {'chr1': 3000}, 'chr1', [0], values, zooms=0,
 		n_jobs=1)
 	write_figwig(fw, {'chr1': 3000}, [{'name': 'v', 'dtype': 'float32'}],
 		'chr1', [0], values[:, None], tile=64)
+	return figwig.BigWigReader(bw), FigWigReader(fw)
+
+
+@pytest.mark.parametrize('dtype', CAST_PARAMS)
+def test_bigwig_and_figwig_read_alike(alike, dtype):
+	"""A bigWig and the figwig file of its values give the same values and
+	counts at every dtype, as one switches from one to the other."""
 
 	starts = numpy.arange(0, 2800, 37)
-	from figwig import BigWigReader
-	for dtype in DTYPES:
-		a = BigWigReader(bw).read('chr1', starts, 200, dtype=dtype, cast='round',
-			return_counts=True)
-		b = FigWigReader(fw).read('chr1', starts, 200, tracks='v', dtype=dtype,
-			cast='round', return_counts=True)
-		assert_same_values(a[0], b[0])
-		assert a[1:] == b[1:], dtype
-	for dtype in ('uint16', 'int32'):
-		with pytest.raises(ValueError, match="cast='round'"):
-			BigWigReader(bw).read('chr1', starts, 200, dtype=dtype)
-		with pytest.raises(ValueError, match="cast='round'"):
-			FigWigReader(fw).read('chr1', starts, 200, tracks='v', dtype=dtype)
+	a = alike[0].read('chr1', starts, 200, dtype=dtype, cast='round',
+		return_counts=True)
+	b = alike[1].read('chr1', starts, 200, tracks='v', dtype=dtype,
+		cast='round', return_counts=True)
+	assert_same_values(a[0], b[0])
+	assert a[1:] == b[1:]
+
+
+@pytest.mark.parametrize('dtype', ['uint16', 'int32'])
+def test_bigwig_and_figwig_refuse_alike(alike, dtype):
+	"""Neither reads float32 values into an integer type without a cast."""
+
+	with pytest.raises(ValueError, match="cast='round'"):
+		alike[0].read('chr1', [0], 200, dtype=dtype)
+	with pytest.raises(ValueError, match="cast='round'"):
+		alike[1].read('chr1', [0], 200, tracks='v', dtype=dtype)

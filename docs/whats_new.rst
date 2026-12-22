@@ -23,6 +23,11 @@ Platforms
 
 	- figwig's kernels check each entry they load from numba's on-disk cache, and compile again any whose code is for another signature, writing the right code over it. numba saves an entry with no lock between processes, so two processes that compiled two signatures of one kernel at once, on an empty cache, could file one signature with the other's code; a later read that compiled a kernel calling it failed with a numba ``TypingError``, and a call of it with "can't unbox array", until the cache was cleared. A cache already holding such an entry is repaired the first time the entry is loaded.
 
+Tests
+-----
+
+	- CI compiles the slowest kernels once each, on every core, before the tests start, where pytest's workers compiled many of them twice, and runs the tests of reads with ``cast`` as a job of their own beside the rest. A change to one file of kernels compiles again only that file's kernels and those of the files that import it, and a run whose tests fail keeps what it compiled. ``tests/kernel_cache.py`` does this, and ``python tests/kernel_cache.py compile rest`` before ``uv run pytest -n 8`` does the same on an empty cache elsewhere. ``write_sparse`` is now tested in every element type and kind of chunk.
+
 Version 0.3.2
 =============
 
