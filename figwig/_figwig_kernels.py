@@ -3728,6 +3728,4 @@ def _batch_cuts(bounds, live, cap, most, continues, binned):
 		dtype=numpy.int64), cut_inside
 
 
-# Every kernel above checks the entries its numba cache loads; see
-# _numba_cache.
 _check_cache_loads(globals())

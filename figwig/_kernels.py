@@ -1118,6 +1118,4 @@ def _libc_pread():
 	return _LIBC_PREAD[0]
 
 
-# Every kernel above checks the entries its numba cache loads; see
-# _numba_cache.
 _check_cache_loads(globals())

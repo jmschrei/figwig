@@ -5089,14 +5089,8 @@ class FigWigReader:
 
 		Each value is stored in the output's type as it is decoded, so a
 		read into a narrower type, such as uint16 or float16, takes no more
-		memory than its output. An integer type holds an integer track whose
-		values lie in its range; for any other track it raises unless
-		cast='round', which caps each value to the type's range and rounds
-		it to the nearest integer, ties to even. float16 rounds each value to
-		the nearest float16, as float32 rounds a float64 track, and a value
-		beyond +-65504, the largest float16, raises unless cast='round' caps
-		it. `return_counts=True` returns how many values were capped and how
-		many rounded. Reads of bigWigs take the same arguments.
+		memory than its output; `cast` says what happens to a value the type
+		does not hold. Reads of bigWigs take the same arguments.
 
 		Parameters
 		----------
@@ -5198,8 +5192,8 @@ class FigWigReader:
 			type holds, ties to even. NaN and infinities are kept in a float
 			type; an integer type caps an infinity, and a NaN read into one
 			raises. A float32 output rounds a float64 track's values and holds
-			those beyond its range as infinities, as it always has, unless
-			cast='round' caps them. Default is 'raise'.
+			those beyond its range as infinities unless cast='round' caps them.
+			Default is 'raise'.
 
 		return_counts: bool, optional
 			Whether to return the number of bases whose value was capped and
@@ -5225,30 +5219,22 @@ class FigWigReader:
 
 		cast = _check_cast(cast)
 		counts = [0, 0] if return_counts else None
-		y = self._read_absent(chroms, starts, width, tracks, out, dtype, n_jobs,
-			sparse, labels, bins, nan, device, channels, items, absent, cast,
-			counts)
-		return (y, counts[0], counts[1]) if return_counts else y
-
-	def _read_absent(self, chroms, starts, width, tracks, out, dtype, n_jobs,
-		sparse, labels, bins, nan, device, channels, items, absent, cast,
-		counts):
-		"""`read`, with `counts` a list of two that the bases capped and
-		rounded are added to, or None."""
-
 		tracks = self._in_file(tracks)
 		if absent not in ('raise', 'zero'):
 			raise ValueError("absent must be 'raise' or 'zero', not {!r}.".format(
 				absent))
+		held = None
 		if absent == 'zero':
 			names, codes = _chrom_codes(chroms, len(numpy.atleast_1d(starts)))
 			held = numpy.array([name in self._tids for name in names], dtype=bool)
-			if not held.all():
-				return self._read_held(numpy.array(names, dtype=str)[codes], numpy.
-					asarray(starts), held[codes], width, tracks, out, dtype, n_jobs,
-					sparse, labels, bins, nan, device, channels, items, cast, counts)
-		return self._read_any(chroms, starts, width, tracks, out, dtype, n_jobs,
-			sparse, labels, bins, nan, device, channels, items, cast, counts)
+		if held is not None and not held.all():
+			y = self._read_held(numpy.array(names, dtype=str)[codes], numpy.asarray(
+				starts), held[codes], width, tracks, out, dtype, n_jobs, sparse,
+				labels, bins, nan, device, channels, items, cast, counts)
+		else:
+			y = self._read_any(chroms, starts, width, tracks, out, dtype, n_jobs,
+				sparse, labels, bins, nan, device, channels, items, cast, counts)
+		return (y, counts[0], counts[1]) if return_counts else y
 
 	def _read_held(self, chroms, starts, kept, width, tracks, out, dtype, n_jobs,
 		sparse, labels, bins, nan, device, channels, items, cast='raise',
@@ -6074,30 +6060,24 @@ class FigWigReader:
 			counts[1] += n_rounded
 
 	@staticmethod
-	def _entry_values(values, dtype, conversion, found):
-		"""A sparse read's values, float64, in `dtype`, stored as the
-		conversion says and counted into `found`."""
+	def _entries(rows, channels, offsets, values, dtype, conversion, found,
+		shape):
+		"""A `SparseWindows` of these entries, with the values, float64,
+		stored in `dtype` as `conversion` says and counted into `found`. An
+		entry whose value an integer or float16 conversion stores as 0, by
+		rounding, capping or underflow, is left out, since a sparse read
+		holds the nonzero bases."""
 
 		if conversion is None:
-			return values.astype(dtype, copy=False)
+			return SparseWindows(rows, channels, offsets, values.astype(dtype,
+				copy=False), shape)
 		stored = numpy.empty(len(values), dtype=conversion.view)
 		counted = numpy.zeros((1, 3), dtype=numpy.int64)
 		_cast_values(values, stored, conversion.conv, conversion.ends, counted)
 		for k in range(3):
 			found[k] += int(counted[0, k])
-		return stored.view(dtype)
-
-	def _entries(self, rows, channels, offsets, values, dtype, conversion,
-		found, shape):
-		"""A `SparseWindows` of these entries, with the values stored in
-		`dtype` as `conversion` says and counted into `found`. An entry
-		whose value an integer or float16 conversion stores as 0, by
-		rounding, capping or underflow, is left out, since a sparse read
-		holds the nonzero bases."""
-
-		values = self._entry_values(values, dtype, conversion, found)
-		if conversion is not None and conversion.mode in (_CAST_INTEGER,
-				_CAST_HALF):
+		values = stored.view(dtype)
+		if conversion.mode in (_CAST_INTEGER, _CAST_HALF):
 			keep = values != 0
 			if not keep.all():
 				rows, channels, offsets, values = rows[keep], channels[keep], offsets[
@@ -6367,8 +6347,8 @@ class FigWigReader:
 	def _conversion(self, ids, dtype, cast, counting):
 		"""How a read of these tracks' values into `dtype` stores them: a
 		`_Conversion`, or None where each is stored as it is, which holds
-		them all, or rounds them into float32 as it always has when neither
-		cast='round' nor the counts ask otherwise."""
+		them all, or rounds them into float32 when neither cast='round' nor
+		the counts ask otherwise."""
 
 		codes = self._dtype_codes[ids]
 		if len(ids) == 0:

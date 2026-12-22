@@ -344,15 +344,9 @@ class BigWigReader:
 		A bigWig holds float32 values, which are returned as float32 unless
 		`dtype` asks for another type. Each value is stored in that type as
 		it is decoded, so a read into uint16 takes half the memory of a read
-		into float32, and no float32 copy of the values is made. float64
-		holds every value exactly. An integer type holds a value exactly
-		only if it is a whole number in its range, so a read into one needs
-		cast='round', which caps each value to the type's range and rounds
-		it to the nearest integer, ties to even. float16 rounds each value to
-		the nearest float16, as a float32 read of a float64 rounds, and a
-		value beyond +-65504, the largest float16, raises unless cast='round'
-		caps it. `return_counts=True` returns how many values were capped and
-		how many rounded. Reads of figwig files take the same arguments.
+		into float32, and no float32 copy of the values is made; `cast` says
+		what happens to a value the type does not hold. Reads of figwig files
+		take the same arguments.
 
 
 		Parameters

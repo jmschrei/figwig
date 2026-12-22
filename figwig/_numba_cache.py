@@ -70,7 +70,7 @@ def _checked(dispatcher):
 
 def _check_cache_loads(namespace):
 	"""Make every kernel in a module's namespace check the entries its cache
-	loads."""
+	loads. A module calls it on `globals()` after its last kernel."""
 
 	for value in list(namespace.values()):
 		if isinstance(value, numba.core.dispatcher.Dispatcher):

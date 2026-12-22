@@ -297,6 +297,4 @@ class _Conversion:
 		return out.view(self.view)
 
 
-# Every kernel above checks the entries its numba cache loads; see
-# _numba_cache.
 _check_cache_loads(globals())
