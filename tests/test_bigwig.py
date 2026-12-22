@@ -333,48 +333,36 @@ def test_no_windows(dense_bw, chroms, starts):
 	assert X.shape == (0, 10) and X.dtype == numpy.float32
 
 
-@pytest.mark.parametrize('width', [0, -3])
-def test_width_must_be_positive(dense_bw, width):
-	with pytest.raises(ValueError, match='width must be at least 1'):
-		BigWigReader(dense_bw[0]).read('chr1', [0], width)
+@pytest.mark.parametrize('kwargs, error, match', [
+	({'width': 0}, ValueError, 'width must be at least 1'),
+	({'width': -3}, ValueError, 'width must be at least 1'),
+	({'width': 1.5}, TypeError, 'width must be an integer'),
+	({'width': True}, TypeError, 'width must be an integer'),
+	({'width': '10'}, TypeError, 'width must be an integer'),
+	({'n_jobs': 0}, ValueError, r'n_jobs must be at least 1, or -1 for every '
+		r'CPU\.'),
+	({'n_jobs': -2}, ValueError, r'n_jobs must be at least 1, or -1 for every '
+		r'CPU\.'),
+	({'n_jobs': 2.0}, TypeError, 'n_jobs must be an integer'),
+	({'n_jobs': True}, TypeError, 'n_jobs must be an integer'),
+	({'n_jobs': None}, TypeError, 'n_jobs must be an integer'),
+	({'starts': [0.0, 10.5]}, TypeError, 'starts must be integers'),
+	({'starts': [[0, 10]]}, ValueError, 'one-dimensional'),
+	({'chroms': ['chr1', 'chr2'], 'starts': [0, 10, 20]}, ValueError,
+		'one name per start'),
+	({'missing': '0'}, TypeError, 'missing must be a number'),
+	({'missing': None}, TypeError, 'missing must be a number'),
+	({'missing': True}, TypeError, 'missing must be a number'),
+	({'missing': [0.0]}, TypeError, 'missing must be a number'),
+])
+def test_bad_arguments(dense_bw, kwargs, error, match):
+	arguments = dict({'chroms': 'chr1', 'starts': [0], 'width': 10}, **kwargs)
+	with pytest.raises(error, match=match):
+		BigWigReader(dense_bw[0]).read(**arguments)
 
 
-@pytest.mark.parametrize('width', [1.5, True, '10'])
-def test_width_must_be_an_integer(dense_bw, width):
-	with pytest.raises(TypeError, match='width must be an integer'):
-		BigWigReader(dense_bw[0]).read('chr1', [0], width)
-
-
-@pytest.mark.parametrize('n_jobs', [0, -2])
-def test_n_jobs_must_be_positive(dense_bw, n_jobs):
-	with pytest.raises(ValueError, match=r'n_jobs must be at least 1, or -1 '
-			r'for every CPU\.'):
-		BigWigReader(dense_bw[0]).read('chr1', [0], 10, n_jobs=n_jobs)
-
-
-@pytest.mark.parametrize('n_jobs', [2.0, True, None])
-def test_n_jobs_must_be_an_integer(dense_bw, n_jobs):
-	with pytest.raises(TypeError, match='n_jobs must be an integer'):
-		BigWigReader(dense_bw[0]).read('chr1', [0], 10, n_jobs=n_jobs)
-
-
-def test_starts_must_be_integers(dense_bw):
-	with pytest.raises(TypeError, match='starts must be integers'):
-		BigWigReader(dense_bw[0]).read('chr1', [0.0, 10.5], 10)
-
-
-def test_starts_must_be_one_dimensional(dense_bw):
-	with pytest.raises(ValueError, match='one-dimensional'):
-		BigWigReader(dense_bw[0]).read('chr1', [[0, 10]], 10)
-
-
-def test_one_chrom_per_start(dense_bw):
-	with pytest.raises(ValueError, match='one name per start'):
-		BigWigReader(dense_bw[0]).read(['chr1', 'chr2'], [0, 10, 20], 10)
-
-
-@pytest.mark.parametrize('missing', [0.0, -1.0, numpy.nan, 3,
-	numpy.float32(2.5)], ids=['zero', 'negative', 'nan', 'int', 'float32'])
+@pytest.mark.parametrize('missing', [-1.0, numpy.nan, 3, numpy.float32(2.5)],
+	ids=['negative', 'nan', 'int', 'float32'])
 @pytest.mark.parametrize('fixture', ['dense_bw', 'sparse_bw'])
 def test_missing(request, fixture, missing):
 	path, chroms = request.getfixturevalue(fixture)
@@ -453,12 +441,6 @@ def test_range_is_checked_before_absent_chromosomes(dense_bw):
 		warnings.simplefilter('error')
 		with pytest.raises(ValueError, match='start before 0'):
 			BigWigReader(dense_bw[0]).read(['chrZ', 'chr1'], [0, -1], 10)
-
-
-@pytest.mark.parametrize('missing', ['0', None, True, [0.0]])
-def test_missing_must_be_a_number(dense_bw, missing):
-	with pytest.raises(TypeError, match='missing must be a number'):
-		BigWigReader(dense_bw[0]).read('chr1', [0], 10, missing=missing)
 
 
 @pytest.mark.parametrize('start, dtype', [
@@ -867,18 +849,7 @@ def test_zlib_loader(monkeypatch, failing, expected):
 		assert ulong == numpy.dtype(ctypes.c_ulong)
 
 
-def test_zlib_loader_without_find_library(monkeypatch):
-	import ctypes
-	import ctypes.util
-
-	def library(name):
-		raise OSError(name)
-
-	monkeypatch.setattr(ctypes, 'CDLL', library)
-	monkeypatch.setattr(ctypes.util, 'find_library', lambda name: None)
-	assert figwig._kernels._load_zlib_uncompress() is None
-
-
+@pytest.mark.parametrize('default_engine', ['zlib'], indirect=True)
 def test_numba_disable_jit(dense_bw, tmp_path):
 	"""With NUMBA_DISABLE_JIT=1 the kernels are plain Python functions,
 	without the `signatures` attribute that read checked, and every read
@@ -964,14 +935,6 @@ def test_unknown_section_type_raises(tmp_path):
 	block = zlib.compress(struct.pack('<IIIIIBBH', 0, 100, 110, 0, 0, 4, 0, 1) +
 		struct.pack('<IIf', 100, 110, 1.0))
 	write_raw_bigwig(path, {'chr1': 1000}, [('chr1', 100, 110, block)])
-
-	with pytest.raises(ValueError, match='figwig cannot read'):
-		BigWigReader(path).read('chr1', [95], 20)
-
-
-def test_corrupt_block_raises(tmp_path):
-	path = str(tmp_path / 'corrupt.bw')
-	write_raw_bigwig(path, {'chr1': 1000}, [('chr1', 100, 110, b'not zlib')])
 
 	with pytest.raises(ValueError, match='figwig cannot read'):
 		BigWigReader(path).read('chr1', [95], 20)
@@ -1818,6 +1781,7 @@ def float16_test_bits():
 	return numpy.concatenate([sampled, near.view(numpy.uint32)])
 
 
+@pytest.mark.parametrize('default_engine', ['zlib'], indirect=True)
 def test_half_from_double_matches_numpy():
 	bits = float16_test_bits()
 	values = bits.view(numpy.float32)

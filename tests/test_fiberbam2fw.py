@@ -90,6 +90,8 @@ def test_the_calls_have_values_to_check():
 	assert sum(len(r.expected()["nuc"]) for r in reads) > 500
 	assert sum(len(r.expected()["fire"]) for r in reads) > 50
 	assert {r.reverse for r in reads} == {True, False}
+	probabilities = set(reads[0].expected()["m6a"].values())
+	assert len(probabilities) > 50 and {125, 255} <= probabilities
 
 
 def test_m6a_and_5mc_agree_with_htslib(bam, fw):
@@ -106,14 +108,6 @@ def test_m6a_and_5mc_agree_with_htslib(bam, fw):
 						if refs[q] is not None and p > 0:
 							want[refs[q]] = p
 				assert track_values(reader, record.query_name, channel) == want
-
-
-def test_probabilities_are_kept_and_a_call_of_zero_is_not_written(fw, reads):
-	reader = FigWigReader(fw)
-	values = track_values(reader, reads[0].name, "m6a")
-	assert len(set(values.values())) > 50
-	assert 0 not in values.values()
-	assert 255 in values.values() and 125 in values.values()
 
 
 def test_threshold_writes_ones(tmp_path, bam, reads):

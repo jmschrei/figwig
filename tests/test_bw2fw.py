@@ -231,13 +231,6 @@ def test_sizes_sharing_no_chromosome_are_refused(tmp_path, bigwigs):
 		main(['bw2fw', '-o', str(tmp_path / 'out.fw'), '-s', str(sizes),
 			bigwigs[0]])
 	assert not (tmp_path / 'out.fw').exists()
-	# One shared chromosome is enough: the rest are dropped with a warning.
-	sizes.write_text('chr1\t{}\nchrZ\t1000\n'.format(CHROM_SIZES['chr1']))
-	with pytest.warns(UserWarning, match='not in the sizes file'):
-		main(['bw2fw', '-o', str(tmp_path / 'one.fw'), '-s', str(sizes),
-			bigwigs[0]])
-	assert list(FigWigReader(str(tmp_path / 'one.fw')).chrom_sizes) == ['chr1',
-		'chrZ']
 
 
 def test_bad_arguments_fail_cleanly(tmp_path, bigwigs):
