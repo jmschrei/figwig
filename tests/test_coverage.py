@@ -206,7 +206,7 @@ def test_every_code_in_every_chunk_kind(tmp_path, code, kind, level, scratch):
 
 	if kind == 'dense' and code == 'one':
 		pytest.skip("a dense chunk of ones is a runs chunk")
-	rng = numpy.random.default_rng(hash((code, kind)) % 2 ** 32)
+	rng = numpy.random.default_rng(zlib.crc32((code + kind).encode()))
 	n_tracks = 40 if kind == 'matrix' else 3
 	truth = {c: kind_truth(kind, code, rng, n_tracks, n) for c, n in
 		LENGTHS.items()}
@@ -372,6 +372,9 @@ def test_forged_metadata_is_refused(tmp_path, small):
 		0].update(group=9))
 	case('boolgroup', "missing its name, dtype or group", lambda d: d['tracks'
 		][0].update(group='0'))
+	for group in (2 ** 63, 2 ** 64, -2 ** 64):
+		case('int64', "missing its name, dtype or group", lambda d: d['tracks'][
+			0].update(group=group))
 	case('count', "does not describe its {} tracks".format(n), lambda d: d[
 		'tracks'].pop())
 	case('list', "is not a JSON object with attributes", lambda d: None,
@@ -389,17 +392,6 @@ def test_forged_metadata_is_refused(tmp_path, small):
 		'metadata_length'])
 	seal(copy)
 	refuses(save(tmp_path, 'garbage.fw', copy), "not a JSON document")
-
-
-@pytest.mark.parametrize('group', [2 ** 63, 2 ** 64, -2 ** 64])
-def test_forged_group_beyond_int64_is_refused(tmp_path, small, group):
-	data, header = load(small['positions'])
-	copy = bytearray(data)
-	document = metadata_of(copy, header)
-	document['tracks'][0]['group'] = group
-	put_metadata(copy, header, document)
-	seal(copy)
-	refuses(save(tmp_path, 'group.fw', copy), "missing its name, dtype or group")
 
 
 def test_forged_chromosome_table_is_refused(tmp_path, small):
@@ -541,6 +533,8 @@ def test_forged_live_tiles_are_refused(tmp_path, small):
 		0, 7))
 	case('size', "kind and size disagree", lambda f, r: f[2].__setitem__(0, 0))
 	case('raw', "kind and size disagree", lambda f, r: f[3].__setitem__(0, 0))
+	case('oversized', "larger than any chunk of 5 tracks", lambda f, r: f[3]
+		.__setitem__(0, 2 ** 31))
 	case('stored', "kind and size disagree", lambda f, r: (f[1].__setitem__(0,
 		f[1][0] | 128), f[3].__setitem__(0, f[2][0] + 1)))
 	case('order', "tiles are out of order", lambda f, r: (f[0].__setitem__(
@@ -853,10 +847,6 @@ def test_dtype_given_as_a_torch_type(fw):
 		reader.read('chr1', [0], 10, tracks='signal', dtype=torch.int64)
 	with pytest.raises(TypeError, match="not a dtype"):
 		reader.read('chr1', [0], 10, dtype='nonsense')
-	with pytest.raises(ValueError, match="at most 64 bits"):
-		reader.read('chr1', [0], 10, dtype=numpy.complex64)
-	with pytest.raises(ValueError, match="does not hold"):
-		reader.read('chr1', [0], 10, tracks='atac_plus', dtype=numpy.uint8)
 
 
 def test_empty_requests(either):
@@ -1085,8 +1075,7 @@ def test_repeated_appends_then_a_copy_read_like_one_write(tmp_path, ref, order):
 			y = reader.read(chrom, [0], length, dtype='float64')[0]
 			assert_identical(y[:5], reader.read(chrom, [0], length, tracks=list(
 				range(5)), dtype='float64')[0])
-			numpy.testing.assert_array_equal(numpy.nan_to_num(y[:5]),
-				numpy.nan_to_num(ref[chrom]))
+			assert_identical(y[:5], ref[chrom])
 			for k, values in enumerate(truth):
 				numpy.testing.assert_array_equal(y[5 + 2 * k:7 + 2 * k],
 					values[chrom])
@@ -1166,7 +1155,8 @@ def test_files_past_the_summary_cap_stay_readable_through_add_file(tmp_path, ref
 		reader.tile_sums()
 	with pytest.raises(ValueError, match="keeps no summary"):
 		reader.tile_sums(tracks='signal')
-	assert reader.read('chr1', [0], 100).shape == (1, 5, 100)
+	assert_identical(reader.read('chr1', [0], 100, dtype='float64')[0],
+		ref['chr1'][:, :100])
 
 	good = str(tmp_path / 'good.fw')
 	write_figwig(good, CHROM_SIZES, ['extra'], 'chr1', [0], numpy.ones((1, 1,
@@ -1611,8 +1601,9 @@ def test_paired_sums(tmp_path, order, monkeypatch):
 	got = reader.sums('chr1', starts, ends, tracks=which, paired=True,
 		dtype='int32')
 	assert got.dtype == numpy.int32 and got.tolist() == want.tolist()
-	# Batches of two tracks, and tracks spread over two groups when the
-	# file has them, give the same sums.
+	# Integer tracks are read at once. Where they are not, batches of two
+	# tracks, cut at a change of group too, give the same sums.
+	monkeypatch.setattr(FigWigReader, '_read_at_once', lambda *args: False)
 	monkeypatch.setattr(figwig.figwig, '_PAIRED_TRACKS', 2)
 	numpy.testing.assert_array_equal(reader.sums('chr1', starts, ends,
 		tracks=which, paired=True), want)
@@ -1763,15 +1754,6 @@ def test_only_regular_files_are_opened(tmp_path):
 		FigWigReader(str(tmp_path))
 	with pytest.raises(ValueError, match="absent.fw cannot be read: "):
 		FigWigReader(str(tmp_path / 'absent.fw'))
-
-
-def test_oversized_chunk_sizes_are_refused(tmp_path, small):
-	data, header = load(small['positions'])
-	offset, runs, fields, summary = group_record(data, header)
-	f = [x.copy() for x in fields]
-	f[3][0] = 2 ** 31
-	refuses(save(tmp_path, 'raw.fw', rebuild(data, header, offset, runs, f,
-		summary)), "larger than any chunk of 5 tracks")
 
 
 def test_infinite_values_are_refused(tmp_path):

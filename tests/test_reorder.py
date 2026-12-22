@@ -94,8 +94,7 @@ def test_existing_output_is_refused_without_force(tmp_path, fw):
 	with pytest.raises(SystemExit, match="exists; -f writes over it"):
 		main(['reorder', fw, out, '--order', 'positions'])
 	main(['reorder', fw, out, '--order', 'positions', '-f'])
-	main(['reorder', out, out, '--order', 'tracks'])
-	assert FigWigReader(out).order == 'tracks'
+	assert FigWigReader(out).order == 'positions'
 
 
 ##

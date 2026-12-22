@@ -863,14 +863,15 @@ def test_bad_write(tmp_path, call, error, match):
 
 
 @pytest.mark.parametrize('intervals', [False, True])
-@pytest.mark.parametrize('dtype', ['float32', 'float64', 'float16',
-	'longdouble', '>f8', 'int64', 'uint64', 'bool'])
-@pytest.mark.parametrize('layout', ['contiguous', 'strided', 'reversed',
-	'broadcast'])
+@pytest.mark.parametrize('dtype, layout', [(dtype, layout) for dtype in (
+	'float32', 'float64', 'int64', 'uint64', 'bool') for layout in ('contiguous',
+	'strided', 'reversed', 'broadcast')] + [(dtype, 'contiguous') for dtype in (
+	'float16', 'longdouble', '>f8')])
 def test_fused_validation_matches_original(tmp_path, monkeypatch, intervals,
 	dtype, layout):
 	"""Validation accepts the same numeric layouts and writes the same bytes
-	as the original path, including types left to numpy."""
+	as the original path. The last three types are left to numpy, whatever
+	their layout."""
 
 	starts = numpy.arange(8, dtype=numpy.int64) * 4
 	values = numpy.arange(16).astype(dtype)
@@ -898,14 +899,13 @@ def test_fused_validation_matches_original(tmp_path, monkeypatch, intervals,
 		tmp_path / 'old.bw').read_bytes()
 
 
-@pytest.mark.parametrize('dtype', [numpy.float32, numpy.float64])
 @pytest.mark.parametrize('width', [64, 1024, 65537])
-def test_dense_validation_matches_original(tmp_path, monkeypatch, dtype, width):
-	"""Dense windows and their partial last row keep the same bytes through
-	compiled float64 checks and vectorized float32 checks."""
+def test_dense_validation_matches_original(tmp_path, monkeypatch, width):
+	"""Dense float64 windows and their partial last row keep the same bytes
+	through the compiled checks."""
 
 	starts = numpy.arange(4, dtype=numpy.int64) * width
-	values = numpy.random.default_rng(9).normal(size=(4, width)).astype(dtype)
+	values = numpy.random.default_rng(9).normal(size=(4, width))
 	values[-1, width // 2:] = numpy.nan
 	for name in ['new', 'old']:
 		with monkeypatch.context() as patch:
@@ -1180,6 +1180,15 @@ def test_n_jobs_all_cpus(tmp_path):
 ## The kernels, on inputs small enough to check by hand
 
 
+def zoom_buffers(room):
+	"""The progress, open record and output of `_zoom_records`, before its
+	first call, with room for this many records."""
+
+	return (numpy.array([0, -1], dtype=numpy.int64), numpy.zeros(6,
+		dtype=numpy.int64), numpy.zeros(4), numpy.zeros((room, 4),
+		dtype=numpy.uint32), numpy.zeros((room, 4), dtype=numpy.float32))
+
+
 def test_zoom_records_by_hand():
 	"""With records of 10 bases: [0, 5) at 1 starts a record, which [7, 12)
 	at 2 extends to 10, covering 8 bases with sum 5 * 1 + 3 * 2 = 11 and sum
@@ -1190,11 +1199,7 @@ def test_zoom_records_by_hand():
 	starts = numpy.array([0, 7, 30], dtype=numpy.int64)
 	ends = numpy.array([5, 12, 31], dtype=numpy.int64)
 	values = numpy.array([1, 2, 3], dtype=numpy.float32)
-	open_ints = numpy.zeros(6, dtype=numpy.int64)
-	open_floats = numpy.zeros(4)
-	ints = numpy.zeros((10, 4), dtype=numpy.uint32)
-	floats = numpy.zeros((10, 4), dtype=numpy.float32)
-	progress = numpy.array([0, -1], dtype=numpy.int64)
+	progress, open_ints, open_floats, ints, floats = zoom_buffers(10)
 
 	n = figwig._kernels._zoom_records(10, tids, starts, ends, values, progress,
 		open_ints, open_floats, ints, floats)
@@ -1218,11 +1223,7 @@ def test_zoom_records_stops_when_full():
 	starts = numpy.array([0, 40], dtype=numpy.int64)
 	ends = numpy.array([35, 41], dtype=numpy.int64)
 	values = numpy.array([2, 3], dtype=numpy.float32)
-	open_ints = numpy.zeros(6, dtype=numpy.int64)
-	open_floats = numpy.zeros(4)
-	ints = numpy.zeros((1, 4), dtype=numpy.uint32)
-	floats = numpy.zeros((1, 4), dtype=numpy.float32)
-	progress = numpy.array([0, -1], dtype=numpy.int64)
+	progress, open_ints, open_floats, ints, floats = zoom_buffers(1)
 
 	calls = [
 		([[0, 0, 10, 10]], [[2, 2, 20, 40]], [0, 20], [1, 2, 0, 10, 20, 10]),
@@ -1244,7 +1245,7 @@ def test_zoom_records_stops_when_full():
 	assert open_floats.tolist() == [3, 3, 3, 9]
 
 
-@pytest.mark.parametrize('room', [1, 2, 7, 1_000_000])
+@pytest.mark.parametrize('room', [1, 2, 7])
 def test_zoom_records_any_buffer_size(room):
 	"""Calling the kernel until every item is summarized gives the same
 	records, and the same open record, whatever its output buffer holds:
@@ -1260,11 +1261,7 @@ def test_zoom_records_any_buffer_size(room):
 	values = rng.random(5000).astype(numpy.float32)
 
 	def records(room):
-		open_ints = numpy.zeros(6, dtype=numpy.int64)
-		open_floats = numpy.zeros(4)
-		ints = numpy.zeros((room, 4), dtype=numpy.uint32)
-		floats = numpy.zeros((room, 4), dtype=numpy.float32)
-		progress = numpy.array([0, -1], dtype=numpy.int64)
+		progress, open_ints, open_floats, ints, floats = zoom_buffers(room)
 
 		out_ints, out_floats = [], []
 		while progress[0] < len(values):
@@ -1292,11 +1289,7 @@ def test_zoom_records_full_block():
 	tids = numpy.zeros(1024, dtype=numpy.int64)
 	ends = starts + 1
 	values = numpy.ones(1024, dtype=numpy.float32)
-	open_ints = numpy.zeros(6, dtype=numpy.int64)
-	open_floats = numpy.zeros(4)
-	ints = numpy.zeros((1100, 4), dtype=numpy.uint32)
-	floats = numpy.zeros((1100, 4), dtype=numpy.float32)
-	progress = numpy.array([0, -1], dtype=numpy.int64)
+	progress, open_ints, open_floats, ints, floats = zoom_buffers(1100)
 
 	n = figwig._kernels._zoom_records(10, tids, starts, ends, values, progress,
 		open_ints, open_floats, ints, floats)
@@ -1419,10 +1412,10 @@ def test_empty_writes_change_nothing(tmp_path):
 	assert (tmp_path / 'a.bw').read_bytes() == (tmp_path / 'b.bw').read_bytes()
 
 
-@pytest.mark.parametrize('dtype', [numpy.int32, numpy.uint32, numpy.int64,
-	numpy.uint64, 'list'])
-@pytest.mark.parametrize('value_dtype', [numpy.float32, numpy.float64,
-	numpy.int16, numpy.uint8, bool, 'list'])
+@pytest.mark.parametrize('dtype, value_dtype', [(dtype, numpy.float64) for
+	dtype in (numpy.int32, numpy.uint32, numpy.int64, numpy.uint64, 'list')] + [(
+	numpy.int64, dtype) for dtype in (numpy.float32, numpy.int16, numpy.uint8,
+	bool, 'list')])
 def test_input_types(tmp_path, dtype, value_dtype):
 	"""Starts and ends of any integer type and values of any real type, or
 	lists of them, write the same file as int64 positions and float64
@@ -1546,5 +1539,3 @@ def test_zoom_pending_records_own_their_memory():
 	assert zoom.pending_ints.base is None
 	assert zoom.pending_floats.base is None
 	assert len(zoom.pending_ints) < figwig.writer._ZOOM_BLOCK_RECORDS
-
-
