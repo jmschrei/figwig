@@ -21,6 +21,9 @@
 # numba also keys an entry by the CPU it compiled for, and the runners of one
 # OS come with several, so the kernels are compiled for a generic CPU
 # (NUMBA_CPU_NAME), which any runner can load.
+#
+# Each action is pinned to a commit, since the owner of an action can move its
+# tags; the comment beside it is the release of that commit.
 
 name: Python package
 
@@ -29,6 +32,9 @@ on:
     branches: ["main"]
   pull_request:
     branches: ["main"]
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -58,7 +64,7 @@ jobs:
       NUMBA_CPU_NAME: generic
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -67,7 +73,7 @@ jobs:
         run: for f in figwig/*.py; do touch -t "$(TZ=UTC git log -1 --date=format-local:%Y%m%d%H%M.%S --format=%cd -- "$f")" "$f"; done
 
       - name: Set up uv and Python ${{ matrix.environment.python }}
-        uses: astral-sh/setup-uv@v10.2.0
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           python-version: ${{ matrix.environment.python }}
 
@@ -80,7 +86,7 @@ jobs:
 
       - name: Restore numba's cache
         id: cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .numba_cache
           key: ${{ steps.name.outputs.environment }}-${{ steps.name.outputs.kernels }}
@@ -101,7 +107,7 @@ jobs:
 
       - name: Save numba's cache
         if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .numba_cache
           key: ${{ steps.cache.outputs.cache-primary-key }}
@@ -109,10 +115,10 @@ jobs:
   lint-and-docs:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up uv and Python 3.13
-        uses: astral-sh/setup-uv@v10.2.0
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           python-version: "3.13"
 
