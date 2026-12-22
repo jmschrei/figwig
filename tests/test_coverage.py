@@ -206,7 +206,7 @@ def test_every_code_in_every_chunk_kind(tmp_path, code, kind, level, scratch):
 
 	if kind == 'dense' and code == 'one':
 		pytest.skip("a dense chunk of ones is a runs chunk")
-	rng = numpy.random.default_rng(hash((code, kind)) % 2 ** 32)
+	rng = numpy.random.default_rng(zlib.crc32((code + kind).encode()))
 	n_tracks = 40 if kind == 'matrix' else 3
 	truth = {c: kind_truth(kind, code, rng, n_tracks, n) for c, n in
 		LENGTHS.items()}
@@ -1085,8 +1085,7 @@ def test_repeated_appends_then_a_copy_read_like_one_write(tmp_path, ref, order):
 			y = reader.read(chrom, [0], length, dtype='float64')[0]
 			assert_identical(y[:5], reader.read(chrom, [0], length, tracks=list(
 				range(5)), dtype='float64')[0])
-			numpy.testing.assert_array_equal(numpy.nan_to_num(y[:5]),
-				numpy.nan_to_num(ref[chrom]))
+			assert_identical(y[:5], ref[chrom])
 			for k, values in enumerate(truth):
 				numpy.testing.assert_array_equal(y[5 + 2 * k:7 + 2 * k],
 					values[chrom])
@@ -1166,7 +1165,8 @@ def test_files_past_the_summary_cap_stay_readable_through_add_file(tmp_path, ref
 		reader.tile_sums()
 	with pytest.raises(ValueError, match="keeps no summary"):
 		reader.tile_sums(tracks='signal')
-	assert reader.read('chr1', [0], 100).shape == (1, 5, 100)
+	assert_identical(reader.read('chr1', [0], 100, dtype='float64')[0],
+		ref['chr1'][:, :100])
 
 	good = str(tmp_path / 'good.fw')
 	write_figwig(good, CHROM_SIZES, ['extra'], 'chr1', [0], numpy.ones((1, 1,
@@ -1611,8 +1611,9 @@ def test_paired_sums(tmp_path, order, monkeypatch):
 	got = reader.sums('chr1', starts, ends, tracks=which, paired=True,
 		dtype='int32')
 	assert got.dtype == numpy.int32 and got.tolist() == want.tolist()
-	# Batches of two tracks, and tracks spread over two groups when the
-	# file has them, give the same sums.
+	# Integer tracks are read at once. Where they are not, batches of two
+	# tracks, cut at a change of group too, give the same sums.
+	monkeypatch.setattr(FigWigReader, '_read_at_once', lambda *args: False)
 	monkeypatch.setattr(figwig.figwig, '_PAIRED_TRACKS', 2)
 	numpy.testing.assert_array_equal(reader.sums('chr1', starts, ends,
 		tracks=which, paired=True), want)

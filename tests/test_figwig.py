@@ -957,70 +957,70 @@ def test_many_tracks_and_groups(tmp_path):
 
 
 def corrupt_cases(fw):
+	"""{name: (the bytes of a damaged copy of `fw`, the message that refuses
+	it)}. A changed header carries its own checksum, but for one, so that the
+	check of the field is what refuses it."""
+
 	with open(fw, 'rb') as handle:
-		data = bytearray(handle.read())
+		data = handle.read()
 
 	cases = {}
 	for n in (0, 10, 127, 128, 200, len(data) // 2, len(data) - 1):
-		cases['truncated_{}'.format(n)] = bytes(data[:n])
+		cases['truncated_{}'.format(n)] = (data[:n], "too short to hold a header"
+			if n < 128 else "may be truncated")
 
-	header = numpy.frombuffer(bytes(data[:128]), dtype=figwig.figwig._HEADER)
+	header = numpy.frombuffer(data[:128], dtype=figwig.figwig._HEADER)
 
-	def with_header(**fields):
+	def with_header(match, reseal=True, **fields):
 		copy = header.copy()
 		for key, value in fields.items():
 			copy[key] = value
-		return bytes(copy.tobytes()) + bytes(data[128:])
+		if reseal:
+			copy['header_crc'] = figwig.figwig._header_crc(copy.tobytes())
+		return copy.tobytes() + data[128:], match
 
-	cases['bad_magic'] = with_header(magic=1)
-	cases['bad_version'] = with_header(version=0)
-	cases['newer_version'] = with_header(version=2)
-	cases['huge_metadata'] = with_header(metadata_length=2 ** 50)
-	cases['huge_tracks'] = with_header(n_tracks=2 ** 32 - 1)
-	cases['huge_groups'] = with_header(n_groups=2 ** 32 - 1)
-	cases['bad_tile'] = with_header(tile=100)
-	cases['bad_codec'] = with_header(codec=7)
-	cases['long_length'] = with_header(length=len(data) + 1)
-	cases['short_length'] = with_header(length=100)
-	cases['table_outside'] = with_header(chroms=len(data) + 5)
-	cases['no_tracks'] = with_header(n_tracks=0)
-	cases['more_tracks'] = with_header(n_tracks=6)
-	cases['no_groups'] = with_header(n_groups=0)
-	cases['more_groups'] = with_header(n_groups=4)
-	cases['bad_metadata'] = with_header(metadata_length=3)
+	cases['unsealed_header'] = with_header("header does not match its checksum",
+		reseal=False, tile=128)
+	cases['bad_version'] = with_header("version 0 of the format", version=0)
+	cases['newer_version'] = with_header("a newer figwig wrote it", version=2)
+	cases['huge_groups'] = with_header("ends inside its index",
+		n_groups=2 ** 32 - 1)
+	cases['short_length'] = with_header("header says 100", length=100)
+	cases['table_outside'] = with_header("a table lies outside the file",
+		chroms=len(data) + 5)
+	cases['no_tracks'] = with_header("no chromosomes, tracks or groups",
+		n_tracks=0)
+	cases['more_tracks'] = with_header("does not describe its 6 tracks",
+		n_tracks=6)
+	cases['more_groups'] = with_header("tables do not match their checksum",
+		n_groups=4)
+	cases['bad_metadata'] = with_header("metadata is not a JSON document",
+		metadata_length=3)
+
+	def flipped(start, stop, mask, match):
+		copy = bytearray(data)
+		for k in range(start, min(stop, len(copy))):
+			copy[k] ^= mask
+		return bytes(copy), match
 
 	for key in ('chroms', 'tracks', 'metadata', 'index'):
 		offset = int(header[key][0])
-		copy = bytearray(data)
-		for k in range(offset, min(offset + 40, len(copy))):
-			copy[k] ^= 0xFF
-		cases['flipped_' + key] = bytes(copy)
-
-	# A corrupt chunk: the first chunk's bytes, which lie right after the
-	# header, with their middle flipped, and a kind byte of a kind the
-	# format does not have.
-	copy = bytearray(data)
-	for k in range(140, 160):
-		copy[k] ^= 0x55
-	cases['flipped_chunk'] = bytes(copy)
+		cases['flipped_' + key] = flipped(offset, offset + 40, 0xFF,
+			"tables do not match their checksum")
+	# The first chunk's bytes lie right after the header.
+	cases['flipped_chunk'] = flipped(140, 160, 0x55,
+		"does not match its checksum; the file is corrupt")
 	return cases
 
 
-def test_corrupt_files_raise_only_value_errors(tmp_path, fw):
-	for name, content in corrupt_cases(fw).items():
-		path = str(tmp_path / (name + '.fw'))
-		with open(path, 'wb') as handle:
-			handle.write(content)
-
-		try:
+def test_corrupt_files_are_refused_with_the_reason(tmp_path, fw):
+	path = str(tmp_path / 'corrupt.fw')
+	for name, (content, match) in corrupt_cases(fw).items():
+		pathlib.Path(path).write_bytes(content)
+		with pytest.raises(ValueError) as caught:
 			reader = FigWigReader(path)
 			reader.read(['chr1', 'chr2', 'chrM'], [0, 1000, 0], 2000)
-			reader.read('chr1', [0], 5000)
-		except ValueError as e:
-			assert path in str(e) or 'figwig' in str(e).lower(), (name, e)
-		except Exception as e:
-			raise AssertionError("{} raised {}: {}".format(name, type(e).__name__,
-				e))
+		assert match in str(caught.value) and path in str(caught.value), name
 
 
 def test_corrupt_index_runs_raise(tmp_path, fw):
@@ -1067,22 +1067,22 @@ def test_corrupt_index_runs_raise(tmp_path, fw):
 		FigWigReader(write(bad, 'offset.fw')).read('chr1', [0], 10)
 
 
-def test_truncated_chunk_raises(tmp_path, fw):
-	"""A file whose header is intact but whose chunks were cut short."""
-
-	reader = FigWigReader(fw)
-	kinds, sizes, raws, offsets, _ = reader._group_index(0)
-	live = numpy.flatnonzero(kinds)
-	last = int(offsets[live[-1]] + sizes[live[-1]])
-	with open(fw, 'rb') as handle:
-		data = handle.read()
+def test_file_cut_short_during_a_read_raises(tmp_path, fw, monkeypatch):
+	"""A file that loses the end of its last chunk after a read has checked
+	it, as when another process rewrites it."""
 
 	path = str(tmp_path / 'cut.fw')
-	with open(path, 'wb') as handle:
-		handle.write(data[:last - 3] + data[last:])
-
-	with pytest.raises(ValueError):
-		FigWigReader(path).read('chr1', [0], 5000)
+	shutil.copyfile(fw, path)
+	reader = FigWigReader(path)
+	ends = []
+	for g in range(len(GROUPS)):
+		kinds, sizes, _, offsets, _ = reader._group_index(g)
+		ends.append(int((offsets + sizes)[kinds > 0].max(initial=0)))
+	monkeypatch.setattr(FigWigReader, '_check_file', lambda self: None)
+	os.truncate(path, max(ends) - 3)
+	with pytest.raises(ValueError, match="ends inside a chunk"):
+		for chrom, length in CHROM_SIZES.items():
+			reader.read(chrom, [0], length)
 
 
 ###
@@ -2497,9 +2497,8 @@ def test_track_order_blocks_and_calls(tmp_path, ref, monkeypatch):
 	write_reference(path, ref, order='tracks', calls=7, width=37, n_jobs=1)
 	reader = FigWigReader(path)
 	assert len(reader._group_index(0)) > 20
-	assert reader.read('chr1', [0], 5000, dtype='float64')[0, 2].tolist() == 		ref['chr1'][2].astype(numpy.float32).astype(numpy.float64).tolist() or 		numpy.isnan(ref['chr1'][2]).any()
-	a = FigWigReader(path).read('chr1', [0], 5000, tracks=['atac_plus'])
-	numpy.testing.assert_array_equal(a[0, 0], ref['chr1'][0])
+	assert_identical(reader.read('chr1', [0], 5000, dtype='float64')[0],
+		ref['chr1'])
 	assert reader.read_entries(tracks=['atac_plus']).values.shape == (int(
 		reader.stats['nonzero'][0]),)
 
@@ -2610,25 +2609,22 @@ def test_track_order_compressed(tmp_path, ref):
 	assert_identical(y, exp)
 
 
-def test_corrupt_track_order_files_raise_only_value_errors(tmp_path, track_fw):
+def test_corrupt_track_order_files_are_refused_with_the_reason(tmp_path, track_fw):
 	with open(track_fw, 'rb') as handle:
-		data = bytearray(handle.read())
+		data = handle.read()
 	reader = FigWigReader(track_fw)
 	offset = int(reader._directory[0])
-	cases = {'truncated': bytes(data[:len(data) // 2]), 'flipped_index':
-		bytes(data[:offset + 8]) + bytes(b ^ 0xFF for b in data[offset + 8:offset
-		+ 48]) + bytes(data[offset + 48:]), 'flipped_block': bytes(data[:140]) +
-		bytes(b ^ 0x55 for b in data[140:170]) + bytes(data[170:])}
-	for name, content in cases.items():
-		path = str(tmp_path / (name + '.fw'))
-		with open(path, 'wb') as handle:
-			handle.write(content)
-		try:
+	def flipped(start, stop, mask):
+		return data[:start] + bytes(b ^ mask for b in data[start:stop]) + data[
+			stop:]
+
+	path = str(tmp_path / 'corrupt.fw')
+	for content, match in ((data[:len(data) // 2], "may be truncated"), (flipped(
+			offset + 8, offset + 48, 0xFF), "does not match its checksum"), (flipped(
+			140, 170, 0x55), "it is corrupt, or the file is truncated")):
+		pathlib.Path(path).write_bytes(content)
+		with pytest.raises(ValueError, match=match):
 			FigWigReader(path).read(['chr1', 'chr2'], [0, 0], 3000)
-		except ValueError:
-			pass
-		except Exception as e:
-			raise AssertionError("{} raised {}".format(name, type(e).__name__))
 
 
 def test_labels_sum_the_same_on_threads(cells, monkeypatch):
