@@ -1483,6 +1483,67 @@ def test_reads_plan_alike_by_loop_and_kernel(fw, read_batching, monkeypatch,
 		numpy.testing.assert_array_equal(*found)
 
 
+@pytest.mark.parametrize('n_jobs', [1, 4])
+def test_sparse_read_of_few_entries_in_many_windows(tmp_path, monkeypatch,
+	n_jobs):
+	"""Where the windows and tracks far outnumber the entries, the entries are
+	ordered by an argsort rather than by a counting sort of the windows."""
+
+	def refused(*args):
+		raise AssertionError("the counting sort was used")
+
+	path = str(tmp_path / 'few.fw')
+	values = numpy.zeros((1, 40, 3000))
+	rng = numpy.random.default_rng(41)
+	values[0, rng.integers(0, 40, 50), rng.integers(0, 3000, 50)] = 7
+	write_figwig(path, {'chr1': 3000}, [str(i) for i in range(40)], 'chr1', [0],
+		values, tile=64)
+	starts = rng.integers(0, 2900, 100)
+	monkeypatch.setattr(figwig.figwig, '_bucket_sort', refused)
+	monkeypatch.setattr(FigWigReader, '_bucket_gather', refused)
+	found = FigWigReader(path).read('chr1', starts, 100, sparse=True,
+		n_jobs=n_jobs)
+	want = numpy.stack([values[0, :, start:start + 100] for start in starts])
+	rows, channels, offsets = numpy.nonzero(want)
+	assert len(rows) > 50
+	numpy.testing.assert_array_equal(found.rows, rows)
+	numpy.testing.assert_array_equal(found.channels, channels)
+	numpy.testing.assert_array_equal(found.offsets, offsets)
+	numpy.testing.assert_array_equal(found.values, want[rows, channels, offsets])
+
+
+def test_bucket_sort_says_when_offsets_are_out_of_order():
+	rows, channels = numpy.array([1, 0, 1]), numpy.array([0, 1, 0])
+	values = numpy.array([5.0, 6.0, 7.0])
+	for offsets, ordered in (([2, 9, 3], True), ([3, 9, 2], False), ([3, 9, 3],
+			False)):
+		*sorted_, ok = figwig._figwig_kernels._bucket_sort(rows, channels,
+			numpy.array(offsets), values, 2, 4)
+		assert ok == ordered
+		assert [x.tolist() for x in sorted_] == [[0, 1, 1], [1, 0, 0], [9,
+			offsets[0], offsets[2]], [6, 5, 7]]
+
+
+def test_sparse_read_sorts_again_where_the_counting_sort_cannot(fw, monkeypatch):
+	"""A read that names a track twice copies its entries after the rest, and
+	orders them by a key where the counting sort finds them out of order."""
+
+	reader = FigWigReader(fw)
+	chroms, starts = random_windows(numpy.random.default_rng(42), 60, 200)
+	tracks = [0, 1, 2, 3, 0]
+	expected = reader.read(chroms, starts, 200, tracks=tracks, sparse=True)
+	sort, calls = figwig.figwig._bucket_sort, []
+
+	def unordered(*args):
+		calls.append(len(args[0]))
+		return (*[x[::-1] for x in sort(*args)[:4]], False)
+
+	monkeypatch.setattr(figwig.figwig, '_bucket_sort', unordered)
+	assert_same_entries(reader.read(chroms, starts, 200, tracks=tracks,
+		sparse=True), expected)
+	assert len(calls) == 1
+
+
 def test_labels_sum_tracks(fw, ref, read_batching):
 	rng = numpy.random.default_rng(21)
 	chroms, starts = random_windows(rng, 100, 150)
@@ -3704,6 +3765,8 @@ def test_nan_modes_of_sums(fw, track_fw, ref, scratch_mode, n_jobs):
 		numpy.testing.assert_array_equal(y, counted)
 		with pytest.raises(ValueError, match="nan must be"):
 			reader.sums(chroms, starts, ends, nan='ignore')
+		with pytest.raises(ValueError, match="give bins too"):
+			reader.read(chroms, starts, 300, nan='skip')
 
 
 def test_sums_into_an_integer_type_are_checked(fw):

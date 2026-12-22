@@ -45,8 +45,8 @@ ENV = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
 	MKL_NUM_THREADS="1")
 
 
-# Every test here runs the real command line, `figwig bam2bw`, in a
-# subprocess and reads the bigWigs back. That is the contract users depend on:
+# Most tests here run the real command line, `figwig bam2bw`, and read the
+# bigWigs back. That is the contract users depend on:
 # the flags, the two-or-one output files, and the numbers inside them. These
 # are bam2bw's own tests, run against figwig's version of it.
 #
@@ -75,8 +75,7 @@ ENV = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
 #    minus   chr1 {339: 2, 419: 1}    chr2 {89: 1}
 #
 # for a total of eight counted reads, which is a power of two so that the
-# read-depth normalized values stay exactly representable as float32 and can
-# still be compared to four decimal places.
+# read-depth normalized values are exact in float32 and are compared as such.
 
 CHROM_SIZES = [("chr1", 1000), ("chr2", 500), ("chr3", 200)]
 BAM_CHROM_SIZES = CHROM_SIZES + [("chrUN", 100)]
@@ -561,6 +560,7 @@ CPM = 1000000
 	("bam", "-ps 0 -ns 0 -sf 1", PLUS, MINUS),
 	# Both ends, and the 3' ends, where the strands swap roles.
 	("bam", "-f", PLUS_ENDS, MINUS_ENDS),
+	("sam", "-f", PLUS_ENDS, MINUS_ENDS),
 	("bed", "-f", PLUS_ENDS, NOTHING),
 	("bed_gz", "-f", PLUS_ENDS, NOTHING),
 	("tsv", "-f", PLUS_ENDS, NOTHING),
