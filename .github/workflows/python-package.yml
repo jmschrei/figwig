@@ -11,7 +11,7 @@
 #   core (tests/kernel_cache.py), and then runs the tests on every core
 #   (pytest-xdist), whose workers find them in numba's cache.
 # - Each job keeps numba's cache between runs. Its key is a hash of the source
-#   of the kernels. Without a cache of that key the job takes the latest one of
+#   of the kernels and of the list it compiles. Without a cache of that key the job takes the latest one of
 #   the same environment and deletes the kernels whose source, or that of a
 #   module they import from, has changed. numba itself checks only the file a
 #   kernel is in (by hash from 0.61, by mtime and size before, which the

@@ -5489,6 +5489,12 @@ CAST_DTYPES = ['float32', 'float64', 'int32', 'uint32', 'int16', 'uint8',
 	'float32']
 CAST_NAMES = ['f32', 'f64', 'i32', 'u32', 'i16', 'u8', 'twin']
 
+# The tests marked `cast` run in a CI job of their own, for the kernels they
+# compile. A cast to one of these three types uses the kernels of a plain read
+# or a sum into it, so it runs with the tests of those.
+CAST_PARAMS = [d if d in ('float32', 'float64', 'int64') else pytest.param(d,
+	marks=pytest.mark.cast) for d in DTYPES]
+
 
 def cast_values_reference(x, dtype):
 	"""x, float64 values with no NaN, in `dtype` with cast='round', and the
@@ -5601,8 +5607,7 @@ def dense_of(entries):
 	return dense
 
 
-@pytest.mark.cast
-@pytest.mark.parametrize('dtype', DTYPES)
+@pytest.mark.parametrize('dtype', CAST_PARAMS)
 @pytest.mark.parametrize('scratch', [True, False])
 def test_read_cast_round_matches_reference(cast_fw, dtype, scratch,
 	monkeypatch):
@@ -5732,7 +5737,6 @@ def test_read_cast_raise_rules(cast_fw):
 	assert (n_capped, n_rounded) == (0, rounded)
 
 
-@pytest.mark.cast
 def test_read_float32_of_float64_track(cast_fw):
 	"""A float64 track read as float32 rounds as it always has, with values
 	beyond float32's range infinite, and counted when asked; cast='round'
@@ -5882,10 +5886,7 @@ def alike(tmp_path_factory):
 	return figwig.BigWigReader(bw), FigWigReader(fw)
 
 
-# The file's float32 values are read as float32 and float64 by the kernels of a
-# read without a cast, so those two run with the tests of such reads.
-@pytest.mark.parametrize('dtype', [d if d in ('float32', 'float64') else
-	pytest.param(d, marks=pytest.mark.cast) for d in DTYPES])
+@pytest.mark.parametrize('dtype', CAST_PARAMS)
 def test_bigwig_and_figwig_read_alike(alike, dtype):
 	"""A bigWig and the figwig file of its values give the same values and
 	counts at every dtype, as one switches from one to the other."""

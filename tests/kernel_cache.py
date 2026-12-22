@@ -17,7 +17,7 @@ workers would compile many of them twice, at the same time.
 default) for the tests marked `cast` or for the rest of them. A type left out
 here is compiled by the first test that reads it.
 
-`key` prints a hash of the source of every kernel. `prune` deletes from a cache
+`key` prints a hash of the source of every kernel and of this file. `prune` deletes from a cache
 the kernels whose source has changed since they were compiled. numba compares
 only the file a kernel is written in, and a kernel holds the code of the
 kernels it calls and the values of the constants it uses, so `prune` also
@@ -92,9 +92,11 @@ def source_hashes(directory=SOURCE):
 
 
 def kernels_key(directory=SOURCE):
-	"""A hash of the source of every module that compiles a kernel."""
+	"""A hash of the source of every module that compiles a kernel, and of this
+	file, whose TASKS say which are compiled."""
 
-	digest = hashlib.sha256()
+	with open(os.path.abspath(__file__), 'rb') as f:
+		digest = hashlib.sha256(f.read())
 	for name, value in sorted(source_hashes(directory).items()):
 		with open(os.path.join(directory, name + '.py'), encoding='utf-8') as f:
 			if re.search(r'\b(njit|_jit)\b', f.read()):
@@ -139,8 +141,7 @@ def prune(cache, directory=SOURCE):
 ###
 
 
-CAST_DTYPES = ['int8', 'uint64', 'int32', 'uint32', 'uint8', 'int16', 'uint16',
-	'int64', 'float32']
+CAST_DTYPES = ['int8', 'uint64', 'int32', 'uint32', 'uint8', 'int16', 'uint16']
 DTYPES = ['float32', 'float64', 'int32', 'uint32', 'uint16', 'int16', 'uint8',
 	'int64']
 
@@ -149,8 +150,8 @@ DTYPES = ['float32', 'float64', 'int32', 'uint32', 'uint16', 'int16', 'uint8',
 TASKS = {
 	'cast': [('cast', dtype) for dtype in CAST_DTYPES] + [('entries', None)] + [
 		('read', dtype) for dtype in ('int32', 'float64')],
-	'rest': [('read', dtype) for dtype in DTYPES] + [('add', dtype) for dtype in
-		('int64', 'float32')] + [('entries', None)],
+	'rest': [('add', dtype) for dtype in ('int64', 'float32')] + [('read', dtype)
+		for dtype in DTYPES] + [('entries', None)],
 }
 
 
