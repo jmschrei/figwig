@@ -59,7 +59,8 @@ _SLICE = 1 << 22
 # A chromosome with more keys than its bases divided by this is counted in
 # a dense array of its bases, and otherwise by sorting its keys: an array of
 # a chromosome's bases costs more to make and to scan than a few keys cost to
-# sort.
+# sort. With one core it is a quarter of this, since a sort then costs as
+# much as scanning the array, which more cores do in parts.
 _SPARSE_BASES = 8
 
 # The counts of a chromosome are 32-bit until the keys given to it could
@@ -247,6 +248,7 @@ def count_chromosomes(filename, args, chroms, sizes, idx, name, threads, emit):
 
 	scan, table, mode = _interval_setup(args, chroms)
 	count, run_end = _kernels()[:2]
+	sparse = _SPARSE_BASES if threads > 1 else _SPARSE_BASES // 4
 	missing = []
 	lost = {}
 	done = set()
@@ -284,7 +286,7 @@ def count_chromosomes(filename, args, chroms, sizes, idx, name, threads, emit):
 					parts.append(keys[i:j].copy())
 					counted += j - i
 					i = j
-					if counted * _SPARSE_BASES > size:
+					if counted * sparse > size:
 						dense = numpy.zeros(size, dtype=numpy.uint64 if counted > _LIMIT
 							else numpy.uint32)
 						for part in parts:
@@ -337,7 +339,9 @@ def _write_counts(writer, track, chrom, size, counts, parts, scale_factor,
 		parts.clear()
 		keys.sort()
 		base = ((int(keys[0]) >> _IV_KEY_SHIFT) << _IV_KEY_SHIFT) + _IV_KEY_OFFSET
-		edges = numpy.arange(0, size, _SLICE, dtype=numpy.int64)
+		# Sorted keys are few per base, and each slice costs a write, so their
+		# slices are longer.
+		edges = numpy.arange(0, size, 4 * _SLICE, dtype=numpy.int64)
 		bounds = numpy.searchsorted(keys, base + numpy.append(edges, size))
 		lost = int(bounds[0]) + len(keys) - int(bounds[-1])
 		jobs = [(_sorted_entries, keys[i:j], base, scale_factor)
