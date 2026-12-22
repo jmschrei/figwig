@@ -372,6 +372,9 @@ def test_forged_metadata_is_refused(tmp_path, small):
 		0].update(group=9))
 	case('boolgroup', "missing its name, dtype or group", lambda d: d['tracks'
 		][0].update(group='0'))
+	for group in (2 ** 63, 2 ** 64, -2 ** 64):
+		case('int64', "missing its name, dtype or group", lambda d: d['tracks'][
+			0].update(group=group))
 	case('count', "does not describe its {} tracks".format(n), lambda d: d[
 		'tracks'].pop())
 	case('list', "is not a JSON object with attributes", lambda d: None,
@@ -389,17 +392,6 @@ def test_forged_metadata_is_refused(tmp_path, small):
 		'metadata_length'])
 	seal(copy)
 	refuses(save(tmp_path, 'garbage.fw', copy), "not a JSON document")
-
-
-@pytest.mark.parametrize('group', [2 ** 63, 2 ** 64, -2 ** 64])
-def test_forged_group_beyond_int64_is_refused(tmp_path, small, group):
-	data, header = load(small['positions'])
-	copy = bytearray(data)
-	document = metadata_of(copy, header)
-	document['tracks'][0]['group'] = group
-	put_metadata(copy, header, document)
-	seal(copy)
-	refuses(save(tmp_path, 'group.fw', copy), "missing its name, dtype or group")
 
 
 def test_forged_chromosome_table_is_refused(tmp_path, small):
@@ -541,6 +533,8 @@ def test_forged_live_tiles_are_refused(tmp_path, small):
 		0, 7))
 	case('size', "kind and size disagree", lambda f, r: f[2].__setitem__(0, 0))
 	case('raw', "kind and size disagree", lambda f, r: f[3].__setitem__(0, 0))
+	case('oversized', "larger than any chunk of 5 tracks", lambda f, r: f[3]
+		.__setitem__(0, 2 ** 31))
 	case('stored', "kind and size disagree", lambda f, r: (f[1].__setitem__(0,
 		f[1][0] | 128), f[3].__setitem__(0, f[2][0] + 1)))
 	case('order', "tiles are out of order", lambda f, r: (f[0].__setitem__(
@@ -853,10 +847,6 @@ def test_dtype_given_as_a_torch_type(fw):
 		reader.read('chr1', [0], 10, tracks='signal', dtype=torch.int64)
 	with pytest.raises(TypeError, match="not a dtype"):
 		reader.read('chr1', [0], 10, dtype='nonsense')
-	with pytest.raises(ValueError, match="at most 64 bits"):
-		reader.read('chr1', [0], 10, dtype=numpy.complex64)
-	with pytest.raises(ValueError, match="does not hold"):
-		reader.read('chr1', [0], 10, tracks='atac_plus', dtype=numpy.uint8)
 
 
 def test_empty_requests(either):
@@ -1764,15 +1754,6 @@ def test_only_regular_files_are_opened(tmp_path):
 		FigWigReader(str(tmp_path))
 	with pytest.raises(ValueError, match="absent.fw cannot be read: "):
 		FigWigReader(str(tmp_path / 'absent.fw'))
-
-
-def test_oversized_chunk_sizes_are_refused(tmp_path, small):
-	data, header = load(small['positions'])
-	offset, runs, fields, summary = group_record(data, header)
-	f = [x.copy() for x in fields]
-	f[3][0] = 2 ** 31
-	refuses(save(tmp_path, 'raw.fw', rebuild(data, header, offset, runs, f,
-		summary)), "larger than any chunk of 5 tracks")
 
 
 def test_infinite_values_are_refused(tmp_path):

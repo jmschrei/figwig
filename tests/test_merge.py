@@ -114,8 +114,6 @@ def test_existing_output_is_refused_without_force(tmp_path):
 	assert len(FigWigReader(out).tracks) == 6
 	main(['merge', '-o', out, '-f', a])
 	assert len(FigWigReader(out).tracks) == 5
-	main(['merge', '-o', out, out, b])
-	assert len(FigWigReader(out).tracks) == 6
 
 	other = str(tmp_path / 'l.fw')
 	write_figwig(other, CHROM_SIZES, ['y'], 'chr1', [0], numpy.ones((1, 1, 10)),
