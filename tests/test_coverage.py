@@ -222,6 +222,37 @@ def test_every_code_in_every_chunk_kind(tmp_path, code, kind, level, scratch):
 	check_every_mode(path, truth)
 
 
+@pytest.mark.parametrize('kind', ['dense', 'sparse', 'runs', 'matrix'])
+@pytest.mark.parametrize('code', list(CODES))
+def test_write_sparse_in_every_element_type(tmp_path, code, kind):
+	"""Entries given to write_sparse are stored in every element type, and
+	read back as the values `write` stores."""
+
+	rng = numpy.random.default_rng(23)
+	n_tracks = 40 if kind == 'matrix' else 3
+	truth = {c: kind_truth(kind, code, rng, n_tracks, n) for c, n in
+		LENGTHS.items()}
+	names = ['t{}'.format(i) for i in range(n_tracks)]
+	dtype = CODES[code][1]
+	path = str(tmp_path / 's.fw')
+	with FigWigWriter(path, LENGTHS, [{'name': n} if dtype is None else {'name':
+			n, 'dtype': dtype} for n in names], tile=64, groups=[names], level=0,
+			n_jobs=2) as writer:
+		for chrom, values in truth.items():
+			tracks, positions = numpy.nonzero(values)
+			writer.write_sparse(chrom, positions, tracks, values[tracks, positions])
+
+	reader = FigWigReader(path)
+	# A dense or runs chunk of ones is a runs chunk, which stores its values.
+	if code != 'one' or kind in ('sparse', 'matrix'):
+		want_kind = {'dense': _DENSE, 'sparse': _SPARSE, 'runs': _RUNS,
+			'matrix': _MATRIX}[kind]
+		assert (want_kind, CODES[code][0]) in kind_and_code(reader)
+	for chrom, values in truth.items():
+		assert_identical(reader.read(chrom, [0], values.shape[1],
+			dtype='float64')[0], values)
+
+
 @pytest.mark.parametrize('code', list(CODES))
 def test_every_code_in_track_order(tmp_path, code, scratch):
 	"""A track-order file's blocks hold every element type, and read as
