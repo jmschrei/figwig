@@ -393,7 +393,9 @@ def _cells_main(args, prog, cores, chrom_sizes):
 	"""`figwig bam2fw --barcode-column`: each fragments file as one track per
 	cell."""
 
+	from ._cells import _Held
 	from ._cells import _read_cells
+	from ._cells import _SpilledCounts
 
 	try:
 		_check_cell_arguments(args)
@@ -406,10 +408,11 @@ def _cells_main(args, prog, cores, chrom_sizes):
 	listed = None if cells is None else cells[0]
 	field = args.barcode_column - 1
 	files, barcodes_per_file, dropped = [], [], collections.defaultdict(int)
+	held = _Held()
 	for idx, filename in enumerate(args.filename):
 		try:
 			counts, barcodes, missing, file_dropped, skipped = _read_cells(filename,
-				args, chrom_sizes, field, listed, cores, idx, args.tile)
+				args, chrom_sizes, field, listed, cores, idx, args.tile, held)
 			if len(barcodes) == 0 and len(missing) > 0:
 				raise ValueError(("no fragment of {} is on a chromosome of {}; the "
 					"file's chromosomes include {}.").format(filename, args.sizes,
@@ -459,7 +462,8 @@ def _cells_main(args, prog, cores, chrom_sizes):
 					bool(numpy.isfinite(args.scale_factor))
 				read_depth = None
 				if args.read_depth:
-					read_depth = sum(int(values.sum()) for _, _, values in
+					read_depth = counts.total if isinstance(counts,
+						_SpilledCounts) else sum(int(values.sum()) for _, _, values in
 						counts.values())
 					if args.verbose:
 						print("Dividing {} through by a read depth of {}.".format(

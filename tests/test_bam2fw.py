@@ -2165,7 +2165,7 @@ def test_stream_leaves_other_runs_to_the_whole_file_reader(tmp_path, bam,
 		other_bam, sizes, tsv_gz, monkeypatch, spy):
 	bam2fw(tmp_path / "bam", [bam], sizes, "-f")
 	bam2fw(tmp_path / "depth", [tsv_gz], sizes, "-f", "-r")
-	bam2fw(tmp_path / "coverage", [tsv_gz], sizes, "-c")
+	bam2fw(tmp_path / "coverage", [tsv_gz], sizes, "-c", "-r")
 	bam2fw(tmp_path / "mixed", [tsv_gz, other_bam], sizes, "-f")
 	assert spy["calls"] == 0
 	bam2fw(tmp_path / "tsv", [tsv_gz], sizes, "-f")
@@ -2207,3 +2207,91 @@ def test_stream_memory_does_not_follow_the_fragments(tmp_path, stream_sizes):
 
 	small, large = peak(20_000), peak(200_000)
 	assert large < 2 * small + 2_000_000
+
+
+@pytest.mark.parametrize("flags", [("-u",), (), ("-u", "-ps", "-2", "-ns", "3"),
+	("-u", "-sf", "2.5"), ("-u", "-t", "1024")])
+@pytest.mark.parametrize("cores", ["1", "3"])
+@pytest.mark.parametrize("bases", [0, 10**9])
+def test_stream_coverage(tmp_path, stream_sizes, monkeypatch, spy, capsys, flags,
+		cores, bases):
+	"""Coverage counted a chromosome at a time, in an array of events or by
+	sorting them, gives the file and the message of the whole-file reader."""
+
+	monkeypatch.setattr(figwig._stream, "_SPARSE_BASES", bases)
+	path = str(write_intervals(tmp_path / "rows.tsv", stream_rows(7)))
+	flags = ("-c",) + flags + ("-p", cores)
+	whole = whole_file_path(tmp_path, [path], stream_sizes, monkeypatch, *flags)
+	said = capsys.readouterr().out
+	streamed = bam2fw(tmp_path / "stream", [path], stream_sizes, *flags)
+	assert spy["calls"] == 1
+	assert {dense for _, dense in spy["emitted"]} == {bases > 0}
+	assert capsys.readouterr().out == said
+	with open(streamed, "rb") as a, open(whole, "rb") as b:
+		assert a.read() == b.read()
+
+
+@pytest.mark.parametrize("flags", [("-u",), ()])
+def test_stream_coverage_out_of_order_and_64_bit(tmp_path, stream_sizes,
+		monkeypatch, flags):
+	monkeypatch.setattr(figwig._stream, "_SPARSE_BASES", 10**9)
+	monkeypatch.setattr(figwig._stream, "_EVENT_LIMIT", 50)
+	path = str(write_intervals(tmp_path / "rows.tsv", stream_rows(8,
+		order=("chrD", "chrA", "chrB"))))
+	second = str(write_intervals(tmp_path / "more.tsv", stream_rows(9)))
+	flags = ("-c",) + flags + ("-p", "3")
+	streamed = bam2fw(tmp_path / "stream", [path, second], stream_sizes, *flags)
+	whole = whole_file_path(tmp_path, [path, second], stream_sizes, monkeypatch,
+		*flags)
+	with open(streamed, "rb") as a, open(whole, "rb") as b:
+		assert a.read() == b.read()
+
+
+def cell_rows(seed, n=300):
+	"""Fragments of a few hundred cells, grouped by no chromosome order."""
+
+	rng = numpy.random.default_rng(seed)
+	rows = []
+	for _ in range(n):
+		chrom, size = STREAM_SIZES[int(rng.integers(len(STREAM_SIZES)))]
+		start = int(rng.integers(-3, size))
+		rows.append((chrom, start, start + int(rng.integers(1, 60)),
+			"cell{}".format(int(rng.integers(40))), 1))
+	return rows
+
+
+@pytest.mark.parametrize("flags", [("-f",), ("-f", "-r", "-sf", "2.5"), (),
+	("-f", "--groups", "7"), ("-f", "--cells")])
+@pytest.mark.parametrize("cores", ["1", "3"])
+@pytest.mark.parametrize("name", ["rows.tsv", "rows.tsv.gz"])
+def test_barcode_keys_on_disk(tmp_path, stream_sizes, monkeypatch, capsys,
+		flags, cores, name):
+	"""Keys kept in files give the file and the messages of keys held in
+	memory, and leave nothing behind."""
+
+	import pysam
+	rows = sorted(cell_rows(1), key=lambda row: (row[0], row[1]))
+	plain = str(write_intervals(tmp_path / "rows.tsv", rows))
+	other = str(write_intervals(tmp_path / "other.tsv", sorted(cell_rows(2),
+		key=lambda row: (row[0], row[1]))))
+	path = plain
+	if name.endswith(".gz"):
+		path = str(tmp_path / name)
+		pysam.tabix_compress(plain, path)
+	if "--cells" in flags:
+		cells = tmp_path / "cells.tsv"
+		cells.write_text("barcode\n" + "".join("cell{}\n".format(k) for k in
+			range(0, 40, 2)))
+		flags = flags + (str(cells),)
+	flags = ("--barcode-column", "4", "-p", cores) + flags
+	monkeypatch.setattr(figwig.bam2bw, "_IV_UNIT_BLOCKS", 1)
+
+	held = bam2fw(tmp_path / "held", [path, other], stream_sizes, *flags)
+	said = capsys.readouterr().out
+	monkeypatch.setattr(figwig._cells, "_HELD_KEYS", 100)
+	spilled = bam2fw(tmp_path / "spilled", [path, other], stream_sizes, *flags)
+	assert capsys.readouterr().out == said
+	with open(spilled, "rb") as a, open(held, "rb") as b:
+		assert a.read() == b.read()
+	assert [name for name in os.listdir(tempfile.gettempdir()) if name.startswith(
+		"figwig-cells-")] == []

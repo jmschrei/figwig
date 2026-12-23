@@ -17,6 +17,12 @@ read. The memory is a block of keys per thread and, for each of the two largest
 chromosomes, at most one array of counts or a key per `_SPARSE_BASES` bases,
 whatever the number of fragments.
 
+With --coverage the keys are the events where a fragment starts and ends, and
+the dense array holds, for each base and the one past the last, twice the
+change in depth there, plus 1 when any event is there: the runs are cut at
+every event, as `_coverage_runs` cuts them, also where the depth does not
+change. An event outside the chromosome goes to its nearer end.
+
 It needs the lines of each chromosome to come together, in any order of
 position within them: a file sorted by chromosome and start is one such
 file. The figwig writer does not always give back a file whose group was
@@ -66,6 +72,8 @@ _SPARSE_BASES = 8
 # The counts of a chromosome are 32-bit until the keys given to it could
 # overflow that.
 _LIMIT = (1 << 32) - 1
+# And of coverage events, each of which changes an entry by 2.
+_EVENT_LIMIT = (1 << 30) - 1
 
 
 class _NotSorted(Exception):
@@ -98,6 +106,60 @@ def _count_run(keys, i, slot, dense, size):
 		i += 1
 
 	return i, lost
+
+
+def _count_events(keys, i, slot, dense, size):
+	"""`_count_run` for coverage events, into `dense` of `size` + 1 entries.
+	Returns the index the run ends at and the bases of coverage that fall
+	outside the chromosome among these events, which can be negative."""
+
+	n = len(keys)
+	lost = 0
+	mask = _IV_KEY_STEP - 1
+	while i < n:
+		key = keys[i]
+		if (key >> _IV_KEY_SHIFT) != slot:
+			break
+
+		event = (key & mask) - _IV_KEY_OFFSET
+		position = event >> 2
+		inside = min(max(position, 0), size)
+		if event & 2:
+			dense[inside] = (dense[inside] - 2) | 1
+			lost += position - inside
+		else:
+			dense[inside] = (dense[inside] + 2) | 1
+			lost -= position - inside
+		i += 1
+
+	return i, lost
+
+
+def _fill_runs(dense, starts, ends, values):
+	"""The runs of nonzero depth between the events of `dense`, into `starts`,
+	`ends` and `values`, and returns how many there are."""
+
+	n, depth, last = 0, 0, 0
+	size = len(dense)
+	i = 0
+	while i < size:
+		end = min(i + 64, size)
+		found = 0
+		for j in range(i, end):
+			found |= dense[j]
+		if found != 0:
+			for j in range(i, end):
+				if dense[j] != 0:
+					if depth != 0:
+						starts[n] = last
+						ends[n] = j
+						values[n] = depth
+						n += 1
+					depth += dense[j] >> 1
+					last = j
+		i = end
+
+	return n
 
 
 def _run_end(keys, i, slot):
@@ -169,12 +231,13 @@ _compiled = []
 
 
 def _kernels():
-	"""_count_run, _run_end, _nonzero, _fill_nonzero, _distinct and
-	_fill_distinct compiled with numba."""
+	"""_count_run, _run_end, _nonzero, _fill_nonzero, _distinct,
+	_fill_distinct, _count_events and _fill_runs compiled with numba."""
 
 	if not _compiled:
 		_compiled.extend([_jit(func) for func in (_count_run, _run_end,
-			_nonzero, _fill_nonzero, _distinct, _fill_distinct)])
+			_nonzero, _fill_nonzero, _distinct, _fill_distinct, _count_events,
+			_fill_runs)])
 
 	return _compiled
 
@@ -182,7 +245,7 @@ def _kernels():
 def _dense_entries(counts, a, b, scale):
 	"""The (positions, values) of the bases of counts[a:b] with a count."""
 
-	_, _, nonzero, fill, _, _ = _kernels()
+	_, _, nonzero, fill = _kernels()[:4]
 	n = nonzero(counts, a, b)
 	positions = numpy.empty(n, dtype=numpy.int64)
 	values = numpy.empty(n, dtype=numpy.float64)
@@ -193,7 +256,7 @@ def _dense_entries(counts, a, b, scale):
 def _sorted_entries(keys, base, scale):
 	"""The (positions, values) of the sorted `keys`, whose base 0 is `base`."""
 
-	_, _, _, _, distinct, fill = _kernels()
+	distinct, fill = _kernels()[4:6]
 	n = distinct(keys) if len(keys) > 0 else 0
 	positions = numpy.empty(n, dtype=numpy.int64)
 	values = numpy.empty(n, dtype=numpy.float64)
@@ -241,13 +304,14 @@ def count_chromosomes(filename, args, chroms, sizes, idx, name, threads, emit):
 	used again. Returns (missing, lost): the names not in `chroms` in the
 	order they were first encountered, and for each chromosome, in the order
 	encountered, the positions outside its size that were counted into a dense
-	array.
+	array. With --coverage the arrays hold events, and the last is in bases.
 
 	Raises _NotSorted when a chromosome comes back, _UnsupportedIntervals
 	when the file needs the per-line loop, and what reading it raises."""
 
 	scan, table, mode = _interval_setup(args, chroms)
-	count, run_end = _kernels()[:2]
+	kernels = _kernels()
+	count, run_end = kernels[6 if args.coverage else 0], kernels[1]
 	sparse = _SPARSE_BASES if threads > 1 else _SPARSE_BASES // 4
 	missing = []
 	lost = {}
@@ -287,15 +351,23 @@ def count_chromosomes(filename, args, chroms, sizes, idx, name, threads, emit):
 					counted += j - i
 					i = j
 					if counted * sparse > size:
-						dense = numpy.zeros(size, dtype=numpy.uint64 if counted > _LIMIT
-							else numpy.uint32)
+						if args.coverage:
+							dense = numpy.zeros(size + 1, dtype=numpy.int64 if counted >
+								_EVENT_LIMIT else numpy.int32)
+						else:
+							dense = numpy.zeros(size, dtype=numpy.uint64 if counted >
+								_LIMIT else numpy.uint32)
 						for part in parts:
 							_, out = count(part, 0, slot, dense, size)
 							lost[chroms[slot]] += out
 						parts = []
 					continue
 
-				if counted + len(keys) > _LIMIT and dense.dtype != numpy.uint64:
+				if args.coverage:
+					if (counted + len(keys) > _EVENT_LIMIT and dense.dtype !=
+							numpy.int64):
+						dense = dense.astype(numpy.int64)
+				elif counted + len(keys) > _LIMIT and dense.dtype != numpy.uint64:
 					dense = dense.astype(numpy.uint64)
 				i, out = count(keys, i, slot, dense, size)
 				counted += len(keys)
@@ -313,10 +385,10 @@ def count_chromosomes(filename, args, chroms, sizes, idx, name, threads, emit):
 
 def usable(args, cores):
 	"""Whether `args` is a run `bam2fw_counts` reads: fragments or reads of
-	BED/tsv files, counted at their ends, with the counts of each file
-	needing no total, and every file read in this process."""
+	BED/tsv files, counted at their ends or as coverage, with the counts of
+	each file needing no total, and every file read in this process."""
 
-	if args.coverage or args.read_depth or args.mate_pairs:
+	if args.read_depth or args.mate_pairs:
 		return False
 	if not all(name.endswith(_FRAGMENT_EXTENSIONS) for name in args.filename):
 		return False
@@ -372,6 +444,37 @@ def _write_counts(writer, track, chrom, size, counts, parts, scale_factor,
 	return lost
 
 
+def _write_coverage_counts(writer, name, chrom, size, counts, parts,
+		scale_factor):
+	"""`_write_counts` for --coverage, into the track `name`, from `counts`,
+	the events of a dense array, or from `parts`, the event keys. Returns the
+	bases of coverage from `parts` that fell outside the chromosome."""
+
+	from .bam2bw import _coverage_runs
+	from .bam2fw import _write_runs
+
+	lost = 0
+	if counts is None:
+		keys = numpy.concatenate(parts) if len(parts) > 1 else parts[0]
+		parts.clear()
+		keys.sort()
+		base = ((int(keys[0]) >> _IV_KEY_SHIFT) << _IV_KEY_SHIFT) + _IV_KEY_OFFSET
+		events, number = _sorted_entries(keys, base, 1.0)
+		starts, ends, values, lost = _coverage_runs(events,
+			number.astype(numpy.int64), size)
+	else:
+		n = _kernels()[2](counts, 0, len(counts))
+		starts = numpy.empty(n, dtype=numpy.int64)
+		ends = numpy.empty(n, dtype=numpy.int64)
+		values = numpy.empty(n, dtype=numpy.int64)
+		n = _kernels()[7](counts, starts, ends, values)
+		starts, ends, values = starts[:n], ends[:n], values[:n]
+
+	_write_runs(writer, name, chrom, size, starts, ends, values, scale_factor,
+		None)
+	return lost
+
+
 def _spill(directory, k, chrom_index, counts, parts):
 	"""Keep one chromosome's counts in a file of `directory` for file `k`."""
 
@@ -403,7 +506,9 @@ def _write_file(args, chrom_sizes, cores, tracks, groups, spill):
 	index = {chrom: k for k, chrom in enumerate(chroms)}
 	sizes = [size for _, size in chrom_sizes]
 	per_file = len(groups) // len(args.filename)
-	lost, missing = {}, []
+	# The whole-file reader's message lists every chromosome with --coverage.
+	lost = dict.fromkeys(chroms, 0) if args.coverage else {}
+	missing = []
 	directory = tempfile.mkdtemp(prefix="figwig-bam2fw-") if spill else None
 
 	# With one core everything is on this thread. With more, a chromosome is
@@ -427,9 +532,13 @@ def _write_file(args, chrom_sizes, cores, tracks, groups, spill):
 				outside = {}
 
 				def write(chrom, counts, parts):
-					outside[chrom] = _write_counts(writer, track, chrom,
-						sizes[index[chrom]], counts, parts, args.scale_factor, pool,
-						cores)
+					if args.coverage:
+						outside[chrom] = _write_coverage_counts(writer, names[0], chrom,
+							sizes[index[chrom]], counts, parts, args.scale_factor)
+					else:
+						outside[chrom] = _write_counts(writer, track, chrom,
+							sizes[index[chrom]], counts, parts, args.scale_factor, pool,
+							cores)
 
 				def wait():
 					while writing:
