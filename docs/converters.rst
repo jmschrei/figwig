@@ -159,15 +159,19 @@ where entries would cost one per base; ``-c`` is not taken with
 mapped reads or more are read a region at a time on every core when ``-p``
 is 8 or more, as :doc:`bam2bw` describes, into tracks of the same values.
 BED/tsv files of fragments whose lines are grouped by chromosome, as a file
-sorted by chromosome and start is, are counted a chromosome at a time, in memory
-that does not grow with the number of fragments: a dense array of counts for the
-largest chromosome, 4 bytes per base, at most, where the whole-file reader holds
-about 47 bytes per fragment at the peak. The values and the file are the same.
-A file whose chromosomes come in another order than ``-s`` is read once more
-with each chromosome kept in a temporary file (in ``TMPDIR``) until the file ends,
-and one that returns to a chromosome it has left, or that has ``-r``, ``-c``,
-a BAM among its files or a gzip file that is not BGZF beside others, is read
-as a whole.
+sorted by chromosome and start is, are counted a chromosome at a time, with or
+without ``-c``, in memory that follows the largest chromosome rather than the
+number of fragments: a dense array of 4 bytes per base at most, where holding
+every fragment takes about 47 bytes each. The chromosomes of a BGZF or
+uncompressed file are read in the order of ``-s``, whatever their order in the
+file. In a gzip file that is not BGZF, chromosomes out of that order mean the
+file is read twice, the second time keeping each chromosome in a temporary file
+until the file ends. A file is read as a whole if it returns to a chromosome it
+has left, is given with ``-r`` (other than with ``--barcode-column``), is given
+beside a BAM, or is a gzip file that is not BGZF beside other files.
+With ``--barcode-column``, past 67 million recorded positions the keys are kept
+in a file per chromosome in ``TMPDIR``, 8 bytes each, so ``TMPDIR`` needs that
+much room.
 
 ``--barcode-column N`` writes a fragments file as one track per cell
 instead: column ``N`` (from 1; 4 in a Cell Ranger fragments file) holds
