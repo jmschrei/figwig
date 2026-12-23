@@ -18,6 +18,8 @@ import scipy.sparse
 
 import figwig
 import figwig.figwig
+import figwig._cast
+import figwig._csr
 import figwig._figwig_kernels
 import figwig._kernels
 
@@ -1804,7 +1806,10 @@ def test_kernels_compile_no_copy_for_a_constant(fw, track_fw, dense_bw,
 		chroms, starts = random_windows(rng, 40, 500)
 		reader.read(chroms, starts, 500, n_jobs=2)
 		reader.read(chroms, starts, 500, dtype='float64', n_jobs=2)
-		reader.read(chroms, starts, 500, n_jobs=2, sparse=True)
+		for sparse in (True, 'csr'):
+			reader.read(chroms, starts, 500, n_jobs=2, sparse=sparse)
+			reader.read(chroms, starts, 500, tracks=[0, 1, 3], dtype='uint8',
+				cast='round', n_jobs=2, sparse=sparse)
 		reader.read(chroms, starts, 500, n_jobs=2, bins=5)
 		reader.read_entries(n_jobs=2)
 	with FigWigWriter(tmp_path / 'out.fw', {'chr1': 50_000}, [{'name': 'a'}, {
@@ -1823,7 +1828,8 @@ def test_kernels_compile_no_copy_for_a_constant(fw, track_fw, dense_bw,
 			engine=engine)
 
 	literal = []
-	for module in (figwig._figwig_kernels, figwig._kernels):
+	for module in (figwig._figwig_kernels, figwig._kernels, figwig._cast,
+			figwig._csr):
 		for name, kernel in vars(module).items():
 			if isinstance(kernel, numba.core.dispatcher.Dispatcher):
 				literal += [name for signature in kernel.signatures if any(

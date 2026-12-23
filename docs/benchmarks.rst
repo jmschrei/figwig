@@ -962,6 +962,77 @@ saves, and its 16 GB are loaded before any read. The track order's write
 and size, which include each cell's tile sums compressed by libdeflate,
 were measured again on 2026-11-07, the rest of the table before.
 
+Windows as a sparse matrix
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``read(..., sparse="csr")`` against ``read(..., sparse=True).to_scipy()``,
+which gives the same scipy CSR matrix, for windows of 2,048 bases. Time in
+milliseconds and peak memory in MB above what the process held before the
+read, each at 1 / 8 / 32 threads, the median of three processes. The matrix
+column is the size of the matrix returned, which no read can go below. The
+grid files hold 100 made-up tracks with that share of the bases nonzero,
+placed at random; the others are the PBMC cells above, a Fiber-seq BAM and
+one deep bulk coverage track, in windows with the most signal of a random
+set.
+
+.. list-table::
+   :header-rows: 1
+
+   * - file, tracks, windows
+     - matrix
+     - ``to_scipy()``, ms
+     - ``"csr"``, ms
+     - ``to_scipy()``, MB
+     - ``"csr"``, MB
+   * - uint8 grid, 0.1%, 100, 512
+     - 0.5
+     - 14 / 5.5 / 5.7
+     - 9.7 / 4.2 / 4.1
+     - 5 / 6 / 6
+     - 0.4 / 0.7 / 0.7
+   * - uint8 grid, 5%, 100, 512
+     - 25
+     - 141 / 35 / 27
+     - 90 / 19 / 15
+     - 245 / 246 / 264
+     - 27 / 27 / 34
+   * - float32 grid, 5%, 100, 512
+     - 40
+     - 204 / 41 / 31
+     - 149 / 29 / 20
+     - 253 / 245 / 279
+     - 46 / 46 / 64
+   * - PBMC cells, 10,246, 1,024
+     - 34
+     - 553 / 135 / 113
+     - 400 / 63 / 37
+     - 443 / 480 / 477
+     - 39 / 47 / 59
+   * - Fiber-seq reads, 99,685, 1,024
+     - 4.8
+     - 76 / 45 / 47
+     - 43 / 17 / 19
+     - 76 / 71 / 61
+     - 11 / 13 / 18
+   * - bulk coverage, 1, 4,096
+     - 28
+     - 194 / 42 / 27
+     - 145 / 27 / 23
+     - 247 / 275 / 295
+     - 36 / 46 / 56
+   * - the same in track order
+     - 28
+     - 198 / 52 / 38
+     - 159 / 34 / 34
+     - 296 / 488 / 727
+     - 35 / 71 / 210
+
+A read of many cells or reads from a file in track order holds a plan of
+every window by every track, which takes the most memory in either way of
+reading: about 1 GB for 1,024 windows of the 10,246 cells. Position order,
+the default, is the one to read such windows from.
+
+
 Reads as tracks
 ~~~~~~~~~~~~~~~
 

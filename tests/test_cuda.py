@@ -98,6 +98,8 @@ def test_sums_labels_bins_and_sparse_on_the_device(fw):
 		assert_same(getattr(a, field), getattr(b, field))
 	with pytest.raises(TypeError, match="read without device="):
 		a.to_scipy()
+	with pytest.raises(ValueError, match="cannot be given with device="):
+		reader.read(chroms, starts, 256, sparse='csr', device='cuda')
 
 
 def test_out_on_the_device(fw, route):
