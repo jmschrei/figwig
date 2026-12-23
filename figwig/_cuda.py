@@ -1,7 +1,7 @@
 # _cuda.py
 # Contact: Jacob Schreiber <jmschreiber91@gmail.com>
 
-"""Reads of a figwig file onto a GPU, through CuPy.
+"""Reads of bigWig and figwig files onto a GPU, through CuPy.
 
 `_read_on_device` runs a read on the CPU and lands its output in device
 memory as a `cupy.ndarray`, which PyTorch, JAX, TensorFlow and CuPy take
@@ -14,8 +14,12 @@ scatters them into a zeroed device array; otherwise it decodes into a
 pinned host buffer, kept on the reader, and copies that. Sums per label,
 per bin and over intervals, whose outputs are small, go through the
 pinned buffer. The device's stream is synchronized before the array is
-returned, so the array is complete for any framework's stream.
+returned, so the array is complete for any framework's stream. A bigWig
+read is always dense and goes through a pinned buffer, kept on the first
+file's reader.
 """
+
+import contextlib
 
 import numpy
 
@@ -54,22 +58,30 @@ def _device_of(device):
 		.format(device))
 
 
+@contextlib.contextmanager
 def _pinned(reader, shape, dtype):
-	"""A pinned host array of `shape` and `dtype`, kept on the reader for
-	the next read of the same shape; pinning is slow, so one buffer per
-	shape is reused."""
+	"""A pinned host array of `shape` and `dtype`, this read's alone until
+	the block ends. Pinning is slow, so the buffer is then kept on the reader
+	for a later read of the same shape; reads on several threads at once each
+	take their own. A read that raises drops its buffer, which the device may
+	still be copying."""
 
 	cupy = _cupy()
 	key = (tuple(shape), numpy.dtype(dtype).str)
 	cache = reader.__dict__.setdefault('_pinned', {})
-	if key not in cache:
-		if len(cache) >= 4:
-			cache.pop(next(iter(cache)))
+	free = cache.setdefault(key, [])
+	try:
+		# A list's pop and append are atomic.
+		host = free.pop()
+	except IndexError:
 		n = int(numpy.prod(shape, dtype=numpy.int64))
 		memory = cupy.cuda.alloc_pinned_memory(max(n * numpy.dtype(dtype).itemsize,
 			1))
-		cache[key] = numpy.frombuffer(memory, dtype=dtype, count=n).reshape(shape)
-	return cache[key]
+		host = numpy.frombuffer(memory, dtype=dtype, count=n).reshape(shape)
+	yield host
+	free.append(host)
+	while len(cache) > 4:
+		cache.pop(list(cache)[0], None)
 
 
 def _check_out(cupy, out, shape, dtype):
@@ -93,6 +105,33 @@ def _copy_in(cupy, host, out, stream):
 
 	out.set(numpy.ascontiguousarray(host), stream=stream)
 	return out
+
+
+def _through_pinned(cupy, reader, shape, dtype, out, stream, read):
+	"""Fill a pinned host array by `read(host)` and copy it to `out`, or to a
+	new device array of `shape` and `dtype`. Returns the device array and
+	what `read` returned."""
+
+	result = out if out is not None else cupy.empty(shape, dtype=dtype)
+	with _pinned(reader, shape, dtype) as host:
+		returned = read(host)
+		_copy_in(cupy, host, result, stream)
+		stream.synchronize()
+	return result, returned
+
+
+def _read_bigwig_on_device(reader, device, shape, dtype, out, read):
+	"""A bigWig read with its output on `device`; `read(host)` makes the read
+	into a host array and returns what the CPU read returns."""
+
+	cupy = _cupy()
+	with cupy.cuda.Device(_device_of(device)):
+		if out is not None:
+			_check_out(cupy, out, shape, dtype)
+		result, returned = _through_pinned(cupy, reader, shape, dtype, out,
+			cupy.cuda.get_current_stream(), read)
+		# With return_counts, the counts follow the array.
+		return (result, *returned[1:]) if isinstance(returned, tuple) else result
 
 
 def _read_on_device(reader, device, chroms, starts, width, tracks, out, dtype,
@@ -158,10 +197,7 @@ def _read_on_device(reader, device, chroms, starts, width, tracks, out, dtype,
 			stream.synchronize()
 			return result
 
-		host = _pinned(reader, shape, out_dtype)
-		reader._read(chroms, starts, width, tracks, host, out_dtype, n_jobs,
-			False, labels, bins, stops, nan, None, cast, counts)
-		result = out if out is not None else cupy.empty(shape, dtype=out_dtype)
-		_copy_in(cupy, host, result, stream)
-		stream.synchronize()
-		return result
+		return _through_pinned(cupy, reader, shape, out_dtype, out, stream,
+			lambda host: reader._read(chroms, starts, width, tracks, host,
+				out_dtype, n_jobs, False, labels, bins, stops, nan, None, cast,
+				counts))[0]

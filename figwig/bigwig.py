@@ -187,6 +187,7 @@ class BigWigReader:
 		# that receives one does not read it again.
 		state = self.__dict__.copy()
 		del state['_index_lock']
+		state.pop('_pinned', None)
 		return state
 
 	def __setstate__(self, state):
@@ -355,8 +356,8 @@ class BigWigReader:
 		numpy.ndarray, width: int, out: numpy.ndarray | None = None,
 		n_jobs: int = 8, missing: float = 0.0, keep_nan: bool = False, *,
 		oob: float = numpy.nan, engine: str = 'auto', dtype=None,
-		cast: str = 'raise', return_counts: bool = False
-		) -> numpy.ndarray | tuple:
+		cast: str = 'raise', return_counts: bool = False,
+		device: str | int | None = None) -> numpy.ndarray | tuple:
 		"""Read the per-base values of many windows of one width.
 
 		Window j covers [starts[j], starts[j] + width) on chroms[j], and its
@@ -444,6 +445,15 @@ class BigWigReader:
 			the number whose value was rounded, with the output. Default is
 			False.
 
+		device: str, int or None, optional
+			'cuda', 'cuda:N' or a device index to land the output in that GPU's
+			memory as a `cupy.ndarray`, which PyTorch takes through
+			`torch.from_dlpack`; needs CuPy, the `cuda` extra. The file is read
+			on the CPU into a pinned host buffer, kept on the reader for the
+			next read of the same shape, and copied, and the device's stream is
+			synchronized before the array is returned. `out` must then be a
+			cupy array. Default is None, a numpy array in host memory.
+
 
 		Returns
 		-------
@@ -462,7 +472,7 @@ class BigWigReader:
 		"""
 
 		return _read([self], True, chroms, starts, width, out, n_jobs, missing,
-			keep_nan, engine, oob, dtype, cast, return_counts)
+			keep_nan, engine, oob, dtype, cast, return_counts, device)
 
 	def _warn_absent(self, windows, missing, stacklevel):
 		"""Warn about windows on chromosomes the file does not have.
@@ -822,7 +832,7 @@ def _past_end(bigwig, windows):
 
 def _read(bigwigs, single, chroms, starts, width, out, n_jobs, missing,
 	keep_nan=False, engine='auto', oob=numpy.nan, dtype=None, cast='raise',
-	return_counts=False):
+	return_counts=False, device=None, stacklevel=3):
 	"""Read windows from one or more open bigWigs into one array.
 
 	With `single`, `bigwigs` holds one BigWigReader and the output has shape
@@ -843,6 +853,14 @@ def _read(bigwigs, single, chroms, starts, width, out, n_jobs, missing,
 	n, width = windows.n, windows.width
 
 	shape = (n, width) if single else (n, len(bigwigs), width)
+	if device is not None:
+		from ._cuda import _read_bigwig_on_device
+		# The same read into a pinned host array, four frames further from the
+		# caller that its warnings name.
+		return _read_bigwig_on_device(bigwigs[0], device, shape, dtype, out,
+			lambda host: _read(bigwigs, single, chroms, starts, width, host,
+				n_jobs, missing, keep_nan, engine, oob, dtype, cast, return_counts,
+				stacklevel=stacklevel + 4))
 	if out is None:
 		out = numpy.empty(shape, dtype=dtype)
 	elif not isinstance(out, numpy.ndarray):
@@ -872,7 +890,7 @@ def _read(bigwigs, single, chroms, starts, width, out, n_jobs, missing,
 
 	windows.check_range()
 	for bigwig in bigwigs:
-		bigwig._warn_absent(windows, missing, stacklevel=3)
+		bigwig._warn_absent(windows, missing, stacklevel=stacklevel)
 
 	out3 = out.reshape(n, 1, width) if single else out
 	if conversion.mode == _INTEGER and numpy.isnan(oob):
@@ -1033,7 +1051,8 @@ def read_bigwig(bigwigs: str | os.PathLike | BigWigReader | list | tuple,
 	width: int, out: numpy.ndarray | None = None, n_jobs: int = 8,
 	missing: float = 0.0, keep_nan: bool = False, *, oob: float = numpy.nan,
 	engine: str = 'auto', dtype=None, cast: str = 'raise',
-	return_counts: bool = False) -> numpy.ndarray | tuple:
+	return_counts: bool = False, device: str | int | None = None
+	) -> numpy.ndarray | tuple:
 	"""Read the per-base values of many windows of one width from bigWigs.
 
 	Given one bigWig, this reads the windows as `BigWigReader.read` does, into
@@ -1107,6 +1126,11 @@ def read_bigwig(bigwigs: str | os.PathLike | BigWigReader | list | tuple,
 	return_counts: bool, optional
 		Whether to return the bases capped and the bases rounded, summed over
 		every file; see `BigWigReader.read`. Default is False.
+	device: str, int or None, optional
+		A GPU to land the output on, as a `cupy.ndarray`; see
+		`BigWigReader.read`. The pinned buffer is kept on the first file's
+		reader, so pass readers rather than paths to read in a loop. Default
+		is None.
 
 
 	Returns
@@ -1135,4 +1159,4 @@ def read_bigwig(bigwigs: str | os.PathLike | BigWigReader | list | tuple,
 	files = [bigwig if isinstance(bigwig, BigWigReader) else BigWigReader(
 		bigwig) for bigwig in files]
 	return _read(files, single, chroms, starts, width, out, n_jobs, missing,
-		keep_nan, engine, oob, dtype, cast, return_counts)
+		keep_nan, engine, oob, dtype, cast, return_counts, device)
