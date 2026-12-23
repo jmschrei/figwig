@@ -458,19 +458,17 @@ types:
         type: view_directory(n_pages)
       pages:
         pos: pages_offset
-        type: view_page(directory.lengths[_index], n_tracks)
+        type: view_page(directory.lengths.values[_index].value, n_tracks)
         repeat: expr
         repeat-expr: n_pages
-        doc: Every page, level by level, by chromosome within a level, then along the chromosome.
+        doc: Every page, from the coarsest level to level 0, by chromosome within a level, then along the chromosome.
   view_directory:
     params:
       - id: n_pages
         type: u4
     seq:
       - id: lengths
-        type: u4
-        repeat: expr
-        repeat-expr: n_pages
+        type: view_planes(n_pages)
         doc: Each page's bytes, 0 for a page over no live tile. A page starts where the one before it ends.
   view_page:
     doc: A page, len_page bytes long by the directory, of a group of n_tracks tracks; empty where len_page is 0.
@@ -494,16 +492,17 @@ types:
       - id: n_tracks
         type: u4
     seq:
-      - id: n_live
+      - id: n_tiles
         type: u4
-        doc: Live tiles of the page; 0 in levels past the first.
+        doc: Tiles that start in the page; 0 in levels past the first.
       - id: n_bins
         type: u4
       - id: n_runs
         type: u4
         doc: Runs of chunks that lie back to back.
-      - id: reserved
+      - id: n_chunks
         type: u4
+        doc: Tiles with a chunk, those whose kind byte is not 0.
       - id: run_offsets
         type: u8
         repeat: expr
@@ -513,22 +512,7 @@ types:
         type: u4
         repeat: expr
         repeat-expr: n_runs
-        doc: The place of each run's first chunk among the page's live tiles.
-      - id: sizes
-        type: u4
-        repeat: expr
-        repeat-expr: n_live
-        doc: The chunks' bytes in the file.
-      - id: raws
-        type: u4
-        repeat: expr
-        repeat-expr: n_live
-        doc: The chunks' decoded bytes.
-      - id: tiles
-        type: u2
-        repeat: expr
-        repeat-expr: n_live
-        doc: Tile numbers from the page's first tile, ascending.
+        doc: The place of each run's first chunk among the page's chunks.
       - id: sums
         type: u2
         repeat: expr
@@ -537,8 +521,37 @@ types:
       - id: kinds
         type: u1
         repeat: expr
-        repeat-expr: n_live
-        doc: The chunks' kind bytes.
+        repeat-expr: n_tiles
+        doc: The kind byte of each tile's chunk, 0 for a tile without one.
+      - id: sizes
+        size: 4 * n_chunks
+        type: view_planes(n_chunks)
+        doc: The chunks' bytes in the file.
+  view_planes:
+    doc: |
+      n u4 with their bytes set apart: the lowest byte of every one, then the
+      next byte of each, and so on. "values" puts them together.
+    params:
+      - id: n
+        type: u4
+    seq:
+      - id: planes
+        type: u1
+        repeat: expr
+        repeat-expr: 4 * n
+    instances:
+      values:
+        pos: 0
+        type: view_plane_value(_index)
+        repeat: expr
+        repeat-expr: n
+  view_plane_value:
+    params:
+      - id: k
+        type: s4
+    instances:
+      value:
+        value: '_parent.planes[k] | _parent.planes[k + _parent.n] << 8 | _parent.planes[k + 2 * _parent.n] << 16 | _parent.planes[k + 3 * _parent.n] << 24'
   summary_index:
     doc: |
       The optional regional summary index, announced by header optional

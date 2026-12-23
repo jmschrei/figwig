@@ -326,7 +326,7 @@ figwig fiberbam2fw fibers.bam -n fibers -g hg38 -p 8                            
 figwig reorder k562.fw by_track.fw --order tracks                                # the other order
 figwig merge -o all.fw k562.fw hepg2.fw                                          # files -> one file
 figwig info k562.fw                                                              # what the file holds
-figwig view-index k562.fw                                                        # k562.fw.fwi, an index for genome browsers
+figwig view-index -p 8 k562.fw hepg2.fw                                          # k562.fw.fwi, hepg2.fw.fwi, indexes for genome browsers
 ```
 
 `figwig bw2fw` writes bigWigs as the tracks of one figwig file, named after

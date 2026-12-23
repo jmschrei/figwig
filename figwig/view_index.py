@@ -3,8 +3,8 @@
 
 """The `figwig view-index` command: the view index of a figwig file, for
 viewers that draw one region at a time and read a file by ranges, as over
-HTTP. It is written as a small file beside the figwig file, which is only
-read, or inside a copy of it.
+HTTP. It is written as a small file beside each figwig file, which is only
+read, or inside a copy of one.
 
 A group's index is one compressed stream over the genome, so a reader
 inflates most of it to find one chunk, and nothing in the file is finer than
@@ -18,6 +18,7 @@ index" of docs/format.rst.
 """
 
 import argparse
+import multiprocessing
 import os
 import sys
 import zlib
@@ -29,11 +30,14 @@ import numpy
 from ._kernels import _pread
 from ._tables import _exit
 from ._tables import _refuse_existing
+from ._view_kernels import _sum_chunks
 from .bigwig import _check_n_jobs
 from .figwig import _HEADER
 from .figwig import _OPTIONAL_ZOOMS
 from .figwig import _RUN
 from .figwig import _header_crc
+from .figwig import _load_batch
+from .figwig import _open_read
 from .figwig import _temporary_path
 from .figwig import FigWigReader
 
@@ -42,13 +46,20 @@ OPTIONAL_BIT = 4
 VERSION = 1
 MAGIC = b'FWVIEW1\0'
 SUFFIX = '.fwi'
-BINS = (1024, 4096)  # bases per bin of level 0, for dense and sparse files
+# The bases per bin of level 0, by the bytes of chunks per track and 1,024
+# bases at or above which a file takes them: where the bases themselves are a
+# few bytes a bin, fine bins would take much of the file's size and save a
+# viewer little. Bins coarser still would have it read bases, a request more,
+# for views of several megabases.
+BINS = ((32, 1024), (0, 4096))
 PAGE_BINS = 1024     # bins per page
 FACTOR = 16          # bins of a level per bin of the next
 LEVELS = 3
 MAX_GROUP_TRACKS = 64
-_DENSE_BYTES = 32    # chunk bytes per track and 1,024 bases of a dense file
+_MAX_PAGE_TILES = 1 << 16
 _TASK_PAGES = 4      # pages of level 0 a thread makes at a time
+_BATCH_BYTES = 1 << 23   # inflated bytes a thread holds at a time
+_FILE_THREADS = 4    # threads of a process when several files are read at once
 _COPY_BYTES = 1 << 25
 
 # The head's fixed fields, which the file's header follows, a group's entry
@@ -69,19 +80,27 @@ def _codes(sums):
 	return (codes - ((codes & 0x7fff) == 0x7f80)).astype('<u2')
 
 
-def _page(sums, live=None):
-	"""A page: `sums`, (tracks, bins), and the live tiles as (tiles, kinds,
-	sizes, raws, offsets), compressed, then the CRC-32 of the compressed
-	bytes. Chunks that lie back to back share one run."""
+def _planes(values):
+	"""`values` as u4, the lowest byte of every one, then the next byte of
+	each, and so on: like bytes deflate best."""
 
-	tiles, kinds, sizes, raws, offsets = live if live is not None else \
-		[numpy.zeros(0, dtype=numpy.int64)] * 5
-	firsts = numpy.flatnonzero(numpy.diff(offsets, prepend=-1) !=
-		numpy.concatenate([[0], sizes[:-1]])) if len(tiles) > 0 else tiles
-	fields = ((offsets[firsts], '<u8'), (firsts, '<u4'), (sizes, '<u4'),
-		(raws, '<u4'), (tiles, '<u2'), (_codes(sums), '<u2'), (kinds, 'u1'))
-	stream = zlib.compress(PAGE.pack(len(tiles), sums.shape[1], len(firsts), 0) +
-		b''.join(field.astype(dtype).tobytes() for field, dtype in fields), 9)
+	return numpy.asarray(values, dtype='<u4').view('u1').reshape(-1, 4).T.tobytes()
+
+
+def _page(sums, kinds=(), sizes=(), offsets=()):
+	"""A page: `sums`, (tracks, bins), the kind byte of each of its tiles and
+	the bytes and offsets of the chunks of those that are not 0, compressed,
+	then the CRC-32 of the compressed bytes. Chunks that lie back to back share
+	one run."""
+
+	firsts = numpy.flatnonzero(offsets[1:] != offsets[:-1] + sizes[:-1]) + 1 if \
+		len(sizes) > 0 else numpy.zeros(0, dtype=numpy.int64)
+	if len(sizes) > 0:
+		firsts = numpy.concatenate([[0], firsts])
+	body = b''.join([PAGE.pack(len(kinds), sums.shape[1], len(firsts), len(sizes)),
+		numpy.asarray(offsets, dtype='<u8')[firsts].tobytes(), firsts.astype('<u4'
+		).tobytes(), _codes(sums).tobytes(), bytes(kinds), _planes(sizes)])
+	stream = zlib.compress(body, 9)
 	return stream + zlib.crc32(stream).to_bytes(4, 'little')
 
 
@@ -92,55 +111,79 @@ def _coarser(sums):
 	return sums.reshape(len(sums), -1, FACTOR).sum(axis=2)
 
 
-def _fine_pages(reader, tracks, chrom, start, end, size, lives):
-	"""The pages of level 0 over [start, end) of a chromosome, one for each of
-	`lives`, None for a page over no live tile, and the sums over the bins of
-	level 1, over the bases that are not NaN."""
+def _sums(reader, fd, n_tracks, chunks, n_bins, size):
+	"""The (tracks, n_bins) sums over bins of `size` bases of the values that
+	are not NaN. `chunks` holds the chunks' (first bases, kinds, sizes, raws,
+	offsets, crcs)."""
 
-	whole = (end - start) // size * size
-	rest = end - start - whole
-	sums = numpy.concatenate([reader.read([chrom], [at], width, tracks=tracks,
-		bins=bins, nan='skip', dtype='float64', n_jobs=1)[0] for at, width, bins in
-		((start, whole, size), (start + whole, rest, rest)) if width > 0], axis=1)
-	return [_page(sums[:, k * PAGE_BINS:(k + 1) * PAGE_BINS], live) if
-		len(live[0]) > 0 else None for k, live in enumerate(lives)], _coarser(sums)
+	firsts, kinds, sizes, raws, offsets, crcs = chunks
+	# A chromosome's last tile runs on past its last bin.
+	out = numpy.zeros((n_tracks, n_bins + max(reader.tile // size, 1)))
+	ends = numpy.cumsum(raws)
+	a = 0
+	while a < len(raws):
+		b = max(a + 1, int(numpy.searchsorted(ends, ends[a] - raws[a] +
+			_BATCH_BYTES, side='right')))
+		data, positions, lengths = _load_batch(reader, fd, offsets[a:b], sizes[a:b],
+			kinds[a:b], int(raws[a:b].sum()), crcs[a:b])
+		if _sum_chunks(reader.tile, data, positions, lengths, kinds[a:b],
+				firsts[a:b], n_tracks, size.bit_length() - 1, out) >= 0:
+			raise ValueError("{} holds a corrupt chunk.".format(reader.path))
+		a = b
+	return out[:, :n_bins]
 
 
-def _group_pages(reader, g, size, begin, pool):
-	"""Group g's pages for bins of `size` bases, level by level and by
-	chromosome within a level, with b'' for a page over no live tile. Chunk
+def _fine_pages(reader, fd, n_tracks, chunks, tiles, cuts, n_tiles, n_bins,
+	size, begin):
+	"""The pages of level 0 of consecutive spans of a chromosome, None for one
+	over no live tile, and the sums over the bins of level 1. Page k holds the
+	chunks cuts[k] to cuts[k + 1] - 1, of `tiles` of the `n_tiles` tiles, and
+	chunk offsets count from `begin`."""
+
+	kinds, sizes, _, offsets, _ = chunks
+	sums = _sums(reader, fd, n_tracks, (tiles * reader.tile, *chunks), n_bins,
+		size)
+	filled = numpy.zeros(n_tiles, dtype=numpy.uint8)
+	filled[tiles] = kinds
+	n = size * PAGE_BINS // reader.tile
+	return [_page(sums[:, k * PAGE_BINS:(k + 1) * PAGE_BINS], filled[k * n:(k + 1)
+		* n], sizes[a:b], offsets[a:b] - begin) if b > a else None for k, (a, b) in
+		enumerate(zip(cuts, cuts[1:]))], _coarser(sums)
+
+
+def _group_pages(reader, fd, g, size, begin, pool):
+	"""Group g's pages for bins of `size` bases, from the coarsest level to the
+	finest and by chromosome within a level, with b'' for a page over no live tile. Chunk
 	offsets count from `begin`."""
 
-	kinds, sizes, raws, offsets, _ = reader._group_index(g)
-	tracks = reader._groups[g].tolist()
+	index = reader._group_index(g)
+	n_tracks = len(reader._groups[g])
 	span = size * PAGE_BINS
-	n_tiles = span // reader.tile
+	step = span // reader.tile
 	chroms = []
-	for (chrom, length), first in zip(reader.chrom_sizes.items(),
+	for length, first in zip(reader.chrom_sizes.values(),
 			reader._tile_offsets.tolist()):
-		live = numpy.flatnonzero(kinds[first:first + -(-length // reader.tile)])
-		n_pages = -(-length // span)
+		n_tiles, n_pages = -(-length // reader.tile), -(-length // span)
+		live = numpy.flatnonzero(index[0][first:first + n_tiles])
 		# A page's first live tile, and one past its last.
-		cuts = numpy.searchsorted(live, numpy.arange(n_pages + 1) * n_tiles)
+		cuts = numpy.searchsorted(live, numpy.arange(n_pages + 1) * step).tolist()
 		tasks = []
 		for p in range(0, n_pages, _TASK_PAGES):
 			q = min(p + _TASK_PAGES, n_pages)
-			if cuts[p] == cuts[q]:
+			a, b = cuts[p], cuts[q]
+			if a == b:
 				tasks.append(None)
 				continue
-			lives = []
-			for k in range(p, q):
-				tiles = live[cuts[k]:cuts[k + 1]]
-				at = first + tiles
-				lives.append((tiles - k * n_tiles, kinds[at], sizes[at].astype(
-					numpy.int64), raws[at], offsets[at].astype(numpy.int64) - begin))
-			tasks.append(pool.submit(_fine_pages, reader, tracks, chrom, p * span,
-				min(q * span, length), size, lives))
+			kinds, *rest = (field[first + live[a:b]] for field in index)
+			tasks.append(pool.submit(_fine_pages, reader, fd, n_tracks, (kinds,
+				*(field.astype(numpy.int64) for field in rest)), live[a:b] - p * step,
+				[c - a for c in cuts[p:q + 1]], min(q * step, n_tiles) - p * step,
+				-(-(min(q * span, length) - p * span) // size), size, begin))
 		chroms.append((n_pages, -(-length // (size * FACTOR)), tasks))
 
 	levels = [[] for _ in range(LEVELS)]
 	for n_pages, n_bins, tasks in chroms:
-		sums = numpy.zeros((len(tracks), n_bins))
+		sums = numpy.zeros((n_tracks, n_bins))
 		pages = [None] * n_pages
 		for i, task in enumerate(tasks):
 			if task is not None:
@@ -156,7 +199,8 @@ def _group_pages(reader, g, size, begin, pool):
 			levels[k] += [_page(sums[:, p * PAGE_BINS:(p + 1) * PAGE_BINS]) if
 				any(pages[p * n:(p + 1) * n]) else None for p in range(-(-n_pages //
 				n))]
-	return [page or b'' for level in levels for page in level]
+	# The coarsest first: a request of the head brings some of it too.
+	return [page or b'' for level in reversed(levels) for page in level]
 
 
 def _pages(reader, begin, n_jobs):
@@ -165,19 +209,22 @@ def _pages(reader, begin, n_jobs):
 	# Each group's runs and chunks are read here, before the threads ask.
 	for g in range(len(reader._groups)):
 		reader._group_index(g)
-	# Where the bases themselves are a few bytes a bin, fine bins would take
-	# much of the file's size and save a viewer little.
 	n_bytes = sum(int(runs['bytes'].sum()) for runs in reader._runs)
 	n_bins = sum(reader.chrom_sizes.values()) / 1024 * len(reader.tracks)
-	size = BINS[n_bytes < _DENSE_BYTES * n_bins and reader.tile >= 64]
-	with ThreadPoolExecutor(n_jobs) as pool:
-		return size, [_group_pages(reader, g, size, begin, pool) for g in
-			range(len(reader._groups))]
+	size = next(size for least, size in BINS if n_bytes >= least * n_bins)
+	size = min(size, max(_MAX_PAGE_TILES * reader.tile // PAGE_BINS, BINS[0][1]))
+	fd = _open_read(reader.path)
+	try:
+		with ThreadPoolExecutor(n_jobs) as pool:
+			return size, [_group_pages(reader, fd, g, size, begin, pool) for g in
+				range(len(reader._groups))]
+	finally:
+		os.close(fd)
 
 
 def _directories(groups):
-	return [zlib.compress(numpy.array([len(page) for page in pages],
-		dtype='<u4').tobytes(), 9) for pages in groups]
+	return [zlib.compress(_planes([len(page) for page in pages]), 9) for pages in
+		groups]
 
 
 def _chroms(reader):
@@ -348,23 +395,53 @@ def _write_view_index(path, output=None, n_jobs=1, verbose=False):
 			file=sys.stderr)
 
 
+def _write_beside(path, n_jobs, verbose):
+	"""Write one file's index beside it; the message of what stops it, or
+	None, so that the files after it are still written."""
+
+	try:
+		_write_view_index(path, n_jobs=n_jobs, verbose=verbose)
+	except (ValueError, TypeError, OSError) as e:
+		return str(e)
+
+
+def _write_all(paths, n_jobs, verbose):
+	"""Write the index of each file beside it, several files at a time on
+	processes of their own; the messages of those that failed."""
+
+	n_jobs = _check_n_jobs(n_jobs)
+	# A process of a few threads indexes files as fast as as many processes, in
+	# a fraction of the memory.
+	processes = min(max(n_jobs // _FILE_THREADS, 1), len(paths))
+	if processes == 1:
+		found = [_write_beside(path, n_jobs, verbose) for path in paths]
+	else:
+		tasks = [(path, n_jobs // processes + (k < n_jobs % processes), verbose) for
+			k, path in enumerate(paths)]
+		with multiprocessing.Pool(processes) as pool:
+			found = pool.starmap(_write_beside, tasks, chunksize=1)
+			pool.close()
+			pool.join()
+	return [message for message in found if message is not None]
+
+
 def _parser(prog):
 	parser = argparse.ArgumentParser(prog=prog, description="Write the view "
-		"index of a figwig file in position order, with which a viewer that "
-		"reads by ranges, as over HTTP, finds a region's chunks and its sums "
-		"over bins in a few small reads. By default it is a small file beside "
-		"the figwig file, which is only read. With an output, it is a copy of "
-		"the figwig file that holds the index, and figwig reads the same values "
-		"from it.")
-	parser.add_argument('figwig', help="The figwig file to read.")
-	parser.add_argument('output', nargs='?', help="A figwig file to write with "
-		"the index inside it. Default is none: the index alone is written, at the "
-		"input's path with .fwi after it.")
+		"index of figwig files in position order, with which a viewer that reads "
+		"by ranges, as over HTTP, finds a region's chunks and its sums over bins "
+		"in a few small reads. It is a small file beside each figwig file, at its "
+		"path with .fwi after it, and the figwig file is only read. With -o it is "
+		"inside a copy of the figwig file, and figwig reads the same values from "
+		"it.")
+	parser.add_argument('figwig', nargs='+', help="The figwig files to read, "
+		"several of them at a time with -p.")
+	parser.add_argument('-o', '--output', help="A figwig file to write with the "
+		"index inside it, from one input. It may be the input itself.")
 	parser.add_argument('-p', '--parallel', default=1, type=int, help="The "
-		"number of threads. Default is 1.")
+		"number of cores to use. Default is 1.")
 	parser.add_argument('-f', '--force', action='store_true', help="Write "
-		"over a file at the output other than the input itself, which is refused "
-		"without it.")
+		"over .fwi files, or over a file at -o other than the input itself, which "
+		"are refused without it.")
 	parser.add_argument('-v', '--verbose', action='store_true', help="Print the "
 		"index's size to stderr.")
 	return parser
@@ -372,14 +449,28 @@ def _parser(prog):
 
 def main(argv=None, prog='figwig view-index'):
 	args = _parser(prog).parse_args(argv)
-	if not os.path.isfile(args.figwig):
-		raise SystemExit("{}: {} is not a file.".format(prog, args.figwig))
+	for path in args.figwig:
+		if not os.path.isfile(path):
+			raise SystemExit("{}: {} is not a file.".format(prog, path))
+	if args.output is not None and len(args.figwig) > 1:
+		raise SystemExit("{}: -o writes the copy of one figwig file, and there are "
+			"{}.".format(prog, len(args.figwig)))
 
 	try:
 		if not args.force:
-			_refuse_existing(args.output or args.figwig + SUFFIX, '-f',
-				besides=[args.figwig])
-		_write_view_index(args.figwig, args.output, n_jobs=args.parallel,
-			verbose=args.verbose)
+			for target in [args.output] if args.output is not None else [path +
+					SUFFIX for path in args.figwig]:
+				_refuse_existing(target, '-f', besides=args.figwig)
+		if args.output is not None:
+			_write_view_index(args.figwig[0], args.output, n_jobs=args.parallel,
+				verbose=args.verbose)
+			return
+		paths = list(dict.fromkeys(args.figwig))
+		failed = _write_all(paths, args.parallel, args.verbose)
 	except (ValueError, TypeError, OSError) as e:
 		raise _exit(prog, e)
+	if failed:
+		if len(paths) > 1:
+			failed.append("{} of {} files have no new index.".format(len(failed),
+				len(paths)))
+		raise _exit(prog, '\n'.join(failed))

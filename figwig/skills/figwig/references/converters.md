@@ -11,7 +11,7 @@ figwig fiberbam2fw -n fibers -g hg38 -p 4 fibers.bam                            
 figwig reorder k562.fw by_track.fw --order tracks                                 # or positions, -t, --groups, -l
 figwig merge -o all.fw k562.fw hepg2.fw                                           # copy files' tracks into one
 figwig info k562.fw [-b]                                                          # genome, order, tile, chromosomes, size, a track table
-figwig view-index k562.fw -p 8                                                    # k562.fw.fwi, an index for genome browsers
+figwig view-index -p 8 k562.fw hepg2.fw                                           # k562.fw.fwi, hepg2.fw.fwi: indexes for genome browsers
 ```
 
 ## Common to every command
@@ -150,10 +150,11 @@ and 0.9 GB at 256.
 
 ## view-index
 
-Writes the optional view index of a position-order file, for a viewer that reads
-ranges over HTTP or from a disk: a small file beside it (`k562.fw.fwi`; the `.fw` is
-only read), or, given an output path, a copy of the file that holds the index.
-The index's first 8 KB open it, one request brings a region's pages (chunk
+Writes the optional view index of position-order files, for a viewer that reads
+ranges over HTTP or from a disk: a small file beside each (`k562.fw.fwi`; the `.fw` is
+only read), or, with `-o` and one input, a copy of the file that holds the index.
+Give many files to one command: it reads several at a time from `-p 8` on.
+The index's first 6 KB open it, one request brings a region's pages (chunk
 locations, sums to within 1/256 over bins of 1,024 bp, or 4,096 in a sparse file,
 and coarser), one more its chunks. figwig itself does not use it. Write the input
 with `--groups 1`; groups over 64 tracks and track order are refused. An append

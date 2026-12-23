@@ -61,7 +61,7 @@ Converters and commands
 
 	- The per-line loop that reads BED/tsv files the fast readers decline now closes its file.
 
-	- ``figwig view-index`` writes an optional view index, for viewers that read one region at a time, over HTTP or from a disk. Finding one region's chunks took most of its group's index, 648 KB for a genome-wide ATAC-seq track, and there were no sums between a base and a tile. With the index a viewer reads any region in 2 or 3 requests, 16 KB for 40 kb of that track, and has sums over bins of 1,024 bases and coarser. It is a file beside the figwig file, 0.6% of that track's size, or lies inside a copy of it, which every figwig since 0.2.0 reads as before and whose index ``figwig info -b`` counts. The layout is on :doc:`format`, and in ``docs/figwig.ksy``. Thanks @grandrews7! (#69)
+	- ``figwig view-index`` writes an optional view index, for viewers that read one region at a time, over HTTP or from a disk. Finding one region's chunks took most of its group's index, 648 KB for a genome-wide ATAC-seq track, and there were no sums between a base and a tile. With the index a viewer reads any region in 2 or 3 requests, 32 KB for 40 kb of that track in place of 680 KB, and has sums over bins of 1,024 bases and coarser. It is a file beside the figwig file, 0.5% of that track's size, or lies inside a copy of it, which every figwig since 0.2.0 reads as before and whose index ``figwig info -b`` counts. One command indexes many files at a time. The layout is on :doc:`format`, and in ``docs/figwig.ksy``. Thanks @grandrews7! (#69)
 
 Platforms
 ---------

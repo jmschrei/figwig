@@ -23,13 +23,13 @@ from .format_reference import decode_chunk
 from .format_reference import inflate
 
 
-FIRST_READ = 8192
+FIRST_READ = 6144
 OPTIONAL_VIEW = 4
 
 Group = namedtuple('Group', 'directory_offset pages_offset len_pages '
 	'len_directory directory_crc n_pages n_tracks')
-Page = namedtuple('Page', 'run_offsets run_firsts sizes raws tiles sums kinds')
-Chunk = namedtuple('Chunk', 'tile kind offset size raw')
+Page = namedtuple('Page', 'run_offsets run_firsts sums kinds sizes')
+Chunk = namedtuple('Chunk', 'tile kind offset size')
 
 
 def require(condition, message):
@@ -49,31 +49,42 @@ def checked_inflate(stream):
 	return out
 
 
+def joined(planes):
+	"""u4 values from their bytes set apart: the lowest byte of every one, then
+	the next byte of each, and so on."""
+
+	return numpy.frombuffer(planes, 'u1').reshape(4, -1).T.copy().view('<u4'
+		).ravel()
+
+
 def parse_page(raw, n_tracks):
 	"""A page from its bytes in the file."""
 
 	require(zlib.crc32(raw[:-4]) == struct.unpack('<I', raw[-4:])[0],
 		'a page does not match its checksum')
 	body = checked_inflate(raw[:-4])
-	n, n_bins, n_runs, _ = struct.unpack_from('<IIII', body)
+	n_tiles, n_bins, n_runs, n = struct.unpack_from('<IIII', body)
 	fields, at = [], 16
-	for dtype, count in (('<u8', n_runs), ('<u4', n_runs), ('<u4', n), ('<u4', n),
-			('<u2', n), ('<u2', n_tracks * n_bins), ('u1', n)):
+	for dtype, count in (('<u8', n_runs), ('<u4', n_runs), ('<u2', n_tracks *
+			n_bins), ('u1', n_tiles), ('u1', 4 * n)):
 		size = numpy.dtype(dtype).itemsize * count
 		require(at + size <= len(body), 'a page is shorter than its counts give')
 		fields.append(numpy.frombuffer(body, dtype, count, at))
 		at += size
 	require(at == len(body), 'a page is longer than its counts give')
 	# A sum is the upper half of a float32.
-	fields[5] = (fields[5].astype('<u4') << 16).view('<f4').reshape(n_tracks,
+	fields[2] = (fields[2].astype('<u4') << 16).view('<f4').reshape(n_tracks,
 		n_bins)
+	require(numpy.count_nonzero(fields[3]) == n, 'a page has another number of '
+		'chunks than its kinds give')
+	fields[4] = joined(fields[4])
 	return Page(*fields)
 
 
 class View:
 	def __init__(self, fetch, fetch_file=None, group=0):
 		"""The index of `group`: one request when the head and the group's
-		directory lie in the first 8 KB. `fetch` reads the .fwi file and
+		directory lie in the first 6 KB. `fetch` reads the .fwi file and
 		`fetch_file` the figwig file, or `fetch` a figwig file that holds its
 		index."""
 
@@ -117,15 +128,15 @@ class View:
 			self.group.len_directory)
 		require(zlib.crc32(stream) == self.group.directory_crc, 'a directory does '
 			'not match its checksum')
-		lengths = numpy.frombuffer(inflate(stream, 4 * self.group.n_pages),
-			'<u4').astype(numpy.int64)
+		lengths = joined(inflate(stream, 4 * self.group.n_pages)).astype(
+			numpy.int64)
 		self.starts = self.group.pages_offset + numpy.concatenate([[0],
 			numpy.cumsum(lengths)])
 		require(self.starts[-1] - self.starts[0] == self.group.len_pages, 'the '
 			'pages do not add up')
 		# The number of the first page of each chromosome in each level.
 		self.first_page, n = {}, 0
-		for level in range(self.n_levels):
+		for level in reversed(range(self.n_levels)):
 			for chrom, bases in self.chroms.items():
 				self.first_page[level, chrom] = n
 				n += -(-bases // self.span(level))
@@ -193,11 +204,12 @@ class View:
 				side='right') - 1
 			offsets = self.chunks_offset + page.run_offsets.astype(numpy.int64)[
 				run] + before - before[page.run_firsts[run]]
-			tiles = page.tiles + p * (self.span(0) // self.tile)
+			live = numpy.flatnonzero(page.kinds)
+			tiles = live + p * (self.span(0) // self.tile)
 			for k in numpy.flatnonzero((tiles >= start // self.tile) & (tiles <=
 					(end - 1) // self.tile)).tolist():
-				found.append(Chunk(int(tiles[k]), int(page.kinds[k]), int(offsets[k]),
-					int(sizes[k]), int(page.raws[k])))
+				found.append(Chunk(int(tiles[k]), int(page.kinds[live[k]]), int(
+					offsets[k]), int(sizes[k])))
 		return found
 
 	def bases(self, chrom, start, end):
@@ -220,7 +232,7 @@ class View:
 			for chunk in run:
 				data = raw[chunk.offset - at:chunk.offset - at + chunk.size]
 				if self.codec == 1 and not chunk.kind & 128:
-					data = inflate(data, chunk.raw)
+					data = checked_inflate(data)
 				k = (chunk.tile - first) * tile
 				out[:, k:k + tile] = decode_chunk(data, chunk.kind,
 					self.group.n_tracks, tile)

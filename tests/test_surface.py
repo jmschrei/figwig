@@ -222,7 +222,7 @@ def test_every_command_refuses_an_existing_output(tmp_path):
 		(['reorder', str(tmp_path / 'none.fw'), str(tmp_path / 'o.fw'),
 			'--order', 'tracks'], 'is not a file'),
 		(['info', str(tmp_path / 'none.fw')], 'is not a file'),
-		(['view-index', a, b], 'exists; -f writes over it'),
+		(['view-index', a, '-o', b], 'exists; -f writes over it'),
 		(['fw2bw', str(tmp_path / 'none.fw'), '-o', str(tmp_path / 'd')],
 			'is not a file'),
 		(['bw2fw', '-o', str(tmp_path / 'c.fw'), str(tmp_path / 'none.bw')],

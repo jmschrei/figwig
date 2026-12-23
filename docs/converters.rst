@@ -389,12 +389,13 @@ figwig view-index
 .. code-block:: bash
 
     figwig bw2fw atac.bw -o atac.fw --groups 1 -p 8
-    figwig view-index atac.fw -p 8                 # writes atac.fw.fwi
-    figwig view-index atac.fw atac.view.fw -p 8    # or a copy that holds the index
+    figwig view-index atac.fw -p 8                    # writes atac.fw.fwi
+    figwig view-index *.fw -p 32                      # an index beside each file
+    figwig view-index atac.fw -o atac.view.fw -p 8    # or a copy that holds the index
 
 ``figwig view-index`` writes the view index of a figwig file in position order,
 for viewers such as genome browsers that draw one region at a time and read by
-ranges, over HTTP or from a disk. A request for the index's first 8 KB brings the
+ranges, over HTTP or from a disk. A request for the index's first 6 KB brings the
 chromosomes and where every page of the index lies, a second brings the pages of
 a region, with its sums over bins, and a third, for a view of single bases, its
 chunks from the figwig file. Without the index a viewer reads most of a group's
@@ -402,7 +403,7 @@ index to find one chunk, and has no sums between a base and a tile.
 
 By default the index is a small file beside the figwig file, at its path with
 ``.fwi`` after it. The figwig file is only read, so one that is already on a server
-stays as it is, and the ``.fwi`` file is put next to it. With an output path the
+stays as it is, and the ``.fwi`` file is put next to it. With ``-o`` the
 command writes a copy of the figwig file with the index inside it, for one file
 to keep. figwig reads the copy as it reads the input, with the same values, and
 does not use the index itself. The output may be the input's own path; any other
@@ -417,61 +418,67 @@ as is a file in track order. After an append, a ``.fwi`` file is stale, which a
 viewer sees from the header it holds, and an index inside the file is dropped;
 ``merge`` and ``reorder`` do not write one. Run the command again after them.
 
-The bytes a viewer that starts with nothing requests to draw a region of two
-hg38 tracks written by ``bw2fw`` at the default tile, at the median of 300 random
-regions. "Without" counts the header, the tables, the group's index as far as it
-is needed, and the chunks for views of up to 1 Mb, or the tile sums for wider
-ones, in 3 or 4 requests; with the index it is 2, or 3 for bases where there are
-any.
+The time a viewer that starts with nothing takes to draw a region of three
+hg38 tracks at the default tile, in Chromium with a reader in JavaScript, on a link
+slowed to 250 ms a request and 350 KB/s, at the median of 5 regions of chr1: an
+ATAC-seq fold change from ``bw2fw`` (ENCFF093IIW, 975 MB), and the ends (147 MB)
+and the coverage (182 MB) of 114 million ATAC-seq fragments from ``bam2fw``.
+"Without" is the same viewer with the group's index as far as it is needed, and
+the tile sums for views of 5 Mb and more.
+
+=============  ===========  ===========  ===========  ===========  ===========  ===========
+view           fold change  with index   read ends    with index   coverage     with index
+=============  ===========  ===========  ===========  ===========  ===========  ===========
+40 kb          3.0 s        0.9 s        2.7 s        0.8 s        2.8 s        0.8 s
+250 kb         3.4 s        1.3 s        2.7 s        0.9 s        2.8 s        0.9 s
+1 Mb           4.3 s        0.5 s        2.9 s        0.5 s        3.0 s        0.5 s
+5 Mb           3.5 s        0.6 s        2.7 s        0.6 s        3.3 s        0.6 s
+50 Mb          3.5 s        0.5 s        2.7 s        0.6 s        3.3 s        0.6 s
+=============  ===========  ===========  ===========  ===========  ===========  ===========
+
+The viewer read 580 to 1,150 KB for a view without the index and 13 to 190 KB with
+it, in 3 or 4 requests and in 2, or 3 for bases. Of a hundredth of the fragments,
+a view took 2.0 to 2.8 s without and 0.5 to 0.8 s with it. A pan took as long with
+the index as without up to 250 kb, and no request at 1 Mb of the three tracks. At 5
+and 50 Mb it took 0.3 s, where a viewer without the index has read the sums of the
+whole genome by then and needs no request. From the same machine, with nothing
+slowed, a view took 2 to 6 ms with the index and 7 to 26 ms without.
+
+Many files drawn at once share the link, half of them of all the fragments and half
+of a hundredth, ends and coverage in turn, with a single run each without the index:
 
 =============  ====================  ====================  ====================  ====================
-view           ATAC-seq, without     ATAC-seq, with        RNA-seq, without      RNA-seq, with
+files          40 kb, without        40 kb, with           1 Mb, without         1 Mb, with
 =============  ====================  ====================  ====================  ====================
-40 kb, bases   662 KB                16 KB                 198 KB                9 KB
-250 kb, bases  696 KB                48 KB                 198 KB                10 KB
-1 Mb           846 KB                12 KB                 204 KB                9 KB
-5 Mb           873 KB                20 KB                 281 KB                10 KB
-50 Mb          873 KB                14 KB                 281 KB                10 KB
+8              12 s                  1.1 s                 12 s                  1.1 s
+40             56 s                  2.2 s                 58 s                  2.2 s
+100            139 s                 4.9 s                 145 s                 4.8 s
 =============  ====================  ====================  ====================  ====================
 
-The index of the ATAC-seq fold-change track (ENCFF093IIW, 975 MB) takes 5.8 MB,
-0.6% of the file, and that of the RNA-seq track (38 MB) 0.75 MB, 2.0%. Of six
-files measured it was between 0.4% and 8.4%, the most for sparse coverage tracks:
+Tracks that are drawn together are best in one group of one file: eight coverage
+tracks took 3 requests in place of 24, and 0.8 s in place of 1.0 s at 40 kb.
 
-======================  ==========  ==========  =====
-file                    size        index       share
-======================  ==========  ==========  =====
-ATAC-seq fold change    975 MB      5.8 MB      0.6%
-RNA-seq, 4 tracks       133 MB      2.1 MB      1.6%
-RNA-seq                 38 MB       0.75 MB     2.0%
-R-loop coverage         22 MB       1.9 MB      8.3%
-G4 coverage             21 MB       1.8 MB      8.4%
-Fiber-seq nucleosomes   7.4 MB      0.03 MB     0.4%
-======================  ==========  ==========  =====
+The index is a small part of a deep track, and a larger one of a shallow track,
+whose own file is small. Writing it, on 1 and 8 threads, with the peak memory:
 
-Writing it took 1.7 and 0.7 s on 8 threads, or 8.8 and 1.3 s on one, at a
-peak of 235 and 135 MB.
+=============================  ==========  ================  ================  ================
+file                           size        index             1 thread          8 threads
+=============================  ==========  ================  ================  ================
+ATAC-seq fold change           975 MB      4.9 MB (0.5%)     4.1 s, 136 MB     1.0 s, 214 MB
+coverage, 114M fragments       182 MB      5.0 MB (2.7%)     1.7 s, 128 MB     0.7 s, 136 MB
+read ends, 114M fragments      147 MB      4.3 MB (2.9%)     1.7 s, 126 MB     0.7 s, 132 MB
+coverage, 11M fragments        39 MB       1.4 MB (3.7%)     0.7 s, 116 MB     0.5 s, 118 MB
+read ends, 11M fragments       32 MB       1.1 MB (3.4%)     0.7 s, 120 MB     0.5 s, 118 MB
+coverage, 1.1M fragments       9.2 MB      1.2 MB (12.6%)    0.6 s, 120 MB     0.5 s, 118 MB
+read ends, 1.1M fragments      7.2 MB      0.5 MB (7.4%)     0.6 s, 116 MB     0.5 s, 116 MB
+stranded RNA-seq read ends     1.4 MB      0.3 MB (19.7%)    0.6 s, 116 MB     0.5 s, 114 MB
+=============================  ==========  ================  ================  ================
 
-The same draws in Chromium, with a reader in JavaScript, at the median of 7 regions
-of chr1, on a link slowed to 250 ms a request and 350 KB/s:
-
-=============  ====================  ====================  ====================  ====================
-view           ATAC-seq, without     ATAC-seq, with        RNA-seq, without      RNA-seq, with
-=============  ====================  ====================  ====================  ====================
-40 kb          2.9 s                 0.8 s                 1.3 s                 0.5 s
-250 kb         3.2 s                 1.1 s                 1.6 s                 0.8 s
-1 Mb           4.3 s                 0.6 s                 1.6 s                 0.8 s
-5 Mb           3.5 s                 0.6 s                 1.8 s                 0.5 s
-50 Mb          3.5 s                 0.6 s                 1.8 s                 0.5 s
-=============  ====================  ====================  ====================  ====================
-
-40 copies of the ATAC-seq track drawn at once took 5.1 s with the index and 79 s
-without at 40 kb, and 2.4 s and 95 s at 1 Mb (one run each without). From the same
-machine, with nothing slowed, one track took 2 to 13 ms with the index and 4 to 28 ms
-without. A pan of the ATAC-seq track by one view took as long with the index as
-without at 40 and 250 kb, 0.3 and 0.8 s, and no request instead of 1.5 s at 1 Mb. At
-5 and 50 Mb it took 0.3 s, where a viewer without the index has read the sums of the
-whole genome by then and needs no request.
+About 0.4 s of each is starting the command, so many files are best given to one:
+40 files of 7 to 39 MB took 2.7 s and 223 MB on 8 cores, and 1.1 s and 665 MB on 32,
+where a command for each took 23 s. With 8 cores or more it reads several files at a
+time, on a process for every 4 cores. A file that cannot have an index is named at
+the end, and the others get theirs.
 
 A viewer gets the most from the index when it asks for the page on either side of
 a region along with the region's own, a few KB more in the same request, so that a
@@ -486,4 +493,4 @@ range request.
 
 .. code-block:: text
 
-    usage: figwig view-index [-h] [-p PARALLEL] [-f] [-v] figwig [output]
+    usage: figwig view-index [-h] [-o OUTPUT] [-p PARALLEL] [-f] [-v] figwig [figwig ...]

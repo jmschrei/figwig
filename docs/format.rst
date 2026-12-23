@@ -768,20 +768,22 @@ the bytes of all its pages), ``len_directory`` (u4), ``directory_crc`` (u4, the
 CRC-32 of those bytes), ``n_pages`` (u4) and ``n_tracks`` (u4, the group's
 tracks). Then the chromosomes, a zlib stream of ``len_chroms`` bytes that
 inflates to the entries of the chromosome table. A viewer that asks for the first
-8 KiB of the index of a file of one group has, for the genome-wide tracks
+6 KiB of the index of a file of one group has, for the genome-wide tracks
 measured, of up to 455 sequences, all of this and the group's directory.
 
 **Levels and pages.** A bin of level *k* is ``bin * factor ** k`` bases: 1,024,
-16,384 and 262,144, or four times as many. Bins are numbered from 0 on each
+16,384 and 262,144, or four times as many in a sparse file. Bins are numbered from 0 on each
 chromosome, the last one ending with the chromosome. A page of a level covers
 ``page_bins`` of its bins, so 2**20 or 2**22 bases of level 0, and pages do not
 cross chromosomes: a chromosome of *L* bases has
 ``ceil(L / (bin * factor ** k * page_bins))`` pages in level *k*. A group's
-pages are numbered by level, then in the order of the chromosomes, then along
-the chromosome.
+pages are numbered from the coarsest level to level 0, within a level in the
+order of the chromosomes, then along the chromosome, so that a request for the
+head brings some of the coarsest pages with it.
 
-**A group's directory** is a zlib stream of ``n_pages`` u4: the bytes of each
-page. The pages lie back to back from ``pages_offset`` in that order, so a page
+**A group's directory** is a zlib stream of ``n_pages`` u4, the bytes of each
+page, with their bytes set apart: the lowest byte of every one, then the next
+byte of each, and so on, which deflates best. The pages lie back to back from ``pages_offset`` in that order, so a page
 starts at ``pages_offset`` plus the lengths before its own, and neighboring
 pages are read by one request. A page over no live tile has length 0, takes no
 bytes, and stands for no chunks and sums of 0.
@@ -796,24 +798,24 @@ its element's size:
 
    * - field
      - meaning
-   * - ``n_live``
-     - u4, the live tiles that start in the page; 0 in levels past 0
+   * - ``n_tiles``
+     - u4, the tiles that start in the page, up to the chromosome's last; 0 in levels past 0
    * - ``n_bins``
      - u4, the page's bins: ``page_bins``, or fewer in a chromosome's last page
    * - ``n_runs``
-     - u4, the page's runs of chunks that lie back to back in the file, 1 for most pages; then a u4 of 0
+     - u4, the page's runs of chunks that lie back to back in the file, 1 for most pages
+   * - ``n_chunks``
+     - u4, the page's live tiles, those with a chunk
    * - ``run_offsets``
      - ``n_runs`` u8, where each run's first chunk starts, counted from ``chunks_offset``
    * - ``run_firsts``
-     - ``n_runs`` u4, ascending from 0, the place of each run's first chunk among the page's live tiles
-   * - ``sizes``, ``raws``
-     - ``n_live`` u4 of each in turn: ``size`` and ``raw`` of "A position-order record"
-   * - ``tiles``
-     - ``n_live`` u2, the live tiles, ascending, numbered from the page's first tile
+     - ``n_runs`` u4, ascending from 0, the place of each run's first chunk among the page's chunks
    * - ``sums``
      - u2, ``n_bins`` for each of the group's ``n_tracks`` tracks in slot order, a track's bins together: the sum over the bin's bases that are not NaN, as the upper 16 bits of an f4 whose lower 16 are 0
    * - ``kinds``
-     - ``n_live`` u1, the kind byte of each tile's chunk
+     - ``n_tiles`` u1, the kind byte of each tile's chunk, 0 for a tile without one; as many are not 0 as ``n_chunks``
+   * - ``sizes``
+     - ``n_chunks`` u4, the bytes of each chunk in the file, in the order of the tiles, with their bytes set apart as the directory's are
 
 A chunk starts at its run's offset plus the ``sizes`` between the run's first
 chunk and its own. A sum has a sign, the 8 bits of an f4's exponent and 7 of its
@@ -827,8 +829,8 @@ of the file. A viewer that has not read the file's header can compare its
 ``length`` with the file's size, which HTTP gives in the ``Content-Range`` of any
 range it answers; that finds an append, not a file written again at the same
 size. Then it checks each CRC-32 before it uses the bytes under it, and that each
-stream inflates to the length its counts give. A page does not hold the chunks'
-CRC-32: a compressed chunk is covered by its zlib stream's own checksum, and that
+stream inflates to the length its counts give. A page holds neither the chunks'
+decoded sizes, which their zlib streams end by themselves, nor their CRC-32: a compressed chunk is covered by its zlib stream's own checksum, and that
 of a chunk stored as it is lies in the group's record, which remains the
 authority on the chunks.
 
@@ -843,8 +845,8 @@ the file, which it only reads, or in a copy of it, where the index follows the
 header, the rest of the data region follows the index, and every offset of the
 tables and the index moves by the same number of bytes. ``bin`` is 1,024 where the
 file's chunks take 32 bytes or more per track and 1,024 bases, and 4,096 in a
-sparser file, whose bases take a viewer few bytes themselves, unless the tile is
-below 64, whose numbers in a page of that span would not fit a u2. Groups of more
+sparser file, whose bases take a viewer few bytes themselves, or less where a
+page would span more than 65,536 tiles. Groups of more
 than 64 tracks are refused, since a page holds the sums of every track of its
 group. The copy has no regional summary index, whose offsets are those of the
 file it was written in: it clears bit 1 and keeps the metadata key, as an append

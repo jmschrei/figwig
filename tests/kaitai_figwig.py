@@ -380,6 +380,26 @@ class Figwig(KaitaiStruct):
 			self.bytes = self._io.read_u8le()
 
 
+	class ViewPlaneValue(KaitaiStruct):
+		def __init__(self, k, _io, _parent=None, _root=None):
+			self._io = _io
+			self._parent = _parent
+			self._root = _root if _root else self
+			self.k = k
+			self._read()
+
+		def _read(self):
+			pass
+
+		@property
+		def value(self):
+			if hasattr(self, '_m_value'):
+				return self._m_value
+
+			self._m_value = (((self._parent.planes[self.k] | (self._parent.planes[(self.k + self._parent.n)] << 8)) | (self._parent.planes[(self.k + (2 * self._parent.n))] << 16)) | (self._parent.planes[(self.k + (3 * self._parent.n))] << 24))
+			return getattr(self, '_m_value', None)
+
+
 	class ZoomSection(KaitaiStruct):
 		def __init__(self, _io, _parent=None, _root=None):
 			self._io = _io
@@ -428,7 +448,7 @@ class Figwig(KaitaiStruct):
 
 		@property
 		def pages(self):
-			"""Every page, level by level, by chromosome within a level, then along the chromosome."""
+			"""Every page, from the coarsest level to level 0, by chromosome within a level, then along the chromosome."""
 			if hasattr(self, '_m_pages'):
 				return self._m_pages
 
@@ -436,7 +456,7 @@ class Figwig(KaitaiStruct):
 			self._io.seek(self.pages_offset)
 			self._m_pages = []
 			for i in range(self.n_pages):
-				self._m_pages.append(Figwig.ViewPage(self.directory.lengths[i], self.n_tracks, self._io, self, self._root))
+				self._m_pages.append(Figwig.ViewPage(self.directory.lengths.values[i].value, self.n_tracks, self._io, self, self._root))
 
 			self._io.seek(_pos)
 			return getattr(self, '_m_pages', None)
@@ -716,10 +736,7 @@ class Figwig(KaitaiStruct):
 			self._read()
 
 		def _read(self):
-			self.lengths = []
-			for i in range(self.n_pages):
-				self.lengths.append(self._io.read_u4le())
-
+			self.lengths = Figwig.ViewPlanes(self.n_pages, self._io, self, self._root)
 
 
 	class ViewChroms(KaitaiStruct):
@@ -938,10 +955,10 @@ class Figwig(KaitaiStruct):
 			self._read()
 
 		def _read(self):
-			self.n_live = self._io.read_u4le()
+			self.n_tiles = self._io.read_u4le()
 			self.n_bins = self._io.read_u4le()
 			self.n_runs = self._io.read_u4le()
-			self.reserved = self._io.read_u4le()
+			self.n_chunks = self._io.read_u4le()
 			self.run_offsets = []
 			for i in range(self.n_runs):
 				self.run_offsets.append(self._io.read_u8le())
@@ -950,26 +967,17 @@ class Figwig(KaitaiStruct):
 			for i in range(self.n_runs):
 				self.run_firsts.append(self._io.read_u4le())
 
-			self.sizes = []
-			for i in range(self.n_live):
-				self.sizes.append(self._io.read_u4le())
-
-			self.raws = []
-			for i in range(self.n_live):
-				self.raws.append(self._io.read_u4le())
-
-			self.tiles = []
-			for i in range(self.n_live):
-				self.tiles.append(self._io.read_u2le())
-
 			self.sums = []
 			for i in range((self.n_tracks * self.n_bins)):
 				self.sums.append(self._io.read_u2le())
 
 			self.kinds = []
-			for i in range(self.n_live):
+			for i in range(self.n_tiles):
 				self.kinds.append(self._io.read_u1())
 
+			self._raw_sizes = self._io.read_bytes((4 * self.n_chunks))
+			_io__raw_sizes = KaitaiStream(BytesIO(self._raw_sizes))
+			self.sizes = Figwig.ViewPlanes(self.n_chunks, _io__raw_sizes, self, self._root)
 
 
 	class RunChunks(KaitaiStruct):
@@ -991,6 +999,38 @@ class Figwig(KaitaiStruct):
 				self.chunks.append(Figwig.ChunkBytes(self.g, (self.live_start + i), _io__raw_chunks, self, self._root))
 				i += 1
 
+
+
+	class ViewPlanes(KaitaiStruct):
+		"""n u4 with their bytes set apart: the lowest byte of every one, then the
+		next byte of each, and so on. "values" puts them together.
+		"""
+		def __init__(self, n, _io, _parent=None, _root=None):
+			self._io = _io
+			self._parent = _parent
+			self._root = _root if _root else self
+			self.n = n
+			self._read()
+
+		def _read(self):
+			self.planes = []
+			for i in range((4 * self.n)):
+				self.planes.append(self._io.read_u1())
+
+
+		@property
+		def values(self):
+			if hasattr(self, '_m_values'):
+				return self._m_values
+
+			_pos = self._io.pos()
+			self._io.seek(0)
+			self._m_values = []
+			for i in range(self.n):
+				self._m_values.append(Figwig.ViewPlaneValue(i, self._io, self, self._root))
+
+			self._io.seek(_pos)
+			return getattr(self, '_m_values', None)
 
 
 	class BlockRecord(KaitaiStruct):
