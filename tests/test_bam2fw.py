@@ -2372,3 +2372,31 @@ def test_no_segments_for_files_in_order_or_not_grouped(tmp_path):
 		path = tmp_path / "{}.tsv".format(k)
 		path.write_text("".join("{}\t1\t5\n".format(chrom) for chrom in order))
 		assert plan(str(path), False, ["chrA", "chrB"]) is None
+
+
+@pytest.mark.parametrize("cores", ["1", "3"])
+@pytest.mark.parametrize("flags", [(), ("-f", "-u"), ("-c", "-u")])
+def test_a_chromosome_interleaved_within_a_block(tmp_path, stream_sizes,
+		monkeypatch, flags, cores):
+	"""A file that leaves a chromosome and comes back to it within one block,
+	ending on it, is read as a whole."""
+
+	path = str(write_intervals(tmp_path / "rows.tsv", [("chrB", 10, 20),
+		("chrA", 30, 40), ("chrB", 50, 60)]))
+	streamed = bam2fw(tmp_path / "stream", [path], stream_sizes, *flags, "-p",
+		cores)
+	whole = whole_file_path(tmp_path, [path], stream_sizes, monkeypatch,
+		*flags, "-p", cores)
+	with open(streamed, "rb") as a, open(whole, "rb") as b:
+		assert a.read() == b.read()
+
+
+@pytest.mark.parametrize("cores", ["1", "3"])
+def test_discarded_entries_are_listed_in_the_order_of_the_sizes(tmp_path,
+		stream_sizes, capsys, cores):
+	"""Also from a gzip file whose chromosomes come in another order."""
+
+	path = str(write_intervals(tmp_path / "rows.tsv.gz", [("chrA", -5, 20),
+		("chrB", -5, 20)]))
+	bam2fw(tmp_path / "stream", [path], stream_sizes, "-p", cores)
+	assert "(chrB: 1, chrA: 1)" in capsys.readouterr().out

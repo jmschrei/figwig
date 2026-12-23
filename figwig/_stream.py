@@ -354,9 +354,7 @@ def count_chromosomes(filename, args, chroms, sizes, idx, name, threads, emit):
 				if dense is None:
 					# Keys wait, copied since the reader reuses its buffer,
 					# until there are too many for a sort to be cheap.
-					j = len(keys)
-					if int(keys[-1]) >> _IV_KEY_SHIFT != slot:
-						j = run_end(keys, i, slot)
+					j = run_end(keys, i, slot)
 					parts.append(keys[i:j].copy())
 					counted += j - i
 					i = j
@@ -592,8 +590,11 @@ def _write_file(args, chrom_sizes, cores, tracks, groups, spill):
 								if name.startswith("{}.{}.".format(k, index[chrom])):
 									os.remove(os.path.join(directory, name))
 
-				for chrom, n in file_lost.items():
-					n += outside.get(chrom, 0)
+				# In the order of the sizes, which the message lists them in.
+				for chrom in chroms:
+					if chrom not in file_lost:
+						continue
+					n = file_lost[chrom] + outside.get(chrom, 0)
 					if n > 0:
 						lost[chrom] = lost.get(chrom, 0) + n
 	finally:
