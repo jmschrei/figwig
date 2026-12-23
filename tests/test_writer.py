@@ -451,9 +451,9 @@ def test_fixedstep_matches_pybigwig_but_for_block_ends(tmp_path,
 	"""A dense window whose runs are long enough to be written as fixedStep
 	is written as pyBigWig writes one fixedStep call per run of its bases
 	that are not 0, with two contiguous windows continuing one run, except
-	that each block's end is the end of its last item. libBigWig puts the
-	end of the last block of each call 6 bases further on, in the section
-	header and in the index."""
+	that each block's end is the end of its last item. pyBigWig before 0.3.29
+	puts the end of the last block of each call 6 bases further on, in the
+	section header and in the index; from 0.3.29 on the files are the same."""
 
 	calls = calls_of('dense')
 	write_figwig(tmp_path / 'a.bw', CHROMS, calls, zooms=0, engine='zlib',
@@ -478,7 +478,11 @@ def test_fixedstep_matches_pybigwig_but_for_block_ends(tmp_path,
 		assert end_b in (end, end + 6) and entry_b == (tid, start, tid, end_b)
 		shifted += end_b != end
 
-	assert 0 < shifted < len(a['blocks'])
+	if tuple(map(int, pyBigWig.__version__.split('.')[:3])) < (0, 3, 29):
+		assert 0 < shifted < len(a['blocks'])
+	else:
+		assert ((tmp_path / 'a.bw').read_bytes() ==
+			(tmp_path / 'b.bw').read_bytes())
 
 
 @needs_pybigwig
