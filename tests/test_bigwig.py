@@ -686,7 +686,7 @@ def test_read_bigwig_bad_bigwigs(bigwigs, error, match):
 
 
 def test_read_bigwig_names_the_file_that_lacks_a_chromosome(dense_bw):
-	with pytest.raises(ValueError, match=dense_bw[0]):
+	with pytest.raises(ValueError, match=re.escape(dense_bw[0])):
 		read_bigwig([dense_bw[0], dense_bw[0]], 'chrZ', [0], 10)
 
 
