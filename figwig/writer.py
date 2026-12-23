@@ -493,8 +493,9 @@ class BigWigWriter:
 	maximum in the header, which libBigWig misses when the first value is the
 	largest, and leaves at the smallest positive double when no value is
 	positive; the end of the last block of each fixedStep call, which
-	libBigWig puts 6 bases past it; and the sum and sum of squares of the
-	last zoom record of each zoom block, which libBigWig leaves at 0.
+	libBigWig puts 6 bases past it in pyBigWig before 0.3.29; and the sum and
+	sum of squares of the last zoom record of each zoom block, which libBigWig
+	leaves at 0.
 	libBigWig also writes an empty block, a section header without items,
 	where it changes section type; those are not written here.
 

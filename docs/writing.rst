@@ -186,7 +186,7 @@ files differ from pyBigWig's there:
   the largest, and leaves at the smallest positive double, about 2.2e-308,
   when no value is positive;
 - the end of the last data block of each fixedStep call, which libBigWig puts
-  6 bases past its last item;
+  6 bases past its last item in pyBigWig before 0.3.29;
 - the sum and sum of squares of the last zoom record of each zoom block,
   which libBigWig leaves at 0. pyBigWig's mean over a whole chromosome, which
   it takes from the zoom levels, then drifts from the exact one: by 2.2% on
