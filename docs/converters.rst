@@ -160,8 +160,9 @@ mapped reads or more are read a region at a time on every core when ``-p``
 is 8 or more, as :doc:`bam2bw` describes, into tracks of the same values.
 BED/tsv files of fragments whose lines are grouped by chromosome, as a file
 sorted by chromosome and start is, are counted a chromosome at a time, with or
-without ``-c``, in memory that follows the largest chromosome rather than the
-number of fragments: a dense array of 4 bytes per base at most, where holding
+without ``-c``, so that no fragment is held once its chromosome is written: a
+chromosome is held as its keys, or once they are many as a dense array of
+4 bytes per base, and no more than two chromosomes are held at once. Holding
 every fragment takes about 47 bytes each. The chromosomes of a BGZF or
 uncompressed file are read in the order of ``-s``, whatever their order in the
 file. In a gzip file that is not BGZF, chromosomes out of that order mean the

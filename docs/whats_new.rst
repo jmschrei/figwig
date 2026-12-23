@@ -27,7 +27,7 @@ Reading
 Writing
 -------
 
-	- ``figwig bam2fw`` counts BED/tsv files of fragments whose lines are grouped by chromosome a chromosome at a time, with or without ``-c``, and ``--barcode-column`` keeps a large file's keys in ``TMPDIR``, so that memory no longer grows with the number of fragments, at 47 bytes each at the peak before: on 200 million fragments at ``-p 8``, 1.6 GB instead of 9.0 GB, in 4.9 s instead of 7.4 s. The file is the same bytes. Other inputs are read as before.
+	- ``figwig bam2fw`` counts BED/tsv files of fragments whose lines are grouped by chromosome a chromosome at a time, with or without ``-c``, and ``--barcode-column`` keeps a large file's keys in ``TMPDIR``, where it held every fragment until the file ended, about 47 bytes each at the peak. On 200 million fragments at ``-p 8``, peak memory is 1.6 GB instead of 9.0 GB and the run takes 4.8 s instead of 8.3 s; with ``-c``, 2.2 GB instead of 9.6 GB in the same time; with ``--barcode-column``, 4.2 GB instead of 14.9 GB, where memory still grows with the fragments. The file is the same bytes. Other inputs are read as before.
 
 Platforms
 ---------
