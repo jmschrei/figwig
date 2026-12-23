@@ -1,8 +1,8 @@
 figwig bam2bw
 =============
 
-``figwig bam2bw`` turns SAM/BAM files of reads, or BED/tsv files of fragments,
-into bigWigs of per-base counts. It is `bam2bw
+``figwig bam2bw`` turns SAM/BAM/CRAM files of reads, or BED/tsv files of
+fragments, into bigWigs of per-base counts. It is `bam2bw
 <https://github.com/jmschrei/bam2bw>`_ 0.5.1 with the same arguments, the same
 output files and the same messages, except that ``-p`` is a number of cores,
 ``-c`` is new, and a BAM whose header disagrees with the sizes is reported
@@ -29,7 +29,13 @@ chromosome, after a shift, are left out and reported, as bam2bw does; a
 BAM whose header gives a chromosome another length than the sizes, or
 shares no chromosome with them, is reported on stderr first, since that
 is what another assembly's or another naming's sizes look like
-(``figwig bam2fw`` refuses it instead). Every mapped record
+(``figwig bam2fw`` refuses it instead). The mapped reads of a BAM, SAM
+or CRAM file, or the lines of a BED/tsv file, on chromosomes the sizes do
+not list are left out and reported on stderr, with their number, their share of the
+file and the chromosomes that have the most of them, and the report says
+when the sizes name those the other way (``1`` against ``chr1``, ``MT``
+against ``chrM``); ``figwig bam2fw`` refuses a file with nothing kept.
+Every mapped record
 counts, including duplicates, secondary and supplementary alignments and QC
 failures, at any mapping quality, so a BAM should be filtered first if they
 should not (``samtools view -b -F 0xF04 -q 30``, say). ``-ps`` is added to
@@ -66,7 +72,7 @@ bigWig 10 times larger, 20.4 MB against 2.0 MB.
                          filename [filename ...]
 
     positional arguments:
-      filename              The SAM/BAM or tsv/tsv.gz file to be processed.
+      filename              The SAM/BAM/CRAM or tsv/tsv.gz file to be processed.
 
     options:
       -h, --help            show this help message and exit
@@ -93,7 +99,7 @@ bigWig 10 times larger, 20.4 MB against 2.0 MB.
                             instead of counting each mate independently: buffer
                             reads by name, and once both mates of a pair are seen,
                             record one jointly-determined position (see --rna5 and
-                            --opposite_strand). BAM/SAM input only.
+                            --opposite_strand). BAM/SAM/CRAM input only.
       --rna5 {read1,read2}  Which mate carries the 5' end of the RNA/fragment. The
                             other mate's own 5' end is used as the RNA's 3' end.
                             Only used with --mate_pairs.
@@ -129,6 +135,13 @@ over lines, would read it is read by bam2bw's pysam or line loop instead, so
 that its result, or its error, is bam2bw's: a SAM file, ``--mate_pairs``, a
 remote file, or a malformed record or line.
 
+A CRAM file, which bam2bw 0.5.1 does not take, is read by the pysam loop too,
+and gives the files a BAM of the same reads gives. Only the reads' names,
+flags, positions and CIGARs are decoded, none of which needs the reference
+genome, so no FASTA is asked for and none is looked for or downloaded. ``-p``
+gives up to four threads to decoding it, but the loop over its reads runs on
+one core, so a BAM is read several times faster.
+
 With ``-c``, a coordinate-sorted BAM file whose ``.bai`` is no older than it
 is read a region of a chromosome at a time instead, on every core, and each
 chromosome's coverage goes to the writer while the next is read. A region
@@ -150,7 +163,7 @@ same to the byte either way.
 one per file at most. Files the fast readers take are read one after another,
 each on every core: three BAMs of 2.4, 1.8 and 0.45 GB took 7.1 s at ``-p 3``,
 against 11.1 s with a process per file on one core each. Files that are read
-on one thread whatever ``-p`` is (SAM, ``--mate_pairs``, remote files, and
+on one thread whatever ``-p`` is (SAM, CRAM, ``--mate_pairs``, remote files, and
 gzipped BED/tsv files that are not BGZF) are read by a pool of processes, one
 per file up to ``-p``, while the other files are read on the cores the pool
 leaves. A negative ``-p`` counts back from the number of CPUs, so that ``-1`` is

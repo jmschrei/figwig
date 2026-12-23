@@ -308,7 +308,7 @@ By default it counts the 5' end of every mapped read at each base and writes
 the two strands to two bigWigs; `-u` writes one, `-f` counts both ends of each
 fragment, `-3p` the 3' ends, `-c` every aligned base of each read (the
 coverage deepTools' `bamCoverage` gives), `-ps`, `-ns`, `-sf` and `-r` shift
-and scale the counts, and `-z` writes zoom levels. SAM files, `--mate_pairs`,
+and scale the counts, and `-z` writes zoom levels. SAM and CRAM files, `--mate_pairs`,
 remote files and malformed records go through bam2bw's own pysam or line
 loop, so that their result, or their error, is bam2bw's. The bigWigs hold
 bam2bw's entries but not its bytes. `figwig bam2bw -h` lists the arguments,

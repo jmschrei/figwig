@@ -133,12 +133,17 @@ figwig bam2fw
     figwig bam2fw -s hg38.chrom.sizes -n k562 -f -u -p 8 fragments.tsv.gz
     figwig bam2fw -s hg38.chrom.sizes -n pbmc -f -p 8 --barcode-column 4 --cells cells.tsv fragments.tsv.gz
 
-``figwig bam2fw`` takes what :doc:`figwig bam2bw <bam2bw>` takes, SAM/BAM
+``figwig bam2fw`` takes what :doc:`figwig bam2bw <bam2bw>` takes, SAM/BAM/CRAM
 files of reads or BED/tsv files of fragments and the same options for what
 to count, and reads them the same way, on ``-p`` cores. Each BAM's header is checked against ``-s`` first: a chromosome both
 name must have one length, and the BAM must share a chromosome with the
 sizes, or the file is refused as another assembly's or another naming's
-(``figwig bam2bw`` warns and goes on, as bam2bw does). Where ``figwig
+(``figwig bam2bw`` warns and goes on, as bam2bw does). The mapped reads, or
+a BED/tsv file's lines, on chromosomes the sizes do not list are left out,
+and a warning on stderr gives their number, their share of the file and the
+chromosomes with the most of them, and says when the sizes name those the
+other way (``1`` against ``chr1``, ``MT`` against ``chrM``). A file with
+nothing kept is refused. Both hold with ``--barcode-column`` too. Where ``figwig
 bam2bw`` pools every file into one pair of bigWigs, ``figwig bam2fw``
 writes each file as its own pair of tracks, ``<name>.+`` and ``<name>.-``,
 in one group, or one track with ``-u``, into ``<-n>.fw``. ``<name>`` is the

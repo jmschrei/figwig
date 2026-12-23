@@ -2,8 +2,8 @@
 # Contact: Jacob Schreiber <jmschreiber91@gmail.com>
 
 """
-`figwig bam2bw`: convert one or more SAM/BAM files, or BED/tsv files of
-fragments, into a pair of stranded bigWig files of per-base counts of the
+`figwig bam2bw`: convert one or more SAM/BAM/CRAM files, or BED/tsv files
+of fragments, into a pair of stranded bigWig files of per-base counts of the
 reads' 5' ends, or into one unstranded file. When several files are given,
 their reads are pooled. Only mapped reads are counted.
 
@@ -19,8 +19,9 @@ bam2bw's code reads them, and writing its bigWigs with `BigWigWriter`:
   threads when it is BGZF or uncompressed.
 - Anything those readers do not take exactly as htslib or the original
   per-line loop would -- a malformed record or line, --mate_pairs, a SAM
-  file, a remote file -- is read by the original pysam or per-line loop, so
-  that its result, or its error, is what bam2bw 0.5.1 gives.
+  or CRAM file, a remote file -- is read by the original pysam or per-line
+  loop, so that its result, or its error, is what bam2bw 0.5.1 gives. bam2bw
+  0.5.1 does not take CRAM; one gives what a BAM of the same reads gives.
 
 The counts are written by `BigWigWriter` rather than pyBigWig, so the bigWigs
 hold the same entries as bam2bw's but not the same bytes, and -z writes the
@@ -44,6 +45,7 @@ import argparse
 import itertools
 import threading
 import collections
+import contextlib
 import importlib.util
 
 from .bigwig import _cpu_count
@@ -71,7 +73,7 @@ def _input_arguments(parser):
 			container._negative_number_matcher = re.compile(r'^-\d+$|^-\d*\.\d+$')
 
 	parser.add_argument('filename', nargs='+',
-		help="""The SAM/BAM or tsv/tsv.gz file to be processed.""")
+		help="""The SAM/BAM/CRAM or tsv/tsv.gz file to be processed.""")
 	parser.add_argument('-s', '--sizes', required=True,
 		help="""A chrom_sizes, .fai, or FASTA file. Only the first two columns of
 		a chrom_sizes/.fai file are read. A compressed FASTA must be BGZF, not
@@ -104,7 +106,7 @@ def _input_arguments(parser):
 		help="""Treat paired-end reads as a single RNA/fragment tag instead of
 		counting each mate independently: buffer reads by name, and once both
 		mates of a pair are seen, record one jointly-determined position (see
-		--rna5 and --opposite_strand). BAM/SAM input only.""")
+		--rna5 and --opposite_strand). BAM/SAM/CRAM input only.""")
 	parser.add_argument('--rna5', choices=('read1', 'read2'), default='read1',
 		help="""Which mate carries the 5' end of the RNA/fragment. The other
 		mate's own 5' end is used as the RNA's 3' end. Only used with
@@ -183,10 +185,13 @@ def _tqdm(verbose):
 	return _QuietBar
 
 
+# Files of reads, which pysam opens, against BED/tsv files of fragments.
+_ALIGNMENT_EXTENSIONS = ('.bam', '.sam', '.cram')
+
 def _check_filenames(args):
 	"""Raise for an input that bam2bw does not read."""
 
-	acceptable_formats = '.bam', '.sam', '.tsv', '.tsv.gz', '.bed', '.bed.gz'
+	acceptable_formats = '.bam', '.sam', '.cram', '.tsv', '.tsv.gz', '.bed', '.bed.gz'
 
 	for filename in args.filename:
 		if not filename.endswith(acceptable_formats):
@@ -194,8 +199,8 @@ def _check_filenames(args):
 
 	if args.mate_pairs:
 		for filename in args.filename:
-			if not filename.endswith(('.bam', '.sam')):
-				raise ValueError("--mate_pairs only supports BAM/SAM input files.")
+			if not filename.endswith(_ALIGNMENT_EXTENSIONS):
+				raise ValueError("--mate_pairs only supports BAM/SAM/CRAM input files.")
 		if getattr(args, 'coverage', False):
 			raise ValueError("--coverage does not take --mate_pairs: a pair's "
 				"span is not defined by one position.")
@@ -265,11 +270,11 @@ def read_chrom_sizes(path):
 
 # This is the main loop that goes through the reads and records them in
 # one or two dictionaries (depending on if the data is stranded). The
-# processing of BAM/SAM files relies on pysam, whereas tsv/tsv.gz files use
+# processing of BAM/SAM/CRAM files relies on pysam, whereas tsv/tsv.gz files use
 # basic file iteration. The processing of reads in both cases is largely the
 # same except that, usually, the -f flag will be passed in for .tsv/.tsv.gz
 # files because those come from fragments from ATAC-seq-like experiments,
-# whereas BAM/SAM files are usually just reads.
+# whereas BAM/SAM/CRAM files are usually just reads.
 
 # First, a function that reads a single file and returns one or two
 # dictionaries of reads. This can be parallelized across files.
@@ -407,7 +412,7 @@ def record_mate_pair(args, pos_reads, neg_reads, chrom, anchor, other):
 _KEY_SHIFT = 35
 _KEY_BIAS = 1 << 33
 
-def _parse_bam_records(buf, n, tid_bucket, missing_seen, missing_order,
+def _parse_bam_records(buf, n, tid_bucket, missing_counts, missing_order,
 	options, keys, state, run_starts, run_buckets, finished):
 	"""Walk the complete BAM records in buf[:n] and append their keys.
 
@@ -427,6 +432,9 @@ def _parse_bam_records(buf, n, tid_bucket, missing_seen, missing_order,
 	run_starts and run_buckets, and state[6] is set to 1, and the logging
 	stops, when a chromosome whose run has ended comes back (`finished`
 	marks those), so that the runs no longer hold each chromosome's keys.
+
+	state[7] is the number of mapped records, and missing_counts[tid + 1]
+	that of the ones on a chromosome not in the sizes file.
 	"""
 
 	# Every index into buf is cast to uint64: a signed index costs numba a
@@ -455,6 +463,7 @@ def _parse_bam_records(buf, n, tid_bucket, missing_seen, missing_order,
 
 	n_keys, n_missing, n_records = state[0], state[1], state[2]
 	current, n_runs, mixed = state[4], state[5], state[6]
+	n_mapped = state[7]
 	status = 0
 	off = 0
 
@@ -526,13 +535,14 @@ def _parse_bam_records(buf, n, tid_bucket, missing_seen, missing_order,
 			off = end
 			continue
 
+		n_mapped += 1
 		bucket = tid_bucket[numpy.uint64(tid + 1)]
 		if bucket < 0:
-			if missing_seen[numpy.uint64(tid + 1)] == 0:
-				missing_seen[numpy.uint64(tid + 1)] = 1
+			if missing_counts[numpy.uint64(tid + 1)] == 0:
 				missing_order[n_missing] = tid
 				n_missing += 1
 
+			missing_counts[numpy.uint64(tid + 1)] += 1
 			n_records += 1
 			off = end
 			continue
@@ -689,6 +699,7 @@ def _parse_bam_records(buf, n, tid_bucket, missing_seen, missing_order,
 	state[4] = current
 	state[5] = n_runs
 	state[6] = mixed
+	state[7] = n_mapped
 	return off
 
 def _jit(func):
@@ -1225,7 +1236,7 @@ def _read_bam_keys_threaded(filename, n_ref, kernel, arrays, progress, threads,
 	pool = counter.pool
 	inflate = _inflate_engine()
 
-	tid_bucket, missing_seen, missing_order, options, state = arrays[:5]
+	tid_bucket, missing_counts, missing_order, options, state = arrays[:5]
 	scan = _bgzf_kernel()
 	keys = numpy.empty(_INITIAL_KEYS, dtype='int64')
 	spare = _BGZF_SPARE
@@ -1325,7 +1336,7 @@ def _read_bam_keys_threaded(filename, n_ref, kernel, arrays, progress, threads,
 			keys = grown
 
 		n_records = state[2]
-		consumed = kernel(buf, n, tid_bucket, missing_seen, missing_order,
+		consumed = kernel(buf, n, tid_bucket, missing_counts, missing_order,
 			options, keys, state, *arrays[5:])
 		if state[3] != 0:
 			return None
@@ -1379,10 +1390,12 @@ def count_bam_reads(bam, filename, chrom_sizes, pos_reads, neg_reads, args,
 	On success, the entry of every chromosome and strand that has reads is
 	replaced by a tuple (positions, counts, start, end): its sorted positions
 	and their counts are positions[start:end] and counts[start:end], two int64
-	arrays that other entries may share, and True is returned. False means that the
-	file holds something this reader does not handle exactly as the pysam loop
-	would -- an unusual record, an error, a remote file -- and that nothing
-	has been recorded or printed, so the caller reads it with pysam instead.
+	arrays that other entries may share, and the mapped reads and those on
+	chromosomes not in the sizes are returned, as (total, missing) (see
+	_left_out). None means that the file holds something this reader does not
+	handle exactly as the pysam loop would -- an unusual record, an error, a
+	remote file -- and that nothing has been recorded or printed, so the
+	caller reads it with pysam instead.
 	`bam` is the file as opened by pysam, positioned after the header, which
 	this reader does not move. `threads` threads inflate the file's blocks and
 	count its keys while the calling thread walks the records; with 1, the
@@ -1390,31 +1403,31 @@ def count_bam_reads(bam, filename, chrom_sizes, pos_reads, neg_reads, args,
 	"""
 
 	if not os.path.isfile(filename):
-		return False
+		return None
 	if max(abs(args.pos_shift), abs(args.neg_shift)) >= 1 << 30:
-		return False
+		return None
 
 	# Names are looked up the way the pysam loop's read.reference_name does,
 	# and a record on tid -1 has the name None.
 	references = [bam.get_reference_name(tid) for tid in range(bam.nreferences)]
 	chroms = list(dict.fromkeys(chrom for chrom, _ in chrom_sizes))
 	if 2 * len(chroms) >= 1 << (63 - _KEY_SHIFT):
-		return False
+		return None
 
 	bucket_of = {chrom: i for i, chrom in enumerate(chroms)}
 	tid_bucket = numpy.array([-1] + [bucket_of.get(chrom, -1) for chrom in references],
 		dtype='int64')
-	missing_seen = numpy.zeros(len(tid_bucket), dtype='uint8')
+	missing_counts = numpy.zeros(len(tid_bucket), dtype='int64')
 	missing_order = numpy.zeros(len(tid_bucket), dtype='int64')
 	options = numpy.array([args.pos_shift, args.neg_shift, args.three_prime,
 		args.fragments, args.unstranded, len(references), args.coverage],
 		dtype='int64')
-	state = numpy.zeros(7, dtype='int64')
+	state = numpy.zeros(8, dtype='int64')
 	state[4] = -1
 	run_starts = numpy.zeros(len(chroms) + 1, dtype='int64')
 	run_buckets = numpy.zeros(len(chroms) + 1, dtype='int64')
 	finished = numpy.zeros(len(chroms), dtype='uint8')
-	arrays = (tid_bucket, missing_seen, missing_order, options, state, run_starts,
+	arrays = (tid_bucket, missing_counts, missing_order, options, state, run_starts,
 		run_buckets, finished)
 
 	tqdm = _tqdm(args.verbose)
@@ -1437,7 +1450,7 @@ def count_bam_reads(bam, filename, chrom_sizes, pos_reads, neg_reads, args,
 	if keys is None:
 		progress.leave = False
 		progress.close()
-		return False
+		return None
 
 	progress.close()
 
@@ -1479,7 +1492,11 @@ def count_bam_reads(bam, filename, chrom_sizes, pos_reads, neg_reads, args,
 				tqdm.write("{} encountered in input but not in FASTA/chrom sizes.".format(
 					chrom))
 
-	return True
+	missing = collections.defaultdict(int)
+	for tid in missing_order[:state[1]]:
+		missing[None if tid < 0 else references[tid]] += int(missing_counts[tid + 1])
+
+	return int(state[7]), dict(missing)
 
 # The tsv/bed reader below computes what the per-line loop in extract_reads
 # computes, several times faster. It handles the common shape of these files --
@@ -1521,7 +1538,8 @@ def _name_hash(data):
 
 
 def _scan_intervals(buf, n, i, n_lines, keys, n_keys, table_hash, table_name,
-	name_data, name_offsets, name_slots, mode, pos_shift, neg_shift):
+	name_data, name_offsets, name_slots, name_counts, mode, pos_shift,
+	neg_shift):
 	"""Scan the lines of buf[i:n], which ends at a newline or at the end of the
 	file, appending one key per recorded position to keys. Compiled with numba
 	by _interval_scanner.
@@ -1533,7 +1551,9 @@ def _scan_intervals(buf, n, i, n_lines, keys, n_keys, table_hash, table_name,
 	at i holds something only the per-line loop handles.
 
 	mode is 0 to record the start, 1 to record end - 1, 2 to record both,
-	and 3 to record the span as the events 4 * start and 4 * end + 2.
+	and 3 to record the span as the events 4 * start and 4 * end + 2. Each
+	line that names a chromosome is counted in name_counts at the name's
+	entry, whether or not the chromosome is in the sizes.
 	"""
 
 	mask = table_hash.shape[0] - 1
@@ -1541,6 +1561,7 @@ def _scan_intervals(buf, n, i, n_lines, keys, n_keys, table_hash, table_name,
 	prev_a = 0
 	prev_b = -1
 	prev_slot = -1
+	prev_found = -1
 
 	while i < n:
 		line_start = i
@@ -1613,6 +1634,7 @@ def _scan_intervals(buf, n, i, n_lines, keys, n_keys, table_hash, table_name,
 
 		if same:
 			slot = prev_slot
+			found = prev_found
 		else:
 			h = _FNV_OFFSET
 			for k in range(a0, b0):
@@ -1647,6 +1669,9 @@ def _scan_intervals(buf, n, i, n_lines, keys, n_keys, table_hash, table_name,
 			prev_a = a0
 			prev_b = b0
 			prev_slot = slot
+			prev_found = found
+
+		name_counts[found] += 1
 
 		# A chromosome missing from the sizes is skipped before its
 		# coordinates are read, as in the per-line loop.
@@ -1746,7 +1771,10 @@ def _interval_scanner():
 class _NameTable:
 	"""An open-addressing table from chromosome-name bytes to a slot, the
 	chromosome's index in the sizes, or -1 for a name not in the sizes. It is
-	held in arrays that _scan_intervals reads; only Python adds to it."""
+	held in arrays that _scan_intervals reads; only Python adds to it. The
+	scanner counts the lines that name each entry in name_counts, so that
+	the lines on chromosomes not in the sizes can be reported (see
+	_left_out)."""
 
 	def __init__(self, n):
 		size = 64
@@ -1758,6 +1786,7 @@ class _NameTable:
 		self.name_data = numpy.zeros(max(64, 16 * n), dtype=numpy.uint8)
 		self.name_offsets = numpy.zeros(n + 17, dtype=numpy.int64)
 		self.name_slots = numpy.zeros(n + 16, dtype=numpy.int64)
+		self.name_counts = numpy.zeros(n + 16, dtype=numpy.int64)
 		self.names = {}
 		self.hashes = []
 
@@ -1775,6 +1804,8 @@ class _NameTable:
 				numpy.zeros(len(self.name_slots), dtype=numpy.int64)])
 			self.name_offsets = numpy.concatenate([self.name_offsets,
 				numpy.zeros(len(self.name_offsets), dtype=numpy.int64)])
+			self.name_counts = numpy.concatenate([self.name_counts,
+				numpy.zeros(len(self.name_counts), dtype=numpy.int64)])
 
 		start = self.name_offsets[count]
 		end = start + len(data)
@@ -1803,12 +1834,31 @@ class _NameTable:
 	def copy(self):
 		other = _NameTable.__new__(_NameTable)
 		for attr in ('table_hash', 'table_name', 'name_data', 'name_offsets',
-			'name_slots'):
+			'name_slots', 'name_counts'):
 			setattr(other, attr, getattr(self, attr).copy())
 
 		other.names = dict(self.names)
 		other.hashes = list(self.hashes)
 		return other
+
+
+def _tally(tables):
+	"""The lines that the scanner counted in the name tables `tables`
+	(several when threads each scanned with a copy of one), as (total,
+	missing): every line that names a chromosome, and a dict from each name
+	not in the sizes to its lines."""
+
+	total, missing = 0, {}
+	for table in tables:
+		counts = table.name_counts
+		total += int(counts[:len(table.hashes)].sum())
+		for k in numpy.flatnonzero(counts[:len(table.hashes)]):
+			if table.name_slots[k] < 0:
+				name = bytes(table.name_data[table.name_offsets[k]:
+					table.name_offsets[k + 1]]).decode('ascii')
+				missing[name] = missing.get(name, 0) + int(counts[k])
+
+	return total, missing
 
 
 def _scan_lines(scan, buf, i, end, keys, n_keys, table, missing, mode, args):
@@ -1822,7 +1872,7 @@ def _scan_lines(scan, buf, i, end, keys, n_keys, table, missing, mode, args):
 		status, i, n_lines, n_keys, a, b = scan(buf, end, i, n_lines,
 			keys, n_keys, table.table_hash, table.table_name,
 			table.name_data, table.name_offsets, table.name_slots,
-			mode, args.pos_shift, args.neg_shift)
+			table.name_counts, mode, args.pos_shift, args.neg_shift)
 
 		if status == 0:
 			return keys, n_keys, n_lines
@@ -1950,11 +2000,13 @@ def _text_units(handle):
 
 
 def _iter_units(filename, compressed, scan, table, mode, args, bar, threads,
-	missing, reorder=None):
+	missing, tables, reorder=None):
 	"""The keys of a tsv/bed file's units in file order, one array per unit
 	and one for each line cut by the end of a unit, scanned by `threads`
 	threads and handed over as each is done; the names not in the sizes are
-	added to the list `missing`, with repeats, in the order encountered.
+	added to the list `missing`, with repeats, in the order encountered, and
+	every copy of `table` scanned with to the list `tables`, for its line
+	counts (see _tally), which are whole once the last array is handed over.
 	Leaves `table` unchanged. Raises _UnsupportedIntervals, or
 	_NotBlockGzip when the file has to be read as a stream instead. `reorder`,
 	given the open file, yields the units to scan instead of the file's."""
@@ -1979,6 +2031,7 @@ def _iter_units(filename, compressed, scan, table, mode, args, bar, threads,
 		own = getattr(local, 'table', None)
 		if own is None:
 			own = local.table = table.copy()
+			tables.append(own)
 
 		names = []
 		keys = numpy.empty((end - start) // 12 + 16, dtype=numpy.int64)
@@ -1989,6 +2042,7 @@ def _iter_units(filename, compressed, scan, table, mode, args, bar, threads,
 
 	carry = bytearray()
 	carry_table = table.copy()
+	tables.append(carry_table)
 
 	def scan_carry():
 		# A line put back together from the ends of two or more units.
@@ -2037,17 +2091,18 @@ def _iter_units(filename, compressed, scan, table, mode, args, bar, threads,
 
 
 def _scan_units(filename, compressed, scan, table, mode, args, bar, threads):
-	"""The keys and the missing names of a tsv/bed file, as the
-	single-threaded loop in _read_intervals finds them, scanned by `threads`
-	threads. Leaves `table` unchanged. Raises _UnsupportedIntervals, or
-	_NotBlockGzip when the file has to be read as a stream instead."""
+	"""The keys, the missing names and the lines counted per name (see
+	_tally) of a tsv/bed file, as the single-threaded loop in _read_intervals
+	finds them, scanned by `threads` threads. Leaves `table` unchanged.
+	Raises _UnsupportedIntervals, or _NotBlockGzip when the file has to be
+	read as a stream instead."""
 
-	missing = []
+	missing, tables = [], []
 	parts = list(_iter_units(filename, compressed, scan, table, mode, args,
-		bar, threads, missing))
+		bar, threads, missing, tables))
 
 	keys = numpy.concatenate(parts) if parts else numpy.empty(0, dtype=numpy.int64)
-	return keys, list(dict.fromkeys(missing))
+	return keys, list(dict.fromkeys(missing)), _tally(tables)
 
 
 def _interval_setup(args, chroms):
@@ -2077,7 +2132,8 @@ def _interval_setup(args, chroms):
 def _iter_blocks(handle, scan, table, mode, args, bar, missing):
 	"""The keys of a tsv/bed file read from `handle` on this thread, one
 	array per block of _INTERVAL_BLOCK bytes, valid until the next is asked
-	for; the names not in the sizes are added to the list `missing`. Raises
+	for; the names not in the sizes are added to the list `missing`, and the
+	lines of each name are counted in `table` (see _tally). Raises
 	_UnsupportedIntervals."""
 
 	keys = numpy.empty(1 << 22, dtype=numpy.int64)
@@ -2112,12 +2168,13 @@ def _read_intervals(filename, args, chroms, idx, name, threads=1):
 	extract_reads would, for the chromosomes in `chroms` (the keys of
 	pos_reads, in order), scanning on up to `threads` threads.
 
-	Returns (counts, missing, bar): counts maps each chromosome with any
+	Returns (counts, missing, bar, lines): counts maps each chromosome with any
 	position to a tuple (positions, counts, start, end), the form
 	count_bam_reads gives: its sorted distinct positions and how often each
 	was recorded are positions[start:end] and counts[start:end], two arrays
 	shared by every chromosome; missing lists the names not in `chroms` in the order
-	they were first encountered; bar is the open -v progress bar. Raises
+	they were first encountered; bar is the open -v progress bar; lines is
+	(total, missing lines) as _tally gives them. Raises
 	_UnsupportedIntervals, or whatever opening or decompressing the file
 	raised, when the per-line loop must be used instead.
 	"""
@@ -2143,7 +2200,7 @@ def _read_intervals(filename, args, chroms, idx, name, threads=1):
 					bar.reset()
 
 			if found is not None:
-				keys, missing = found
+				keys, missing, lines = found
 				n_keys = len(keys)
 			else:
 				missing = []
@@ -2172,6 +2229,8 @@ def _read_intervals(filename, args, chroms, idx, name, threads=1):
 
 					if len(block) == 0:
 						break
+
+				lines = _tally([table])
 
 		keys = keys[:n_keys]
 		keys.sort()
@@ -2204,7 +2263,7 @@ def _read_intervals(filename, args, chroms, idx, name, threads=1):
 		bar.close()
 		raise
 
-	return counts, missing, bar
+	return counts, missing, bar, lines
 
 
 # When a file has a core to itself beyond the one parsing it, a gzipped text
@@ -2382,8 +2441,30 @@ def open_gzip_text(filename, threads):
 	return _gzip_lines(filename, open(filename, "rb"))
 
 def extract_reads(args, chrom_sizes, idx, threads=1):
+	"""The counts of args.filename[idx], as (pos_reads, neg_reads)."""
+
+	return _extract_reads(args, chrom_sizes, idx, threads)[:2]
+
+
+# The fields of a CRAM's records that are decoded, as the SAM_* bits of htslib:
+# the name, flag, chromosome, position and CIGAR. None of them needs the
+# reference genome, as the sequence does, so nothing looks for it or downloads
+# it.
+_CRAM_FIELDS = b'required_fields=0x2f'
+
+# The most threads that decode a CRAM beside the one that runs the loop over
+# its reads, which more do not speed up.
+_CRAM_THREADS = 4
+
+def _extract_reads(args, chrom_sizes, idx, threads=1):
+	"""extract_reads' (pos_reads, neg_reads), and (total, missing): the lines
+	of a BED/tsv file, or the mapped reads of a BAM, SAM or CRAM file, and a
+	dict from each chromosome not in the sizes to the ones on it (see
+	_left_out)."""
+
 	tqdm = _tqdm(args.verbose)
 	missing_chroms = set()
+	lines = None
 	pos_reads = {}
 	neg_reads = pos_reads if args.unstranded else {}
 
@@ -2395,20 +2476,25 @@ def extract_reads(args, chrom_sizes, idx, threads=1):
 	# Extract the file being considered	
 	filename = args.filename[idx]
 	name = filename.split("/")[-1]
-	if filename.endswith((".bam", ".sam")):
-		# pysam has to be told which of the two it is -- "rb" is binary BAM
-		# and "r" is text SAM. Neither needs an index because the loop below
+	if filename.endswith(_ALIGNMENT_EXTENSIONS):
+		# pysam has to be told which it is -- "rb" is binary BAM, "rc" is CRAM
+		# and "r" is text SAM. None needs an index because the loop below
 		# fetches until_eof.
 		import pysam
 
-		mode = "rb" if filename.endswith(".bam") else "r"
-		bam = pysam.AlignmentFile(filename, mode)
+		mode = {"bam": "rb", "cram": "rc", "sam": "r"}[filename.rsplit(".", 1)[1]]
+		options = {}
+		if mode == "rc":
+			options = dict(format_options=[_CRAM_FIELDS], threads=max(1, min(
+				threads - 1, _CRAM_THREADS)))
+		bam = pysam.AlignmentFile(filename, mode, **options)
 
 		if mode == "rb" and not args.mate_pairs:
-			if count_bam_reads(bam, filename, chrom_sizes, pos_reads, neg_reads,
-				args, idx, name, threads):
+			mapped = count_bam_reads(bam, filename, chrom_sizes, pos_reads,
+				neg_reads, args, idx, name, threads)
+			if mapped is not None:
 				bam.close()
-				return pos_reads, neg_reads
+				return pos_reads, neg_reads, mapped
 
 		pending_mates = {}
 
@@ -2418,6 +2504,7 @@ def extract_reads(args, chrom_sizes, idx, threads=1):
 		fragments = args.fragments
 		use_three_prime = args.three_prime
 		coverage = args.coverage
+		n_mapped, missing_reads = 0, collections.defaultdict(int)
 
 		for read in tqdm(bam.fetch(until_eof=True), disable=not args.verbose, position=idx, desc=name):
 			if read.is_unmapped:
@@ -2426,7 +2513,9 @@ def extract_reads(args, chrom_sizes, idx, threads=1):
 			# Check whether the chrom is in the allowable chroms. Otherwise, discard.
 
 			chrom = read.reference_name
+			n_mapped += 1
 			if chrom not in pos_reads:
+				missing_reads[chrom] += 1
 				if chrom not in missing_chroms:
 					missing_chroms.add(chrom)
 					if args.verbose:
@@ -2502,6 +2591,7 @@ def extract_reads(args, chrom_sizes, idx, threads=1):
 					reads[chrom][five_prime if use_three_prime else three_prime] += 1
 
 		bam.close()
+		lines = n_mapped, dict(missing_reads)
 	
 	elif filename[-4:] in ('.tsv', '.bed') or filename[-7:] in ('.tsv.gz', '.bed.gz'):
 		# The fast reader above handles the common case. Anything it does not
@@ -2514,7 +2604,7 @@ def extract_reads(args, chrom_sizes, idx, threads=1):
 			intervals = None
 
 		if intervals is not None:
-			counts, missing, bar = intervals
+			counts, missing, bar, lines = intervals
 			pos_reads.update(counts)
 
 			if args.verbose:
@@ -2523,7 +2613,7 @@ def extract_reads(args, chrom_sizes, idx, threads=1):
 						chrom))
 
 			bar.close()
-			return pos_reads, neg_reads
+			return pos_reads, neg_reads, lines
 
 		# Open the file using the correct opener -- the standard one if the file is
 		# not compressed, otherwise the gzip opener if gzipped.
@@ -2538,54 +2628,62 @@ def extract_reads(args, chrom_sizes, idx, threads=1):
 		# that we want both the start and the end of the entry, which is controlled
 		# using the -f flag, but we do not handle strandedness here.
 
-		for i, line in enumerate(tqdm(f, disable=not args.verbose, position=idx,
-			desc=name)):
-			fields = line.split()
+		# f is a file, or the generator of open_gzip_text's background reader;
+		# either is closed once read, or once a line raises.
+		n_lines, missing_lines = 0, collections.defaultdict(int)
+		with contextlib.closing(f):
+			for i, line in enumerate(tqdm(f, disable=not args.verbose, position=idx,
+				desc=name)):
+				fields = line.split()
 
-			# Blank lines and # comments are skipped, matching the chrom_sizes
-			# reader above. A 10x CellRanger fragments file opens with a #
-			# header, so rejecting it would fail on the most common input.
-			# Testing fields[0] rather than the raw line costs no allocation on
-			# this per-read path and still catches a # behind leading
-			# whitespace; split() never yields an empty field, so [0][0] is safe.
+				# Blank lines and # comments are skipped, matching the chrom_sizes
+				# reader above. A 10x CellRanger fragments file opens with a #
+				# header, so rejecting it would fail on the most common input.
+				# Testing fields[0] rather than the raw line costs no allocation on
+				# this per-read path and still catches a # behind leading
+				# whitespace; split() never yields an empty field, so [0][0] is safe.
 
-			if len(fields) == 0 or fields[0][0] == '#':
-				continue
+				if len(fields) == 0 or fields[0][0] == '#':
+					continue
 
-			if len(fields) < 3:
-				raise ValueError(("{}, line {}: expected at least three columns "
-					"holding a chromosome, a start and an end, got {}.").format(
-						filename, i + 1, repr(line.strip())))
+				if len(fields) < 3:
+					raise ValueError(("{}, line {}: expected at least three columns "
+						"holding a chromosome, a start and an end, got {}.").format(
+							filename, i + 1, repr(line.strip())))
 
-			# Check whether the chrom is in the allowable chroms. Otherwise, discard.
+				# Check whether the chrom is in the allowable chroms. Otherwise, discard.
 
-			chrom, start, end = fields[:3]
-			if chrom not in pos_reads:
-				if chrom not in missing_chroms:
-					missing_chroms.add(chrom)
-					if args.verbose:
-						tqdm.write("{} encountered in input but not in FASTA/chrom sizes.".format(
-							chrom))
+				chrom, start, end = fields[:3]
+				n_lines += 1
+				if chrom not in pos_reads:
+					missing_lines[chrom] += 1
+					if chrom not in missing_chroms:
+						missing_chroms.add(chrom)
+						if args.verbose:
+							tqdm.write("{} encountered in input but not in FASTA/chrom sizes.".format(
+								chrom))
 
-				continue
+					continue
 
-			try:
-				start = int(float(start)) + args.pos_shift
-				end = int(float(end)) + args.neg_shift
-			except ValueError:
-				raise ValueError(("{}, line {}: expected numeric coordinates, "
-					"got {} and {}.").format(filename, i + 1, repr(start),
-						repr(end)))
+				try:
+					start = int(float(start)) + args.pos_shift
+					end = int(float(end)) + args.neg_shift
+				except ValueError:
+					raise ValueError(("{}, line {}: expected numeric coordinates, "
+						"got {} and {}.").format(filename, i + 1, repr(start),
+							repr(end)))
 
-			if args.coverage:
-				_record_span(pos_reads, chrom, start, end)
-				continue
+				if args.coverage:
+					_record_span(pos_reads, chrom, start, end)
+					continue
 
-			pos_reads[chrom][end-1 if args.three_prime else start] += 1
-			if args.fragments:
-				pos_reads[chrom][start if args.three_prime else end-1] += 1
+				pos_reads[chrom][end-1 if args.three_prime else start] += 1
+				if args.fragments:
+					pos_reads[chrom][start if args.three_prime else end-1] += 1
 
-	return pos_reads, neg_reads
+		lines = n_lines, dict(missing_lines)
+
+	return pos_reads, neg_reads, lines
 
 ### Which files are read where.
 
@@ -2594,7 +2692,7 @@ def extract_reads(args, chrom_sizes, idx, threads=1):
 # in this process, each on every core -p gives, rather than each in a process
 # of its own on one core, where the largest file sets the time and each result
 # is pickled back. Files that are read on one thread whatever it is
-# given -- SAM, --mate_pairs or a file that is not local, read by pysam's
+# given -- SAM, CRAM, --mate_pairs or a file that is not local, read by pysam's
 # loop, and a gzipped BED/tsv file that is not BGZF, whose members cannot be
 # found without inflating them -- are read by a pool of processes instead,
 # while this process reads the others on the cores the pool leaves.
@@ -2617,7 +2715,7 @@ def _reads_on_one_thread(filename, args):
 	given. A file that cannot be opened here is left to the reader that would
 	read it, so that the error is the one it gives."""
 
-	if args.mate_pairs or filename.endswith('.sam') or not os.path.isfile(filename):
+	if args.mate_pairs or filename.endswith(('.sam', '.cram')) or not os.path.isfile(filename):
 		return True
 
 	if filename.endswith(('.tsv.gz', '.bed.gz')):
@@ -2651,16 +2749,21 @@ def _plan(args, cores):
 
 def read_files(args, chrom_sizes, cores):
 	"""extract_reads' result for each file in args.filename, read as _plan
-	says."""
+	says, and for each file its lines or mapped reads and those on chromosomes
+	not in the sizes, as _extract_reads gives them (see _left_out)."""
 
 	threaded, pooled, processes, threads = _plan(args, cores)
-	reads = [None] * len(args.filename)
+	results = [None] * len(args.filename)
+
+	def split():
+		return ([result[:2] for result in results],
+			[result[2] for result in results])
 
 	if len(pooled) == 0:
 		for i in threaded:
-			reads[i] = extract_reads(args, chrom_sizes, i, threads)
+			results[i] = _extract_reads(args, chrom_sizes, i, threads)
 
-		return reads
+		return split()
 
 	import multiprocessing
 
@@ -2672,14 +2775,14 @@ def read_files(args, chrom_sizes, cores):
 		kwargs = dict(initializer=tqdm.set_lock, initargs=(tqdm.get_lock(),))
 
 	with multiprocessing.Pool(processes, **kwargs) as pool:
-		pending = pool.starmap_async(extract_reads, [(args, chrom_sizes, i, 1)
+		pending = pool.starmap_async(_extract_reads, [(args, chrom_sizes, i, 1)
 			for i in pooled])
 
 		for i in threaded:
-			reads[i] = extract_reads(args, chrom_sizes, i, threads)
+			results[i] = _extract_reads(args, chrom_sizes, i, threads)
 
 		for i, result in zip(pooled, pending.get()):
-			reads[i] = result
+			results[i] = result
 
 		# The processes then exit as usual, rather than being terminated when
 		# the pool is, so that they release what they hold, such as the
@@ -2688,7 +2791,82 @@ def read_files(args, chrom_sizes, cores):
 		pool.close()
 		pool.join()
 
-	return reads
+	return split()
+
+
+# The lines of a BED/tsv file and the mapped reads of a BAM, SAM or CRAM file on
+# chromosomes the sizes do not name are left out, as bam2bw 0.5.1 leaves them
+# out. Sizes of the other naming, Ensembl's 1 against UCSC's chr1, leave out
+# nearly all of a 10x file but the few on the GenBank contigs both name alike,
+# so what is left out is always reported, and bam2fw refuses a file with
+# nothing kept.
+
+def _other_name(chrom):
+	"""The name UCSC gives a chromosome that Ensembl names `chrom`, or the
+	other way round: chr1 and 1, chrM and MT."""
+
+	if chrom == 'chrM':
+		return 'MT'
+	if chrom == 'MT':
+		return 'chrM'
+	if chrom.startswith('chr'):
+		return chrom[3:]
+
+	return 'chr' + chrom
+
+
+def _left_out(filename, sizes, chrom_sizes, lines):
+	"""What to say of the lines of the BED/tsv file, or the mapped reads of
+	the BAM, SAM or CRAM file, `filename` that are on chromosomes not in the sizes
+	file `sizes`, given `lines` as _extract_reads gives it: (message, refuse),
+	message being None when none was left out, and refuse saying whether every
+	one was. A read mapped to no chromosome is listed under *. The message
+	names the chromosomes left out that are in the sizes under their other
+	name (_other_name)."""
+
+	total, missing = lines
+	missing = {"*" if chrom is None else chrom: count for chrom, count in
+		missing.items()}
+	n = sum(missing.values())
+	if n == 0:
+		return None, False
+
+	names = {chrom for chrom, _ in chrom_sizes}
+	ranked = sorted(missing.items(), key=lambda item: (-item[1], item[0]))
+	renamed = [(chrom, _other_name(chrom)) for chrom, _ in ranked
+		if _other_name(chrom) in names]
+
+	listing = ", ".join("{} ({:,})".format(chrom, count) for chrom, count in
+		ranked[:5])
+	if len(ranked) > 5:
+		listing += " and {:,} more".format(len(ranked) - 5)
+
+	percent = "{:.4g}".format(100 * n / total)
+	if percent == "100" and n < total:
+		percent = ">99.99"
+	elif 100 * n < 0.01 * total:
+		percent = "<0.01"
+	what = "mapped reads" if filename.endswith(_ALIGNMENT_EXTENSIONS) else "lines"
+	message = ("{:,} of the {:,} {} of {} ({}%) are on chromosomes not in "
+		"{}, and were left out: {}.").format(n, total, what, filename, percent,
+		sizes, listing)
+	if len(renamed) > 0:
+		message += (" The sizes name these chromosomes differently ({}{}): give "
+			"sizes that name the chromosomes as the file does.").format(
+			", ".join("{!r} is {!r}".format(chrom, other) for chrom, other in
+			renamed[:3]), ", ..." if len(renamed) > 3 else "")
+
+	return message, n == total
+
+
+def _warn_left_out(args, prog, chrom_sizes, lines):
+	"""Print _left_out's message for each file, given `lines` per file as
+	read_files gives them, as a warning on stderr."""
+
+	for filename, file_lines in zip(args.filename, lines):
+		message, _ = _left_out(filename, args.sizes, chrom_sizes, file_lines)
+		if message is not None:
+			print("{}: warning: {}".format(prog, message), file=sys.stderr)
 
 
 ### Collect the reads into a single object.
@@ -2824,17 +3002,21 @@ def main(argv=None, prog='figwig bam2bw', fast_exit=False):
 	# through read_files.
 	if args.coverage:
 		from ._indexed import _bam2bw_coverage
-		if _bam2bw_coverage(args, chrom_sizes, cores):
+		lines = _bam2bw_coverage(args, chrom_sizes, cores)
+		if lines is not None:
+			_warn_left_out(args, prog, chrom_sizes, lines)
 			if fast_exit:
 				_exit_now(args)
 			return
 
-	reads = read_files(args, chrom_sizes, cores)
+	reads, lines = read_files(args, chrom_sizes, cores)
 
 	# The persistent per-file bars leave the cursor part-way up the screen, so
 	# drop below them before printing anything else.
 	if args.verbose:
 		print("\n" * len(args.filename))
+
+	_warn_left_out(args, prog, chrom_sizes, lines)
 
 	pos_reads, neg_reads = {}, {}
 	for chrom in dict.fromkeys(chrom for chrom, _ in chrom_sizes):

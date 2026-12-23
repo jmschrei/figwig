@@ -8,6 +8,8 @@ the figwig file must read as the bigWigs `figwig bam2bw` writes from that
 file alone, under the same options.
 """
 
+import argparse
+import gzip
 import os
 import sys
 import subprocess
@@ -435,8 +437,8 @@ def test_barcode_column_errors(tmp_path, fragments, bam, sizes):
 			str(table))
 	elsewhere = tmp_path / "elsewhere.tsv"
 	elsewhere.write_text("chrZ\t1\t5\tAAAC-1\n")
-	with pytest.raises(SystemExit, match="no fragment of .* is on a chromosome "
-			"of .*; the file's chromosomes include 'chrZ'"):
+	with pytest.raises(SystemExit, match=r"1 of the 1 lines of .* \(100%\) are "
+			r"on chromosomes not in .*, and were left out: chrZ \(1\)\."):
 		bam2fw(tmp_path, [str(elsewhere)], sizes, "--barcode-column", "4")
 	table.write_text("barcode\nTTTT-1\n")
 	path = bam2fw(tmp_path / "listed", [fragments], sizes, "--barcode-column",
@@ -1888,6 +1890,403 @@ def test_summary_index_is_written_for_cells_too(tmp_path, fragments, sizes,
 	assert used and regions == read_regions(plain, watched)[0]
 
 
+# The lines of a BED/tsv file, and the mapped reads of a BAM, SAM or CRAM file,
+# on chromosomes the sizes do not name are left out, as bam2bw 0.5.1 leaves them
+# out, and every reader counts them so that they are reported on stderr.
+# bam2fw refuses a file with nothing kept; bam2bw, a drop-in for bam2bw 0.5.1,
+# says so and goes on.
+
+# FRAGMENTS with Ensembl's names, and one line on a chromosome that both name
+# alike, as a 10x file and Ensembl's sizes share the GenBank contigs.
+RENAMED = [(chrom[3:],) + tuple(rest) for chrom, *rest in FRAGMENTS]
+SHARED = ("chr3", 0, 10, "AAAC-1", 1)
+
+
+def write_lines(path, entries):
+	path.write_text("".join("\t".join(map(str, fields)) + "\n" for fields in
+		entries))
+	return str(path)
+
+
+def renamed_message(path, sizes, total):
+	return ("8 of the {} lines of {} ({}%) are on chromosomes not in {}, and "
+		"were left out: 1 (4), 2 (3), UN (1). The sizes name these chromosomes "
+		"differently ('1' is 'chr1', '2' is 'chr2'): give sizes that name the "
+		"chromosomes as the file does.").format(total, path, {8: "100",
+		9: "88.89"}[total], sizes)
+
+
+@pytest.mark.parametrize("route", ["stream", "units", "per-line"])
+@pytest.mark.parametrize("cells", [False, True])
+def test_chromosomes_named_the_other_way(tmp_path, sizes, route, cells,
+		monkeypatch, capsys):
+	"""A file with no line kept is refused, and one with a single line kept is
+	converted with a warning."""
+
+	entries = list(RENAMED)
+	if route == "per-line":
+		if cells:
+			pytest.skip("--barcode-column has no per-line loop")
+		# A byte the scanner declines sends the file to the per-line loop.
+		entries[0] = entries[0][:3] + ("AAAC\x7f",) + entries[0][4:]
+	flags = ["-p", "1"]
+	if route == "units":
+		monkeypatch.setattr(figwig.bam2bw, "_IV_UNIT_BYTES", 64)
+		flags = ["-p", "3"]
+	if cells:
+		flags += ["--barcode-column", "4"]
+
+	path = write_lines(tmp_path / "none.tsv", entries)
+	with pytest.raises(SystemExit) as refused:
+		bam2fw(tmp_path, [path], sizes, "-f", "-u", *flags)
+	assert str(refused.value) == "figwig bam2fw: " + renamed_message(path, sizes,
+		8)
+	assert not os.path.exists(tmp_path / "out.fw")
+	capsys.readouterr()
+
+	path = write_lines(tmp_path / "one.tsv", entries + [SHARED])
+	out = bam2fw(tmp_path, [path], sizes, "-f", "-u", *flags)
+	assert FigWigReader(out).stats["sum"].sum() == 2
+	assert capsys.readouterr().err == ("figwig bam2fw: warning: " +
+		renamed_message(path, sizes, 9) + "\n")
+
+
+@pytest.mark.parametrize("route", ["stream", "units", "per-line"])
+@pytest.mark.parametrize("cells", [False, True])
+def test_lines_left_out_are_reported(tmp_path, sizes, route, cells, monkeypatch,
+		capsys):
+	entries = list(FRAGMENTS)
+	if route == "per-line":
+		if cells:
+			pytest.skip("--barcode-column has no per-line loop")
+		entries[0] = ("chr1", "100.0", 150, "AAAC-1", 2)
+	path = write_lines(tmp_path / "contig.tsv", entries)
+	flags = ["-p", "1"]
+	if route == "units":
+		monkeypatch.setattr(figwig.bam2bw, "_IV_UNIT_BYTES", 64)
+		flags = ["-p", "3"]
+	if cells:
+		flags += ["--barcode-column", "4"]
+
+	out = bam2fw(tmp_path, [path], sizes, "-f", "-u", *flags)
+	# 7 fragments kept, but for the end of one past chr2.
+	assert FigWigReader(out).stats["sum"].sum() == 2 * 7 - 1
+	captured = capsys.readouterr()
+	assert captured.err == ("figwig bam2fw: warning: 1 of the 8 lines of {} "
+		"(12.5%) are on chromosomes not in {}, and were left out: chrUN (1).\n"
+		.format(path, sizes))
+	assert "warning" not in captured.out
+
+
+def test_no_line_kept_is_refused(tmp_path, sizes):
+	path = write_lines(tmp_path / "elsewhere.tsv", [("chrZ", 1, 5)])
+	with pytest.raises(SystemExit, match=r"1 of the 1 lines of .* \(100%\) are "
+			r"on chromosomes not in .*, and were left out: chrZ \(1\)\.$"):
+		bam2fw(tmp_path, [path], sizes, "-u")
+
+
+def test_bam2bw_reports_chromosomes_named_the_other_way(tmp_path, sizes,
+		capsys):
+	"""bam2bw writes what bam2bw 0.5.1 writes, and says what it left out."""
+
+	path = write_lines(tmp_path / "renamed.tsv", RENAMED + [SHARED])
+	bigwig, = bam2bw(tmp_path, path, sizes, "-f", "-u")
+	assert BigWigReader(bigwig).read("chr3", [0], 10)[0].tolist() == [1] + \
+		[0] * 8 + [1]
+	err = capsys.readouterr().err
+	assert err == "figwig bam2bw: warning: " + renamed_message(path, sizes, 9) + (
+		"\n")
+
+
+def test_bam2bw_writes_a_file_with_no_line_kept(tmp_path, sizes, capsys):
+	path = write_lines(tmp_path / "renamed.tsv", RENAMED)
+	bigwig, = bam2bw(tmp_path, path, sizes, "-f", "-u")
+	assert os.path.exists(bigwig)
+	assert capsys.readouterr().err == ("figwig bam2bw: warning: " +
+		renamed_message(path, sizes, 8) + "\n")
+
+
+def test_lines_left_out_of_files_read_in_processes(tmp_path, sizes, capsys):
+	"""Gzipped files without BGZF blocks are read in processes of their own, and
+	each is reported with its own count, in the order given."""
+
+	paths = []
+	for k in range(3):
+		path = tmp_path / "part{}.tsv.gz".format(k)
+		lines = [("chr1", 5, 9)] * 4 + [("chrUN", 5, 9)] * k
+		path.write_bytes(gzip.compress("".join("{}\t{}\t{}\n".format(*line) for
+			line in lines).encode()))
+		paths.append(str(path))
+	bam2fw(tmp_path, paths, sizes, "-u", "-p", "4")
+	assert [line.split(" are on ")[0] for line in capsys.readouterr().err
+		.splitlines()] == ["figwig bam2fw: warning: {} of the {} lines of {} ({}%)"
+		.format(k, 4 + k, paths[k], share) for k, share in ((1, 20), (2, 33.33))]
+
+
+def test_left_out_message_order_and_share():
+	"""Chromosomes with equal counts are listed by name, whatever order the
+	threads found them in, and a share is 100% only when no line is kept and
+	never written with an exponent."""
+
+	def say(total, missing):
+		return figwig.bam2bw._left_out("f.bed", "s", [("chr1", 9)], (total,
+			missing))
+
+	message, refuse = say(9, {"c": 1, "a": 1, "b": 3})
+	assert message == ("5 of the 9 lines of f.bed (55.56%) are on chromosomes not "
+		"in s, and were left out: b (3), a (1), c (1).") and not refuse
+	message, refuse = say(10 ** 7, {"a": 10 ** 7 - 1})
+	assert "(>99.99%)" in message and not refuse
+	message, refuse = say(10 ** 7, {"a": 2})
+	assert "(<0.01%)" in message and not refuse
+	message, refuse = say(10 ** 7, {"a": 10 ** 7})
+	assert "(100%)" in message and refuse
+	assert say(9, {}) == say(0, {}) == (None, False)
+
+
+def test_files_without_lines_left_out_say_nothing(tmp_path, sizes, bam, capsys):
+	path = write_lines(tmp_path / "kept.tsv", FRAGMENTS[:-1])
+	bam2fw(tmp_path / "tsv", [path], sizes, "-f", "-u")
+	bam2fw(tmp_path / "cells", [path], sizes, "-f", "--barcode-column", "4")
+	bam2bw(tmp_path / "bw", path, sizes, "-f", "-u")
+	kept = str(write_bam(tmp_path / "kept.bam", BAM_CHROM_SIZES, READS[:-1],
+		unmapped=UNMAPPED))
+	bam2fw(tmp_path / "bam", [kept], sizes)
+	bam2bw(tmp_path / "bw", kept, sizes)
+	assert "warning" not in capsys.readouterr().err
+
+
+# A header with the main chromosomes named the other way and a contig named as
+# the sizes name it, as a 10x BAM has against Ensembl's sizes, and one
+# read on that contig.
+OTHER_NAMES = [("1", 1000), ("2", 500), ("chr3", 200)]
+BAM_READS = [("1", 10 * i, 30, bool(i % 2)) for i in range(20)] + [("2", 10 *
+	i, 30, False) for i in range(5)]
+CONTIG_READ = ("chr3", 50, 30, False)
+
+
+def as_cram(path):
+	"""A copy of the BAM at `path` as a CRAM beside it, whose sequences are
+	stored against a reference that is then deleted."""
+
+	import pysam
+
+	fasta = path[:-4] + ".reference.fa"
+	with pysam.AlignmentFile(path) as source:
+		with open(fasta, "w") as handle:
+			for name, length in zip(source.references, source.lengths):
+				handle.write(">{}\n{}\n".format(name, "C" * length))
+		with pysam.AlignmentFile(path[:-3] + "cram", "wc", template=source,
+				reference_filename=fasta) as target:
+			for read in source:
+				target.write(read)
+	os.remove(fasta)
+	os.remove(fasta + ".fai")
+	return path[:-3] + "cram"
+
+
+@pytest.mark.parametrize("command", ["bam2bw", "bam2fw"])
+@pytest.mark.parametrize("route", ["one thread", "threads", "pysam", "sam",
+	"cram", "mate pairs", "coverage", "indexed"])
+def test_reads_left_out_of_a_bam(tmp_path, sizes, command, route, capsys,
+		monkeypatch):
+	"""Every reader of BAM, SAM and CRAM files counts the mapped reads on
+	chromosomes the sizes do not name, and not the unmapped ones. With one
+	read kept the file is converted with a warning; with none, though the
+	header shares a chromosome, bam2fw refuses it and bam2bw warns."""
+
+	import pysam
+	import figwig._indexed
+
+	flags = {"one thread": ["-p", "1"], "threads": ["-p", "4"], "mate pairs":
+		["-mp"], "coverage": ["-c"], "indexed": ["-c"]}.get(route, [])
+	indexed = []
+	original = figwig._indexed._indexed_coverage
+	monkeypatch.setattr(figwig._indexed, "_indexed_coverage", lambda *args,
+		**kwargs: indexed.append(1) or original(*args, **kwargs))
+	if route == "pysam":
+		monkeypatch.setattr(figwig.bam2bw, "count_bam_reads", lambda *args: None)
+
+	for name, reads, share in (("one", BAM_READS + [CONTIG_READ], "25 of the 26 "
+			"mapped reads of {} (96.15%)"), ("none", BAM_READS, "25 of the 25 mapped "
+			"reads of {} (100%)")):
+		folder = tmp_path / name
+		folder.mkdir()
+		path = sorted_indexed(folder / "reads.bam", OTHER_NAMES, reads,
+			unmapped=[("1", 500, 20), ("chr3", 60, 20)])
+		if route != "indexed":
+			path = str(folder / "unsorted" / "reads.bam")
+		if route == "sam":
+			with pysam.AlignmentFile(path) as source, pysam.AlignmentFile(path[:-3] +
+					"sam", "w", template=source) as target:
+				for read in source:
+					target.write(read)
+			path = path[:-3] + "sam"
+		if route == "cram":
+			path = as_cram(path)
+		message = ("figwig {}: {}{} are on chromosomes not in {}, and were left "
+			"out: 1 (20), 2 (5). The sizes name these chromosomes differently ('1' "
+			"is 'chr1', '2' is 'chr2'): give sizes that name the chromosomes as the "
+			"file does.").format(command, "{}", share.format(path), sizes)
+		capsys.readouterr()
+		if command == "bam2bw":
+			assert os.path.exists(bam2bw(folder, path, sizes, "-u", *flags)[0])
+		elif name == "none":
+			with pytest.raises(SystemExit) as refused:
+				bam2fw(folder, [path], sizes, "-u", *flags)
+			assert str(refused.value) == message.format("")
+			assert not os.path.exists(folder / "out.fw")
+			assert len(indexed) == (route == "indexed")
+			continue
+		else:
+			out = bam2fw(folder, [path], sizes, "-u", *flags)
+			assert FigWigReader(out).stats["sum"].sum() == {"mate pairs": 0,
+				"coverage": 30, "indexed": 30}.get(route, 1)
+		assert capsys.readouterr().err == message.format("warning: ") + "\n"
+	assert bool(indexed) == (route == "indexed")
+
+
+def test_index_of_another_bam_does_not_refuse(tmp_path, sizes, capsys):
+	"""An index whose reads are all on chromosomes the sizes do not name is
+	not enough to refuse a file: its reads are counted from the file."""
+
+	import shutil
+
+	path = sorted_indexed(tmp_path / "reads.bam", OTHER_NAMES, [("chr3", 50, 30,
+		False)] * 3)
+	other = sorted_indexed(tmp_path / "other.bam", OTHER_NAMES, BAM_READS[:3])
+	shutil.copy(other + ".bai", path + ".bai")
+	out = bam2fw(tmp_path, [path], sizes, "-c", "-u")
+	assert FigWigReader(out).stats["sum"].tolist() == [90]
+	assert "warning" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("threads", ["1", "4"])
+def test_reads_left_out_across_batches(tmp_path, sizes, capsys, monkeypatch,
+		threads):
+	"""The counts add up over the batches of blocks a BAM is read in."""
+
+	monkeypatch.setattr(figwig.bam2bw, "_BGZF_BATCH", 1)
+	reads = [("1" if i % 3 else "chr3", i % 150, 40, False) for i in range(6000)]
+	path = str(write_bam(tmp_path / "long.bam", OTHER_NAMES, reads, seed=1))
+	assert os.path.getsize(path) > 1 << 16
+	bam2bw(tmp_path, path, sizes, "-p", threads)
+	assert ("4,000 of the 6,000 mapped reads of {} (66.67%)".format(path) in
+		capsys.readouterr().err)
+
+
+def test_reads_mapped_to_no_chromosome_are_left_out(tmp_path, sizes, capsys,
+		monkeypatch):
+	"""A read flagged as mapped with no reference is counted under SAM's name
+	for none, by the block reader and by the pysam loop."""
+
+	import pysam
+
+	path = str(tmp_path / "none.bam")
+	with pysam.AlignmentFile(path, "wb", header={"HD": {"VN": "1.6"}, "SQ": [
+			{"SN": "chr1", "LN": 1000}]}) as handle:
+		for tid in (0, -1, -1):
+			read = pysam.AlignedSegment()
+			read.query_name, read.query_sequence = "r", "A" * 10
+			read.reference_id, read.reference_start = tid, 5 if tid == 0 else -1
+			read.cigartuples = [(0, 10)]
+			read.flag = 0
+			handle.write(read)
+	errors = []
+	for loop in (False, True):
+		if loop:
+			monkeypatch.setattr(figwig.bam2bw, "count_bam_reads", lambda *args: None)
+		bam2bw(tmp_path, path, sizes)
+		errors.append(capsys.readouterr().err)
+	assert errors[0] == errors[1] == ("figwig bam2bw: warning: 2 of the 3 mapped "
+		"reads of {} (66.67%) are on chromosomes not in {}, and were left out: * "
+		"(2).\n".format(path, sizes))
+
+
+@pytest.mark.parametrize("flags", [[], ["-u", "-f"], ["-3p", "-ps", "4"],
+	["-c"], ["-c", "-r", "-u"], ["-p", "4"]])
+def test_cram_gives_what_its_bam_gives(tmp_path, indexed_bams, sizes, flags,
+		monkeypatch):
+	"""A CRAM is read without the reference its sequences are stored
+	against, which is gone, into the same bigWigs and tracks as its BAM."""
+
+	import shutil
+
+	monkeypatch.setenv("REF_PATH", str(tmp_path / "none"))
+	monkeypatch.setenv("REF_CACHE", str(tmp_path / "none"))
+	bam = str(tmp_path / "reads.bam")
+	shutil.copy(indexed_bams[0], bam)
+	cram = as_cram(bam)
+	decoded = subprocess.run([sys.executable, "-c", "import pysam, sys; "
+		"list(pysam.AlignmentFile(sys.argv[1], 'rc').fetch(until_eof=True))", cram],
+		capture_output=True)
+	assert decoded.returncode != 0
+
+	for ours, theirs in zip(bam2bw(tmp_path, cram, sizes, *flags), bam2bw(
+			tmp_path, bam, sizes, *flags)):
+		assert Path(ours).read_bytes() == Path(theirs).read_bytes()
+	outputs = [bam2fw(tmp_path / kind, [path], sizes, *flags) for kind, path in
+		(("cram", cram), ("bam", bam))]
+	assert Path(outputs[0]).read_bytes() == Path(outputs[1]).read_bytes()
+
+
+def test_cram_mate_pairs_and_several_files(tmp_path, sizes):
+	"""-mp takes a CRAM, and CRAMs beside a BAM are read in processes."""
+
+	import pysam
+
+	bam = str(tmp_path / "pairs.bam")
+	with pysam.AlignmentFile(bam, "wb", header={"HD": {"VN": "1.6"}, "SQ": [
+			{"SN": "chr1", "LN": 1000}]}) as handle:
+		for i in range(20):
+			for first in (True, False):
+				read = pysam.AlignedSegment()
+				read.query_name, read.query_sequence = "p%d" % i, "A" * 20
+				read.reference_id = read.next_reference_id = 0
+				read.reference_start = 10 * i + (0 if first else 100)
+				read.next_reference_start = 10 * i + (100 if first else 0)
+				read.cigartuples = [(0, 20)]
+				read.flag = 99 if first else 147
+				handle.write(read)
+	cram = as_cram(bam)
+	for ours, theirs in zip(bam2bw(tmp_path, cram, sizes, "-mp"), bam2bw(
+			tmp_path, bam, sizes, "-mp")):
+		assert Path(ours).read_bytes() == Path(theirs).read_bytes()
+	pairs = bam2bw(tmp_path, cram, sizes, "-mp", "-u")[0]
+	assert BigWigReader(pairs).read("chr1", [0], 1000).sum() == 20
+
+	other = str(write_bam(tmp_path / "other.bam", BAM_CHROM_SIZES, READS[:-1]))
+	third = as_cram(str(write_bam(tmp_path / "third.bam", BAM_CHROM_SIZES,
+		OTHER_READS)))
+	mixed = FigWigReader(bam2fw(tmp_path / "mixed", [cram, other, third], sizes,
+		"-u", "-p", "3"))
+	assert [track["name"] for track in mixed.tracks] == ["pairs", "other", "third"]
+	assert mixed.stats["sum"].tolist() == [40, 8, 4]
+
+
+def test_cram_header_is_checked_against_the_sizes(tmp_path, capsys):
+	"""A CRAM of another assembly is refused by bam2fw and warned of by the
+	bam2bw command, from its header, as a BAM is."""
+
+	cram = as_cram(str(write_bam(tmp_path / "r.bam", BAM_CHROM_SIZES, READS)))
+	other = tmp_path / "other.sizes"
+	other.write_text("chr1\t1001\nchr2\t500\nchr3\t200\nchrUN\t100\n")
+	with pytest.raises(SystemExit, match="must be on one assembly"):
+		bam2fw(tmp_path, [cram], str(other))
+	main(["bam2bw", cram, "-s", str(other), "-n", str(tmp_path / "o")])
+	assert "must be on one assembly" in capsys.readouterr().err
+
+
+def test_crams_are_shared_among_processes(tmp_path):
+	"""pysam's loop runs on one core, so several CRAMs take a process each."""
+
+	paths = [str(tmp_path / name) for name in ("a.cram", "b.cram", "c.bam")]
+	for path in paths:
+		Path(path).touch()
+	args = argparse.Namespace(filename=paths, mate_pairs=False)
+	assert figwig.bam2bw._plan(args, 4) == ([2], [0, 1], 2, 2)
+
+
 ## Fragments counted a chromosome at a time (`figwig._stream`)
 
 import figwig._stream  # noqa: E402
@@ -1918,6 +2317,15 @@ def stream_rows(seed=0, n=400, order=("chrB", "chrA", "chrC", "chrD")):
 def stream_sizes(tmp_path_factory):
 	path = tmp_path_factory.mktemp("stream") / "stream.chrom.sizes"
 	return str(write_chrom_sizes(path, STREAM_SIZES))
+
+
+@pytest.fixture(autouse=True)
+def temporary_folder(tmp_path_factory, monkeypatch):
+	"""A folder of each test's own for temporary files, so that the tests that
+	check that none is left do not find those of tests running beside them."""
+
+	monkeypatch.setattr(tempfile, "tempdir", str(tmp_path_factory.mktemp(
+		"temporary")))
 
 
 @pytest.fixture
@@ -2427,3 +2835,142 @@ def test_barcode_keys_that_do_not_fit_on_disk_raise(monkeypatch):
 			keys.add(numpy.arange(200, dtype=numpy.int64))
 	finally:
 		resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+
+
+# How a file reaches `count_chromosomes`: read in blocks on one core, in units
+# on threads, as a gzip stream, with its chromosomes read in the order of the
+# sizes, or twice with each chromosome kept in a temporary file.
+LEFT_OUT_ROUTES = ["blocks", "units", "bgzf units", "gzip", "gzip on threads",
+	"bgzf then gzip", "reordered", "reordered bgzf", "spilled"]
+
+
+def write_route(folder, rows, route, monkeypatch):
+	"""The rows as a file that `route` reads, and the flags for it."""
+
+	import pysam
+
+	folder.mkdir()
+	plain = str(write_intervals(folder / "rows.tsv", rows))
+	monkeypatch.setattr(figwig.bam2bw, "_IV_UNIT_BYTES", 500)
+	monkeypatch.setattr(figwig.bam2bw, "_IV_UNIT_BLOCKS", 1)
+	monkeypatch.setattr(figwig.bam2bw, "_INTERVAL_BLOCK", 100)
+	cores = "1" if route in ("blocks", "gzip", "spilled") else "3"
+	path = plain + ".gz"
+	if route in ("blocks", "units", "reordered"):
+		path = plain
+	elif route in ("bgzf units", "reordered bgzf"):
+		pysam.tabix_compress(plain, path)
+	elif route == "bgzf then gzip":
+		text = Path(plain).read_bytes()
+		cut = text.index(b"\n", len(text) // 2) + 1
+		Path(plain).write_bytes(text[:cut])
+		pysam.tabix_compress(plain, path)
+		with open(path, "ab") as handle:
+			handle.write(gzip.compress(text[cut:]))
+	else:
+		Path(path).write_bytes(gzip.compress(Path(plain).read_bytes()))
+	return path, ("-p", cores)
+
+
+@pytest.mark.parametrize("coverage", [False, True])
+@pytest.mark.parametrize("route", LEFT_OUT_ROUTES)
+def test_stream_reports_lines_left_out(tmp_path, stream_sizes, monkeypatch, spy,
+		capsys, route, coverage):
+	"""A file counted a chromosome at a time gives the warning, and the bytes,
+	of the whole-file reader."""
+
+	order = ("chrA", "chrB", "chrD") if route in ("reordered", "reordered bgzf",
+		"spilled") else ("chrB", "chrA", "chrD")
+	rows = stream_rows(12, n=5000 if "bgzf" in route else 400, order=order)
+	kept = len(rows)
+	middle = [row[0] for row in rows].index(order[1])
+	rows[middle:middle] = [("B", 5, 50, "cell", 1)] * 300
+	rows += [("chrZ", 5, 50, "cell", 1)] * 2
+	path, flags = write_route(tmp_path / "in", rows, route, monkeypatch)
+	flags += ("-c", "-u") if coverage else ("-f",)
+
+	streamed = bam2fw(tmp_path / "stream", [path], stream_sizes, *flags)
+	assert spy["calls"] == (2 if route == "spilled" else 1)
+	message = capsys.readouterr().err
+	assert message.startswith("figwig bam2fw: warning: 302 of the {:,} lines of {} "
+		"(".format(kept + 302, path))
+	assert "left out: B (300), chrZ (2). The sizes name these chromosomes " \
+		"differently ('B' is 'chrB')" in message
+	assert message.count("\n") == 1
+
+	whole = whole_file_path(tmp_path, [path], stream_sizes, monkeypatch, *flags)
+	assert capsys.readouterr().err == message
+	assert Path(streamed).read_bytes() == Path(whole).read_bytes()
+
+
+@pytest.mark.parametrize("coverage", [False, True])
+@pytest.mark.parametrize("route", [route for route in LEFT_OUT_ROUTES if route
+	not in ("reordered", "reordered bgzf", "spilled")])
+def test_stream_refuses_a_file_with_no_line_kept(tmp_path, stream_sizes,
+		monkeypatch, spy, route, coverage):
+	"""The file at the output's path is left as it was, and the refusal does
+	not read the file a second time."""
+
+	rows = [(row[0][3:],) + row[1:] for row in stream_rows(13, n=5000 if "bgzf" in
+		route else 400)]
+	path, flags = write_route(tmp_path / "in", rows, route, monkeypatch)
+	monkeypatch.setattr(figwig.bam2bw, "read_files", None)
+	out = tmp_path / "out" / "out.fw"
+	out.parent.mkdir()
+	out.write_bytes(b"before")
+	flags += ("-c", "-u") if coverage else ("-f",)
+	with pytest.raises(SystemExit, match=r"^figwig bam2fw: {0:,} of the {0:,} "
+			r"lines of .* \(100%\) are on chromosomes not in .*'B' is 'chrB'".format(
+			len(rows))):
+		main(["bam2fw", path, "-s", stream_sizes, "-n", str(out)[:-3], "--force",
+			*flags])
+	assert spy["calls"] == 1 and spy["emitted"] == []
+	assert out.read_bytes() == b"before"
+	assert os.listdir(out.parent) == ["out.fw"]
+
+
+@pytest.mark.parametrize("cores", ["1", "3"])
+def test_stream_lines_left_out_of_several_files(tmp_path, stream_sizes, spy,
+		capsys, cores):
+	"""Each file has a warning of its own, and one with no line kept refuses
+	them all once the ones before it are counted."""
+
+	paths = []
+	for k, extra in enumerate((1, 0, 3)):
+		paths.append(str(write_intervals(tmp_path / "f{}.tsv".format(k),
+			stream_rows(k) + [("chrZ", 5, 50, "cell", 1)] * extra)))
+	bam2fw(tmp_path / "all", paths, stream_sizes, "-f", "-p", cores)
+	assert spy["calls"] == 3
+	assert [line.split(" are on ")[0].split(" (")[0] for line in
+		capsys.readouterr().err.splitlines()] == ["figwig bam2fw: warning: {} of "
+		"the {:,} lines of {}".format(n, len(stream_rows()) + n, paths[k]) for k, n
+		in ((0, 1), (2, 3))]
+
+	paths[1] = str(write_intervals(tmp_path / "none.tsv", [("chrZ", 5, 50, "cell",
+		1)]))
+	with pytest.raises(SystemExit, match="1 of the 1 lines of .*none.tsv"):
+		bam2fw(tmp_path / "none", paths, stream_sizes, "-f", "-p", cores)
+	assert os.listdir(tmp_path / "none") == []
+
+
+@pytest.mark.parametrize("route", [route for route in LEFT_OUT_ROUTES if route
+	!= "bgzf then gzip"])
+def test_lines_left_out_with_barcode_keys_on_disk(tmp_path, stream_sizes,
+		monkeypatch, capsys, route):
+	"""--barcode-column gives one warning whether its keys are kept in memory
+	or on disk. It refuses a BGZF file that goes on as plain gzip."""
+
+	import figwig._cells
+
+	rows = stream_rows(14, n=5000 if "bgzf" in route else 400)
+	kept = len(rows)
+	rows[50:50] = [("B", 5, 50, "cell", 1)] * 300
+	path, flags = write_route(tmp_path / "in", rows, route, monkeypatch)
+	outputs = []
+	for held in (1 << 26, 100):
+		monkeypatch.setattr(figwig._cells, "_HELD_KEYS", held)
+		outputs.append(Path(bam2fw(tmp_path / str(held), [path], stream_sizes, "-f",
+			"--barcode-column", "4", *flags)).read_bytes())
+		assert "warning: 300 of the {:,} lines of {} (".format(kept + 300, path) in \
+			capsys.readouterr().err
+	assert outputs[0] == outputs[1]

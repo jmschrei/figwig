@@ -47,15 +47,15 @@ writes nothing; writers stay usable.
 
 | Message | Cause → fix |
 |---|---|
-| `Filenames must end in one of .bam, .sam, .tsv, .tsv.gz, .bed, .bed.gz.` | → rename, `.txt.gz` to `.tsv.gz` |
+| `Filenames must end in one of .bam, .sam, .cram, .tsv, .tsv.gz, .bed, .bed.gz.` | → rename, `.txt.gz` to `.tsv.gz` |
 | `-p/--parallel must be a number of cores, or negative to count back from the number of CPUs, not 0.` | → `-p 8`, or `-p -1` |
-| `--mate_pairs only supports BAM/SAM input files.` | → drop `-mp` on BED/tsv |
+| `--mate_pairs only supports BAM/SAM/CRAM input files.` | → drop `-mp` on BED/tsv |
 | `--coverage does not take --mate_pairs`, `argument -f/--fragments: not allowed with argument -c/--coverage`, `--barcode-column counts each cell's fragment ends; --coverage is not taken with it` | `-c` with a mode that fixes one position per read or pair, or with per-cell counting → one of `-c`, `-f`, `-3p`, `-mp` |
 | the minus-strand bigWig is empty | BED/tsv has no strand → `-u` |
 | `X encountered in input but not in FASTA/chrom sizes.` (with `-v`) | expected for decoys and unplaced contigs; otherwise a naming mismatch or the wrong assembly |
 | `--barcode-column is a column number from 4`, `--barcode-column reads BED/tsv files of fragments, not X` | columns 1-3 are coordinates; a BAM has no barcode column |
 | `the line '...' does not hold a chromosome, a start, an end and a barcode in column N` | too few columns, or a coordinate that is not an integer; there is no per-line fallback in cell mode |
-| `no fragment of X is on a chromosome of SIZES; the file's chromosomes include ...` | `22` against `chr22`, or the wrong assembly |
+| `N of the M lines of X (P%) are on ...`, `N of the M mapped reads of X (P%) are on chromosomes not in SIZES, and were left out: ...` | a warning, or `bam2fw`'s refusal when nothing is kept → expected for a few contigs; for most of the file, `22` against `chr22` (the message says so) or the wrong assembly: give the sizes the file was aligned to |
 | `X is cut short, or is not a gzip file: ...`, `X ends without the empty block that ends a BGZF file, so it was cut short` | a truncated download; cell mode refuses it where bam2bw's own loop raises `EOFError` |
 | `no fragment of X was counted: the file holds none` | an empty file, or only `#` lines |
 | `lists a barcode more than once`, `--cells lists N barcodes, more than the M ...`, `holds more than N barcodes, which is the most a file with M chromosomes can keep apart` | a duplicate row in `--cells`; too many cells for the key layout → give `--cells` the cells to keep, or fewer chromosomes in `-s` |

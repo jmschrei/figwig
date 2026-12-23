@@ -436,7 +436,7 @@ def test_bam_header_is_checked_against_the_sizes(tmp_path, bam, run, sizes):
 	assert process.returncode == 0 and "none of the chromosomes" in \
 		process.stderr
 	process = run(bam, "-s", sizes)
-	assert process.returncode == 0 and "warning" not in process.stderr
+	assert process.returncode == 0 and "assembly" not in process.stderr
 
 
 def test_requires_name(bam, sizes):

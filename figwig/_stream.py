@@ -54,7 +54,9 @@ from .bam2bw import _interval_setup
 from .bam2bw import _iter_blocks
 from .bam2bw import _iter_units
 from .bam2bw import _jit
+from .bam2bw import _left_out
 from .bam2bw import _plan
+from .bam2bw import _tally
 from .bam2bw import _tqdm
 from ._order import plan
 from ._order import units as _reordered_units
@@ -89,6 +91,10 @@ class _NotSorted(Exception):
 
 class _NotInOrder(Exception):
 	"""A chromosome came after one that is later in the sizes."""
+
+
+class _NothingKept(ValueError):
+	"""No line of a file is on a chromosome of the sizes."""
 
 
 def _count_run(keys, i, slot, dense, size):
@@ -273,27 +279,31 @@ def _sorted_entries(keys, base, scale):
 
 
 def _iter_keys(filename, scan, table, mode, args, bar, threads, missing,
-		chroms):
+		tables, chroms):
 	"""The key arrays of a tsv/bed file in file order, as `_read_intervals`
 	scans them: on `threads` threads where the file is BGZF, and on this one
-	otherwise."""
+	otherwise. The name tables scanned with are added to the list `tables`,
+	for their line counts (see bam2bw._tally)."""
 
 	compressed = filename[-4:] not in ('.tsv', '.bed')
 	segments = plan(filename, compressed, chroms)
 	if segments is not None:
 		yield from _iter_units(filename, compressed, scan, table, mode, args, bar,
-			threads, missing, lambda handle: _reordered_units(handle, compressed, segments))
+			threads, missing, tables, lambda handle: _reordered_units(handle,
+			compressed, segments))
 		return
 
 	if threads > 1:
 		units = _iter_units(filename, compressed, scan, table, mode, args, bar,
-			threads, missing)
+			threads, missing, tables)
 		try:
 			first = next(units)
 		except StopIteration:
 			return
 		except _NotBlockGzip:
 			units = None
+			# The file is scanned again from its start.
+			tables.clear()
 
 		if units is not None:
 			yield first
@@ -306,6 +316,7 @@ def _iter_keys(filename, scan, table, mode, args, bar, threads, missing,
 	else:
 		handle = open(filename, "rb")
 
+	tables.append(table)
 	with handle:
 		yield from _iter_blocks(handle, scan, table, mode, args, bar, missing)
 
@@ -315,10 +326,12 @@ def count_chromosomes(filename, args, chroms, sizes, idx, name, threads, emit):
 	does, and call `emit(chrom, dense, parts)` with each chromosome's counts
 	when the file leaves it, as either `dense`, an array of one count per base,
 	or `parts`, a list of arrays of its keys, the other being None; neither is
-	used again. Returns (missing, lost): the names not in `chroms` in the
-	order they were first encountered, and for each chromosome, in the order
-	encountered, the positions outside its size that were counted into a dense
-	array. With --coverage the arrays hold events, and the last is in bases.
+	used again. With --coverage the arrays hold events. Returns (missing, lost,
+	lines): the names not in `chroms` in the order they were first encountered;
+	for each chromosome, in the order encountered, the positions outside its
+	size that were counted into a dense array, or with --coverage the bases;
+	and the lines of the file and those on chromosomes not in `chroms`, as
+	bam2bw._tally gives them.
 
 	Raises _NotSorted when a chromosome comes back, _UnsupportedIntervals
 	when the file needs the per-line loop, and what reading it raises."""
@@ -327,7 +340,7 @@ def count_chromosomes(filename, args, chroms, sizes, idx, name, threads, emit):
 	kernels = _kernels()
 	count, run_end = kernels[6 if args.coverage else 0], kernels[1]
 	sparse = _SPARSE_BASES if threads > 1 else _SPARSE_BASES // 4
-	missing = []
+	missing, tables = [], []
 	lost = {}
 	done = set()
 	bar = _tqdm(args.verbose)(disable=not args.verbose, position=idx, desc=name)
@@ -342,7 +355,7 @@ def count_chromosomes(filename, args, chroms, sizes, idx, name, threads, emit):
 
 	try:
 		for keys in _iter_keys(filename, scan, table, mode, args, bar, threads,
-				missing, chroms):
+				missing, tables, chroms):
 			i = 0
 			while i < len(keys):
 				here = int(keys[i]) >> _IV_KEY_SHIFT
@@ -392,7 +405,7 @@ def count_chromosomes(filename, args, chroms, sizes, idx, name, threads, emit):
 		raise
 
 	bar.close()
-	return list(dict.fromkeys(missing)), lost
+	return list(dict.fromkeys(missing)), lost, _tally(tables)
 
 
 def usable(args, cores):
@@ -509,8 +522,10 @@ def _unspill(directory, k, chrom_index):
 
 def _write_file(args, chrom_sizes, cores, tracks, groups, spill):
 	"""Write the figwig file, with each file's chromosomes kept until it
-	ends when `spill`, and returns (lost, missing); raises _NotInOrder when
-	not `spill` and a file's chromosomes are not in the order of the sizes."""
+	ends when `spill`, and returns (lost, missing, lines), the last two per
+	file; raises _NotInOrder when not `spill` and a file's chromosomes are not
+	in the order of the sizes, and _NothingKept for a file with no line on
+	one of them, with nothing written then."""
 
 	from .figwig import FigWigWriter
 
@@ -520,7 +535,7 @@ def _write_file(args, chrom_sizes, cores, tracks, groups, spill):
 	per_file = len(groups) // len(args.filename)
 	# The whole-file reader's message lists every chromosome with --coverage.
 	lost = dict.fromkeys(chroms, 0) if args.coverage else {}
-	missing = []
+	missing, lines = [], []
 	directory = tempfile.mkdtemp(prefix="figwig-bam2fw-") if spill else None
 
 	# With one core everything is on this thread. With more, a chromosome is
@@ -574,15 +589,21 @@ def _write_file(args, chrom_sizes, cores, tracks, groups, spill):
 						writing.append(back.submit(write, chrom, counts, parts))
 
 				try:
-					file_missing, file_lost = count_chromosomes(filename, args,
-						chroms, sizes, k, filename.split("/")[-1], cores, emit)
+					file_missing, file_lost, file_lines = count_chromosomes(
+						filename, args, chroms, sizes, k, filename.split("/")[-1], cores, emit)
 					wait()
 				finally:
 					# Nothing may still be writing when the writer closes.
 					if writing:
 						writing[0].exception()
 
+				message, refuse = _left_out(filename, args.sizes, chrom_sizes,
+					file_lines)
+				if refuse:
+					raise _NothingKept(message)
+
 				missing.append(file_missing)
+				lines.append(file_lines)
 
 				if spill:
 					for chrom in chroms:
@@ -612,20 +633,23 @@ def _write_file(args, chrom_sizes, cores, tracks, groups, spill):
 		if directory is not None:
 			shutil.rmtree(directory, ignore_errors=True)
 
-	return lost, missing
+	return lost, missing, lines
 
 
 def bam2fw_counts(args, chrom_sizes, cores, tracks, groups):
-	"""`figwig bam2fw` of BED/tsv files through `count_chromosomes`: True
-	once the figwig file is written, and False, with nothing written, when
-	the files are not ones it takes or a file is not grouped by chromosome."""
+	"""`figwig bam2fw` of BED/tsv files through `count_chromosomes`: once
+	the figwig file is written, for each file its lines and those on
+	chromosomes not in the sizes, as bam2bw.read_files gives them, and None,
+	with nothing written, when the files are not ones it takes or a file is
+	not grouped by chromosome. Raises ValueError, with nothing written, for a
+	file with no line on a chromosome of the sizes."""
 
 	if not usable(args, cores):
-		return False
+		return None
 
 	chroms = [chrom for chrom, _ in chrom_sizes]
 	if len(set(chroms)) != len(chroms) or len(chroms) > _MOST_CHROMS:
-		return False
+		return None
 
 	result = None
 	for spill in (False, True):
@@ -639,6 +663,8 @@ def bam2fw_counts(args, chrom_sizes, cores, tracks, groups):
 				print("figwig bam2fw: {} comes after a chromosome that is later in "
 					"the sizes; keeping each chromosome until its file ends.".format(
 					e))
+		except _NothingKept:
+			raise
 		except Exception as e:
 			# Anything this raises that the per-line reader would raise too is
 			# raised again there, with its message.
@@ -646,12 +672,12 @@ def bam2fw_counts(args, chrom_sizes, cores, tracks, groups):
 				print("figwig bam2fw: reading the files chromosome by chromosome "
 					"failed ({}); counting them as a whole instead.".format(
 					type(e).__name__))
-			return False
+			return None
 
 	if result is None:
-		return False
+		return None
 
-	lost, missing = result
+	lost, missing, lines = result
 	if args.verbose:
 		for file_missing in missing:
 			for chrom in file_missing:
@@ -663,4 +689,4 @@ def bam2fw_counts(args, chrom_sizes, cores, tracks, groups):
 			"discarded ({}).".format(sum(lost.values()), ", ".join(
 			"{}: {}".format(chrom, count) for chrom, count in lost.items())))
 
-	return True
+	return lines

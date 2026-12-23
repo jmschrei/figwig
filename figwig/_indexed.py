@@ -378,9 +378,9 @@ def _region_keys(files, chrom, beg, end, stop):
 
 		tid_bucket = numpy.full(len(f.references) + 1, -1, dtype='int64')
 		tid_bucket[tid + 1] = 0
-		missing_seen = numpy.zeros(len(tid_bucket), dtype='uint8')
+		missing_counts = numpy.zeros(len(tid_bucket), dtype='int64')
 		missing_order = numpy.zeros(len(tid_bucket), dtype='int64')
-		state = numpy.zeros(7, dtype='int64')
+		state = numpy.zeros(8, dtype='int64')
 		state[4] = -1
 		run_starts = numpy.zeros(2, dtype='int64')
 		run_buckets = numpy.zeros(2, dtype='int64')
@@ -437,7 +437,7 @@ def _region_keys(files, chrom, beg, end, stop):
 						_BUFFERS.grown, _BUFFERS.keys = keys, grown
 						keys = grown
 					state[0] = n_keys
-					consumed = kernel(buf, len(buf), tid_bucket, missing_seen,
+					consumed = kernel(buf, len(buf), tid_bucket, missing_counts,
 						missing_order, f.options, keys, state, run_starts, run_buckets,
 						finished)
 					if state[3] != 0:
@@ -786,8 +786,8 @@ def _region_runs(files, chrom, size, beg, end, first, last, margin, unstranded):
 def _open_files(filenames, chrom_sizes, args):
 	"""The files as `_File`s, or None when one is not a coordinate-sorted
 	BAM with a .bai at least as new as it, or the options or sizes are ones
-	this reader does not take. With -v, every reference's mapped reads must
-	be in its index, for the messages of the chromosomes not in the sizes."""
+	this reader does not take. Every reference's mapped reads must be in its
+	index, for the messages of the chromosomes not in the sizes."""
 
 	if not args.coverage or args.mate_pairs or args.fragments:
 		return None
@@ -800,8 +800,7 @@ def _open_files(filenames, chrom_sizes, args):
 		files = [_File(filename, chrom_sizes, args) for filename in filenames]
 	except (LookupError, OSError, ValueError):
 		return None
-	if args.verbose and any(mapped is None for f in files for _, _, mapped, _, _
-			in f.index):
+	if any(mapped is None for f in files for _, _, mapped, _, _ in f.index):
 		return None
 	return files
 
@@ -823,6 +822,16 @@ def _report_missing(files, chrom_sizes, args):
 	print("\n" * len(files))
 
 
+def _mapped_and_missing(files, chrom_sizes):
+	"""Each file's mapped reads and those on chromosomes not in the sizes,
+	from its index, as bam2bw._extract_reads counts them."""
+
+	named = set(chrom for chrom, _ in chrom_sizes)
+	return [(sum(mapped for _, _, mapped, _, _ in f.index), {name: mapped for
+		name, (_, _, mapped, _, _) in zip(f.references, f.index) if mapped and
+		name not in named}) for f in files]
+
+
 def _discarded_line(discarded):
 	return ("{} entries fell outside the provided chromosome sizes and were "
 		"discarded ({}).".format(sum(discarded.values()), ", ".join("{}: {}"
@@ -841,9 +850,9 @@ def _shares(cores):
 
 
 def _bam2bw_coverage(args, chrom_sizes, cores):
-	"""`figwig bam2bw -c` through this reader: True once the bigWigs are
-	written, False when the files are not ones it takes or the record
-	kernel sends one to pysam. Each chromosome is written as it is done
+	"""`figwig bam2bw -c` through this reader: `_mapped_and_missing` once the
+	bigWigs are written, None when the files are not ones it takes or the
+	record kernel sends one to pysam. Each chromosome is written as it is done
 	unless -r needs the whole file's reads first. The bigWigs are written
 	beside their names and moved there once complete, so that a run that
 	fails or falls back leaves the paths as they were."""
@@ -857,10 +866,10 @@ def _bam2bw_coverage(args, chrom_sizes, cores):
 			args.filename) or sum(os.path.getsize(name) for name in
 			args.filename) < _MIN_BYTES or sum(_mapped_reads(name) for name in
 			args.filename) < _MIN_MAPPED:
-		return False
+		return None
 	files = _open_files(args.filename, chrom_sizes, args)
 	if files is None:
-		return False
+		return None
 	sizes = dict(chrom_sizes)
 	names = dict(zip(['+', '-'], [args.name + ".bw"] if args.unstranded else
 		[args.name + ".+.bw", args.name + ".-.bw"]))
@@ -905,19 +914,22 @@ def _bam2bw_coverage(args, chrom_sizes, cores):
 			if os.path.exists(partial):
 				os.remove(partial)
 		if isinstance(error, _Fallback):
-			return False
+			return None
 		raise
 	if not args.read_depth:
 		_report_missing(files, chrom_sizes, args)
 		print(_discarded_line(discarded))
-	return True
+	return _mapped_and_missing(files, chrom_sizes)
 
 
 def _bam2fw_coverage(args, chrom_sizes, cores, tracks, groups):
-	"""`figwig bam2fw -c` through this reader, file by file: True once the
-	file is written, False when the files are not ones it takes or the
-	record kernel sends one to pysam, with nothing written then."""
+	"""`figwig bam2fw -c` through this reader, file by file:
+	`_mapped_and_missing` once the file is written, None when the files are
+	not ones it takes, the index of one has no read on a chromosome of the
+	sizes or the record kernel sends one to pysam, with nothing written
+	then."""
 
+	from .bam2bw import _left_out
 	from .bam2fw import _write_coverage
 	from .bam2fw import _write_runs
 	from .figwig import FigWigWriter
@@ -925,10 +937,16 @@ def _bam2fw_coverage(args, chrom_sizes, cores, tracks, groups):
 	if cores < _MIN_CORES or not all(os.path.isfile(name) and
 			os.path.getsize(name) >= _MIN_BYTES and _mapped_reads(name) >=
 			_MIN_FILE_MAPPED for name in args.filename):
-		return False
+		return None
 	files = _open_files(args.filename, chrom_sizes, args)
 	if files is None:
-		return False
+		return None
+	lines = _mapped_and_missing(files, chrom_sizes)
+	# The whole-file reader decides on a refusal, since an index may be of
+	# another BAM.
+	if any(_left_out(name, args.sizes, chrom_sizes, file_lines)[1] for name,
+			file_lines in zip(args.filename, lines)):
+		return None
 	per_file = len(groups) // len(files)
 
 	def writer_for(n_jobs=cores):
@@ -941,7 +959,7 @@ def _bam2fw_coverage(args, chrom_sizes, cores, tracks, groups):
 			results = [_indexed_coverage([f], chrom_sizes, args, cores if cores > 1
 				else 0) for f in files]
 		except _Fallback:
-			return False
+			return None
 		discarded = {chrom: sum(r[1][chrom] for r in results) for chrom, _ in
 			chrom_sizes}
 		_report_missing(files, chrom_sizes, args)
@@ -956,7 +974,7 @@ def _bam2fw_coverage(args, chrom_sizes, cores, tracks, groups):
 						depth))
 				_write_coverage(writer, group, strands, chrom_sizes,
 					args.scale_factor, depth)
-		return True
+		return lines
 
 	# A writer with threads takes each region's depth as one dense window,
 	# whose tiles it encodes on them; one without takes the runs, which cost
@@ -1016,10 +1034,10 @@ def _bam2fw_coverage(args, chrom_sizes, cores, tracks, groups):
 				for chrom in lost:
 					discarded[chrom] += lost[chrom]
 	except _Fallback:
-		return False
+		return None
 	_report_missing(files, chrom_sizes, args)
 	print(_discarded_line(discarded))
-	return True
+	return lines
 
 
 def _indexed_coverage(files, chrom_sizes, args, threads, emit=None,

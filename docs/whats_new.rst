@@ -29,6 +29,17 @@ Writing
 
 	- ``figwig bam2fw`` counts BED/tsv files of fragments whose lines are grouped by chromosome a chromosome at a time, with or without ``-c``, and ``--barcode-column`` keeps a large file's keys in ``TMPDIR``, where it held every fragment until the file ended, about 47 bytes each at the peak at ``-p 8``. On 200 million fragments at ``-p 8``, peak memory is 1.7 GB instead of 9.2 GB and the run takes 5.1 s instead of 7.3 s; with ``-c``, 2.3 GB instead of 9.8 GB in about the same time; with ``--barcode-column``, 4.2 GB instead of 14.7 GB, where memory still grows with the fragments. The file is the same bytes. Without ``--barcode-column``, a ``-s`` of more than 5,000 sequences is read as before, as are other inputs.
 
+Converters and commands
+-----------------------
+
+	- ``figwig bam2bw`` and ``figwig bam2fw`` warn on stderr when lines of a BED/tsv file, or mapped reads of a BAM, SAM or CRAM file, are on chromosomes the sizes do not list, with their number, their share of the file and the chromosomes that have the most of them, and say when the sizes name those the other way (``1`` against ``chr1``, ``MT`` against ``chrM``). Before, only ``-v`` listed their names, and the commands ended as if they had worked. A 10x fragments file of 10.9 million fragments, converted with the sizes of Ensembl's FASTA index (``1`` where the file has ``chr1``), kept the 2,595 fragments on the GenBank contigs both name alike and exited 0 without a word; a BAM was checked only for sharing no chromosome at all with the sizes, which one such contig satisfies. The files written are the same to the byte. Thanks @odessiarose!
+
+	- ``figwig bam2fw`` refuses a file when none of its lines or mapped reads is on a chromosome of the sizes, as it refuses a BAM whose header shares none with them. With ``--barcode-column`` the message replaces ``no fragment of X is on a chromosome of SIZES``. ``figwig bam2bw`` warns and goes on, as bam2bw 0.5.1 would. Thanks @odessiarose!
+
+	- ``figwig bam2bw`` and ``figwig bam2fw`` take CRAM files, with every option they take for a BAM, and write what a BAM of the same reads gives. No reference genome is needed or looked for, since the reads' sequences are not decoded. pysam reads them, so a BAM is faster.
+
+	- The per-line loop that reads BED/tsv files the fast readers decline now closes its file.
+
 Platforms
 ---------
 

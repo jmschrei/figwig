@@ -4,7 +4,7 @@
 """The `figwig bam2fw` command: reads or fragments into one figwig file of
 per-base counts.
 
-It takes what `figwig bam2bw` takes, SAM/BAM files of reads or BED/tsv
+It takes what `figwig bam2bw` takes, SAM/BAM/CRAM files of reads or BED/tsv
 files of fragments and the same options for what to count, and reads them
 the same way. Where `figwig bam2bw` pools every file into one pair of
 bigWigs, this writes each file as its own pair of tracks, `<name>.+` and
@@ -19,6 +19,7 @@ import argparse
 import collections
 import importlib.util
 import os
+import sys
 
 import numpy
 
@@ -35,13 +36,13 @@ _FRAGMENT_EXTENSIONS = ('.tsv', '.tsv.gz', '.bed', '.bed.gz')
 # which FigWigWriter checks; a file's cells are grouped within it by default.
 _CHUNK_VALUES = (1 << 29) - 1
 
-_EXTENSIONS = ('.bam', '.sam', '.tsv.gz', '.tsv', '.bed.gz', '.bed')
+_EXTENSIONS = ('.bam', '.sam', '.cram', '.tsv.gz', '.tsv', '.bed.gz', '.bed')
 
 
 def _parser(prog):
 	from .bam2bw import _input_arguments
 
-	parser = argparse.ArgumentParser(prog=prog, description="Convert SAM/BAM "
+	parser = argparse.ArgumentParser(prog=prog, description="Convert SAM/BAM/CRAM "
 		"files of reads, or BED/tsv files of fragments, into one figwig file of "
 		"per-base counts, with a track per strand of each file.")
 	_input_arguments(parser)
@@ -396,6 +397,7 @@ def _cells_main(args, prog, cores, chrom_sizes):
 	from ._cells import _Held
 	from ._cells import _read_cells
 	from ._cells import _SpilledCounts
+	from .bam2bw import _left_out
 
 	try:
 		_check_cell_arguments(args)
@@ -411,14 +413,16 @@ def _cells_main(args, prog, cores, chrom_sizes):
 	held = _Held()
 	for idx, filename in enumerate(args.filename):
 		try:
-			counts, barcodes, missing, file_dropped, skipped = _read_cells(filename,
-				args, chrom_sizes, field, listed, cores, idx, args.tile, held)
-			if len(barcodes) == 0 and len(missing) > 0:
-				raise ValueError(("no fragment of {} is on a chromosome of {}; the "
-					"file's chromosomes include {}.").format(filename, args.sizes,
-					", ".join(repr(name) for name in missing[:3])))
+			counts, barcodes, missing, file_dropped, skipped, lines = _read_cells(
+				filename, args, chrom_sizes, field, listed, cores, idx, args.tile,
+				held)
+			message, refuse = _left_out(filename, args.sizes, chrom_sizes, lines)
+			if refuse:
+				raise ValueError(message)
 		except (ValueError, TypeError, OSError) as e:
 			raise _exit(prog, e)
+		if message is not None:
+			print("{}: warning: {}".format(prog, message), file=sys.stderr)
 
 		if args.verbose:
 			for chrom in missing:
@@ -486,8 +490,20 @@ def _cells_main(args, prog, cores, chrom_sizes):
 		raise _exit(prog, e)
 
 
+def _refuse_left_out(args, chrom_sizes, lines):
+	"""Raise ValueError for the first file of which nothing is on a chromosome
+	of the sizes, given `lines` per file as bam2bw.read_files gives them."""
+
+	from .bam2bw import _left_out
+
+	for filename, file_lines in zip(args.filename, lines):
+		message, refuse = _left_out(filename, args.sizes, chrom_sizes, file_lines)
+		if refuse:
+			raise ValueError(message)
+
+
 def _check_bam_headers(filenames, chrom_sizes):
-	"""Compare each BAM or SAM file's header with the sizes and return a
+	"""Compare each BAM, SAM or CRAM file's header with the sizes and return a
 	message for each file that disagrees: a chromosome they share must have
 	one length, and a file must share at least one, since the sizes name the
 	assembly the counts are placed on and the file the one its reads were
@@ -501,10 +517,12 @@ def _check_bam_headers(filenames, chrom_sizes):
 	shorter ends; a sizes file of other names dropped every read.
 	"""
 
+	from .bam2bw import _ALIGNMENT_EXTENSIONS
+
 	lengths = dict(chrom_sizes)
 	problems = []
 	for filename in filenames:
-		if not filename.endswith(('.bam', '.sam')):
+		if not filename.endswith(_ALIGNMENT_EXTENSIONS):
 			continue
 		import pysam
 		with pysam.AlignmentFile(filename, check_sq=False) as handle:
@@ -537,6 +555,7 @@ def main(argv=None, prog='figwig bam2fw'):
 	from .bam2bw import _REQUIRED
 	from .bam2bw import _tqdm
 	from .bam2bw import read_chrom_sizes
+	from .bam2bw import _warn_left_out
 	from .bam2bw import read_files
 
 	args = _parser(prog).parse_args(argv)
@@ -578,7 +597,9 @@ def main(argv=None, prog='figwig bam2fw'):
 	if args.coverage:
 		from ._indexed import _bam2fw_coverage
 		try:
-			if _bam2fw_coverage(args, chrom_sizes, cores, tracks, groups):
+			lines = _bam2fw_coverage(args, chrom_sizes, cores, tracks, groups)
+			if lines is not None:
+				_warn_left_out(args, prog, chrom_sizes, lines)
 				return
 		except (ValueError, TypeError, OSError) as e:
 			raise _exit(prog, e)
@@ -587,17 +608,24 @@ def main(argv=None, prog='figwig bam2fw'):
 	# chromosome at a time, in memory that does not grow with the fragments;
 	# any other file goes through read_files.
 	from ._stream import bam2fw_counts
-	if bam2fw_counts(args, chrom_sizes, cores, tracks, groups):
+	try:
+		lines = bam2fw_counts(args, chrom_sizes, cores, tracks, groups)
+	except ValueError as e:
+		raise _exit(prog, e)
+	if lines:
+		_warn_left_out(args, prog, chrom_sizes, lines)
 		return
 
 	# pysam raises for a file that is not a BAM, or is cut short, as the
 	# scanners do for a bad fragments file: a message, not a traceback.
 	try:
-		reads = read_files(args, chrom_sizes, cores)
+		reads, lines = read_files(args, chrom_sizes, cores)
+		_refuse_left_out(args, chrom_sizes, lines)
 	except (ValueError, TypeError, OSError) as e:
 		raise _exit(prog, e)
 	if args.verbose:
 		print("\n" * len(args.filename))
+	_warn_left_out(args, prog, chrom_sizes, lines)
 
 	files, discarded = _trim_counts(reads, chrom_sizes, args.unstranded,
 		args.coverage)

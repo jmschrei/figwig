@@ -8,7 +8,7 @@ figwig reads the per-base values of tens or hundreds of thousands of windows
 in one call, straight into a float32 numpy array, from one bigWig or from
 several at once, and writes bigWigs from the same windows, from intervals, or
 from per-base counts. Its command, :doc:`figwig bam2bw <bam2bw>`, turns
-SAM/BAM files of reads, or BED/tsv files of fragments, into bigWigs of
+SAM/BAM/CRAM files of reads, or BED/tsv files of fragments, into bigWigs of
 per-base counts, and its own :doc:`figwig file <figwig>` holds many tracks
 in one file, read across tracks in one call. The work runs on threads
 that run in parallel, because
