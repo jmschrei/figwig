@@ -17,7 +17,10 @@ file having been sorted.
 """
 
 import collections
+import os
 import sys
+import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy
@@ -38,6 +41,10 @@ _LIMIT = (1 << 32) - 1
 
 class _NotSorted(Exception):
 	"""A position came after its part of the file had been written."""
+
+
+class _Stopped(_NotSorted):
+	"""Another of the files counted beside this one failed."""
 
 
 def _add_keys(keys, i, ring, bits, far, n_far, lo, size, slot, shift, bias,
@@ -285,6 +292,7 @@ class _Window:
 		# thread has nothing else to do.
 		self.front = None
 		self.counting = collections.deque()
+		self.stop = None
 
 	def push(self, keys):
 		"""Count one block of keys, in the order the file gives them. The
@@ -300,6 +308,9 @@ class _Window:
 		self.counting.append(self.front.submit(self._count, keys.copy()))
 
 	def _count(self, keys):
+
+		if self.stop is not None and self.stop.is_set():
+			raise _Stopped(self.chroms[self.slot])
 
 		i = 0
 		while i < len(keys):
@@ -642,57 +653,121 @@ def bam2fw_window(args, chrom_sizes, cores, tracks, groups):
 		return None
 
 	per_file = len(groups) // len(args.filename)
+	n_files = len(args.filename)
+	# Files are counted beside each other, `cores` shared among them, two or
+	# more to a file: on one thread a file is read, counted and written in turn.
+	at_once = min(n_files, max(1, cores // 2))
+	stop = threading.Event()
+
+	def open_writer(path, n_jobs, **kwargs):
+		return FigWigWriter(path, chrom_sizes, genome=args.genome, tile=args.tile,
+			level=args.level, n_jobs=n_jobs, zooms=args.zooms,
+			summary_index=args.summary_index, **kwargs)
+
+	def count_file(writer, k, n_jobs):
+		"""Count file k into its tracks of `writer`; returns its lines, as
+		bam2bw._tally gives them, and the entries discarded."""
+
+		filename = args.filename[k]
+		names = [name for names in groups[k * per_file:(k + 1) * per_file]
+			for name in names]
+		bam = filename.endswith('.bam')
+		shift, bias = (_KEY_SHIFT, _KEY_BIAS) if bam else (_IV_KEY_SHIFT,
+			_IV_KEY_OFFSET)
+		stranded = bam and not args.unstranded
+		writer._copies = False
+		if args.coverage:
+			# A fragments file has no strands: its events go to the first
+			# track.
+			window = _CoverageWindow(writer, names[:2 if stranded else 1],
+				chrom_sizes, shift, bias, stranded, args.scale_factor, n_jobs)
+		else:
+			# Entries come tile by tile and strand by strand, the writer's own
+			# order, unless a tile is under a bitmap word, and finite unless
+			# the scale factor is not.
+			writer._sorted_entries = args.tile >= 64 and bool(
+				numpy.isfinite(args.scale_factor))
+			window = _Window(writer, writer._select(names)[0], chrom_sizes, shift,
+				bias, stranded, args.scale_factor, n_jobs)
+		window.stop = stop
+
+		bar = _tqdm(args.verbose)(disable=not args.verbose, position=k,
+			desc=filename.split('/')[-1])
+		try:
+			count = _count_bam if bam else _count_fragments
+			counted = count(filename, args, chrom_sizes, window, n_jobs, bar)
+			if counted is None:
+				raise _NotSorted(filename)
+			window.finish()
+		except BaseException:
+			# The other files are of no use now.
+			stop.set()
+			raise
+		finally:
+			window.close()
+			bar.close()
+
+		return counted, window.lost
+
+	def count_part(k, path):
+		"""`count_file` into a figwig file of file k's tracks alone."""
+
+		first, last = k * per_file, (k + 1) * per_file
+		part_groups = groups[first:last]
+		wanted = {name for names in part_groups for name in names}
+		part_tracks = [track for track in tracks if (track if isinstance(track,
+			str) else track['name']) in wanted]
+		n_jobs = max(1, cores // at_once)
+		with open_writer(path, n_jobs, tracks=part_tracks,
+				groups=part_groups) as writer:
+			return count_file(writer, k, n_jobs)
+
 	# With --coverage the message lists every chromosome, as the other readers
 	# give it.
 	lines, lost = [], dict.fromkeys(chroms, 0) if args.coverage else {}
+
+	def tally(results):
+		"""Gather the files' lines and discarded entries, before the output is
+		complete, so that a refused file leaves none."""
+
+		for filename, (counted, file_lost) in zip(args.filename, results):
+			message, refuse = _left_out(filename, args.sizes, chrom_sizes, counted)
+			if refuse:
+				raise ValueError(message)
+			lines.append(counted)
+			for chrom in chroms:
+				n = file_lost.get(chrom, 0)
+				if n != 0:
+					lost[chrom] = lost.get(chrom, 0) + n
+
 	try:
-		with FigWigWriter(args.name + '.fw', chrom_sizes, tracks,
-				genome=args.genome, tile=args.tile, groups=groups, level=args.level,
-				n_jobs=cores, zooms=args.zooms,
-				summary_index=args.summary_index) as writer:
-			writer._copies = False
-			for k, filename in enumerate(args.filename):
-				names = [name for names in groups[k * per_file:(k + 1) * per_file]
-					for name in names]
-				bam = filename.endswith('.bam')
-				shift, bias = (_KEY_SHIFT, _KEY_BIAS) if bam else (_IV_KEY_SHIFT,
-					_IV_KEY_OFFSET)
-				stranded = bam and not args.unstranded
-				if args.coverage:
-					# A fragments file has no strands: its events go to the
-					# first track.
-					window = _CoverageWindow(writer, names[:2 if stranded else 1],
-						chrom_sizes, shift, bias, stranded, args.scale_factor, cores)
-				else:
-					# Entries come tile by tile and strand by strand, the
-					# writer's own order, unless a tile is under a bitmap word,
-					# and finite unless the scale factor is not.
-					writer._sorted_entries = args.tile >= 64 and bool(
-						numpy.isfinite(args.scale_factor))
-					window = _Window(writer, writer._select(names)[0], chrom_sizes,
-						shift, bias, stranded, args.scale_factor, cores)
+		if n_files == 1:
+			with open_writer(args.name + '.fw', cores, tracks=tracks,
+					groups=groups) as writer:
+				tally([count_file(writer, 0, cores)])
+		else:
+			# Each file is written on its own, then copied into the output in
+			# the files' order, so the bytes do not depend on which ends first.
+			with tempfile.TemporaryDirectory(prefix='.figwig-parts-',
+					dir=os.path.dirname(os.path.abspath(args.name))) as folder:
+				parts = [os.path.join(folder, '{}.fw'.format(k)) for k in
+					range(n_files)]
+				# The largest first, so that no core waits on one at the end.
+				order = sorted(range(n_files), key=lambda k: -os.path.getsize(
+					args.filename[k]))
+				with ThreadPoolExecutor(at_once) as pool:
+					pending = {k: pool.submit(count_part, k, parts[k]) for k in order}
+				failed = [e for e in (pending[k].exception() for k in range(n_files))
+					if e is not None]
+				if failed:
+					# A file stopped for another's sake is not why.
+					raise next((e for e in failed if not isinstance(e, _Stopped)),
+						failed[0])
+				tally([pending[k].result() for k in range(n_files)])
+				with open_writer(args.name + '.fw', cores, tracks=None) as writer:
+					for part in parts:
+						writer.add_file(part)
 
-				bar = _tqdm(args.verbose)(disable=not args.verbose, position=k,
-					desc=filename.split('/')[-1])
-				try:
-					count = _count_bam if bam else _count_fragments
-					counted = count(filename, args, chrom_sizes, window, cores, bar)
-					if counted is None:
-						raise _NotSorted(filename)
-					window.finish()
-				finally:
-					window.close()
-					bar.close()
-
-				message, refuse = _left_out(filename, args.sizes, chrom_sizes,
-					counted)
-				if refuse:
-					raise ValueError(message)
-				lines.append(counted)
-				for chrom in chroms:
-					n = window.lost.get(chrom, 0)
-					if n != 0:
-						lost[chrom] = lost.get(chrom, 0) + n
 	except Exception as e:
 		# Whatever this raises that the other readers would raise too is raised
 		# again by them, with their message.

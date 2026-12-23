@@ -3093,3 +3093,41 @@ def test_sliding_window_matches_the_whole_file_reader(tmp_path, stream_sizes,
 
 	if sorted_reads:
 		assert used == [True] * 5
+
+
+@pytest.mark.parametrize("flags", [(), ("-c",)])
+def test_files_counted_beside_each_other_give_the_same_bytes(tmp_path,
+		stream_sizes, monkeypatch, flags):
+	"""Several files give the same figwig file at every -p, the values of the
+	whole-file reader, and no temporary folder is left behind."""
+
+	paths = [str(write_bam(tmp_path / "r{}.bam".format(seed), STREAM_SIZES,
+		window_reads(numpy.random.default_rng(seed), True))) for seed in range(4)]
+
+	used = []
+	original = figwig._window.bam2fw_window
+
+	def spy_window(*args):
+		lines = original(*args)
+		used.append(lines is not None)
+		return lines
+
+	written = []
+	for cores in ("1", "4", "8"):
+		monkeypatch.setattr(figwig._window, "bam2fw_window", spy_window)
+		out = bam2fw(tmp_path / "p{}".format(cores), paths, stream_sizes, *flags,
+			"-t", "64", "-p", cores)
+		written.append(out)
+	monkeypatch.setattr(figwig._window, "bam2fw_window", original)
+
+	assert used == [True] * 3
+	assert not list(tmp_path.rglob(".figwig-parts-*"))
+	contents = []
+	for path in written:
+		with open(path, "rb") as handle:
+			contents.append(handle.read())
+	first, *rest = contents
+	assert all(other == first for other in rest)
+	whole = whole_file_path(tmp_path / "whole", paths, stream_sizes, monkeypatch,
+		*flags, "-t", "64", "-p", "4")
+	assert_same_values(written[-1], whole)
