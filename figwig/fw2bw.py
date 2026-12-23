@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy
 
+from .bam2bw import _cores
 from ._tables import _exit
 from ._tables import _refuse_existing
 from ._tables import _write_table
@@ -53,11 +54,12 @@ def _parser(prog):
 		"left out of the bigWigs: 0, or nan for a figwig file written with "
 		"bw2fw --missing nan, whose zeros are then written. Default is the "
 		"file's missing attribute, which bw2fw records, and otherwise 0.")
-	parser.add_argument('-f', '--force', action='store_true', help="Write "
+	parser.add_argument('--force', action='store_true', help="Write "
 		"over bigWigs that exist in the output directory; without it an "
 		"existing one is refused.")
 	parser.add_argument('-p', '--parallel', default=1, type=int, help="The "
-		"number of threads to read and compress on. Default is 1.")
+		"number of threads to read and compress on, or a negative number to "
+		"count back from the number of CPUs: -1 is all of them. Default is 1.")
 	parser.add_argument('-v', '--verbose', action='store_true')
 	return parser
 
@@ -128,8 +130,8 @@ def _convert(path, directory, ids, zooms=0, level=6, n_jobs=1, verbose=False,
 		+ '.tsv')
 	if not force:
 		for i in ids.tolist():
-			_refuse_existing(os.path.join(directory, names[i]), '-f')
-		_refuse_existing(table, '-f')
+			_refuse_existing(os.path.join(directory, names[i]), '--force')
+		_refuse_existing(table, '--force')
 
 	by_group = {}
 	for i in ids.tolist():
@@ -264,7 +266,7 @@ def main(argv=None, prog='figwig fw2bw'):
 		reader = FigWigReader(args.figwig)
 		ids = _selected_tracks(reader, args.tracks, args.select)
 		_convert(args.figwig, args.output, ids, zooms=args.zooms, level=args.level,
-			n_jobs=args.parallel, verbose=args.verbose, missing=args.missing,
+			n_jobs=_cores(args.parallel), verbose=args.verbose, missing=args.missing,
 			force=args.force)
 	except (ValueError, TypeError, OSError) as e:
 		raise _exit(prog, e)

@@ -97,7 +97,7 @@ def test_merge_checks_the_genomes(tmp_path, parts):
 	unnamed = str(tmp_path / 'unnamed.fw')
 	write_figwig(unnamed, CHROM_SIZES, ['u'], 'chr1', [0], numpy.ones((1, 1,
 		10)), tile=FigWigReader(first).tile)
-	main(['merge', '-o', out, '-f', unnamed, first])
+	main(['merge', '-o', out, '--force', unnamed, first])
 	assert FigWigReader(out).genome == 'hg38'
 
 
@@ -109,10 +109,10 @@ def test_existing_output_is_refused_without_force(tmp_path):
 		tile=64)
 	out = str(tmp_path / 'out.fw')
 	main(['merge', '-o', out, a, b])
-	with pytest.raises(SystemExit, match="exists; -f writes over it"):
+	with pytest.raises(SystemExit, match="exists; --force writes over it"):
 		main(['merge', '-o', out, a])
 	assert len(FigWigReader(out).tracks) == 6
-	main(['merge', '-o', out, '-f', a])
+	main(['merge', '-o', out, '--force', a])
 	assert len(FigWigReader(out).tracks) == 5
 
 	other = str(tmp_path / 'l.fw')

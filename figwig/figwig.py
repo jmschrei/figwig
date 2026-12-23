@@ -5215,7 +5215,7 @@ class FigWigReader:
 		return blocks
 
 	def read(self, chroms: str | list[str] | numpy.ndarray, starts: list[int] |
-		numpy.ndarray, width: int, tracks: str | int | list | None = None,
+		numpy.ndarray, width: int, *, tracks: str | int | list | None = None,
 		out: numpy.ndarray | None = None, dtype=None, n_jobs: int = 8,
 		sparse: bool | str = False, labels: list | numpy.ndarray | None = None,
 		bins: int | None = None, nan: str = 'propagate', device: str | int |
@@ -7825,7 +7825,7 @@ def is_figwig(path: str | os.PathLike) -> bool:
 
 def read_figwig(figwig: str | os.PathLike | FigWigReader, chroms: str |
 	list[str] | numpy.ndarray, starts: list[int] | numpy.ndarray, width: int,
-	tracks: str | int | list | None = None, out: numpy.ndarray | None = None,
+	*, tracks: str | int | list | None = None, out: numpy.ndarray | None = None,
 	dtype=None, n_jobs: int = 8, sparse: bool | str = False, labels: list |
 	numpy.ndarray | None = None, bins: int | None = None, nan: str =
 	'propagate', device: str | int | None = None, channels: str | None = None,

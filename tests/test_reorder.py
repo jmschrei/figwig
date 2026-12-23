@@ -91,9 +91,9 @@ def test_layout_is_kept_and_a_file_can_be_written_over_itself(tmp_path, fw):
 def test_existing_output_is_refused_without_force(tmp_path, fw):
 	out = str(tmp_path / 'o.fw')
 	main(['reorder', fw, out, '--order', 'tracks'])
-	with pytest.raises(SystemExit, match="exists; -f writes over it"):
+	with pytest.raises(SystemExit, match="exists; --force writes over it"):
 		main(['reorder', fw, out, '--order', 'positions'])
-	main(['reorder', fw, out, '--order', 'positions', '-f'])
+	main(['reorder', fw, out, '--order', 'positions', '--force'])
 	assert FigWigReader(out).order == 'positions'
 
 

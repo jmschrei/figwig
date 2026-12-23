@@ -120,7 +120,8 @@ covered by an interval                      the interval's value
 covered by no interval                      ``missing``, 0.0 unless given
 covered by an interval whose value is NaN   ``missing``, or NaN with ``keep_nan=True``
 past the end of its chromosome              ``oob``, NaN unless given
-on a chromosome the file does not have      ``missing``, with a warning
+on a chromosome the file does not have      raises, or ``missing`` with
+                                            ``absent='zero'``
 ==========================================  ===================================
 
 The first four rows are what pybigtools' ``values(chrom, start, end,
@@ -147,28 +148,22 @@ of its chromosome or is on a chromosome the file does not have.
 Chromosomes the file does not have
 ----------------------------------
 
-A window on a chromosome that the file does not have is ``missing``
-throughout, and one warning per read names the chromosomes:
+A window on a chromosome that the file does not have raises a ``ValueError``
+that names the chromosomes and some of the file's own. With ``absent="zero"``
+it is ``missing`` throughout instead:
 
 .. code-block:: python
 
     from figwig import BigWigReader
 
     bw = BigWigReader("ENCFF830RWF.bigWig")
-    y = bw.read(["1", "2"], [1_000_000, 300_000], width=1000)
-
-.. code-block:: text
-
-    UserWarning: 2 windows are on chromosomes not in ENCFF830RWF.bigWig, and are
-    0.0 throughout: '1', '2'. Its chromosomes include 'chr1', 'chr10', 'chr11'.
+    y = bw.read(["1", "2"], [1_000_000, 300_000], width=1000, absent="zero")
 
 Many writers leave out chromosomes without data (figwig's keeps every one of
 its ``chrom_sizes``), so a sample without reads on chrY, say, has no chrY in
-its file, and that is not an error. A different naming scheme (``1`` against
-``chr1``) looks the same, which is why the warning lists some of the file's
-own names. ``set(chroms) - set(bw.chrom_sizes)``
-finds the names before reading. Under pytest's ``filterwarnings = error``,
-the warning is an exception.
+its file, and ``absent="zero"`` is what reads it. A different naming scheme
+(``1`` against ``chr1``) looks the same, which is why the default raises.
+``set(chroms) - set(bw.chrom_sizes)`` finds the names before reading.
 
 Reading into another dtype
 --------------------------
@@ -334,7 +329,7 @@ Falling back to another reader
 
     def read(path, chroms, starts, width):
         try:
-            return BigWigReader(path).read(chroms, starts, width)
+            return BigWigReader(path).read(chroms, starts, width, absent="zero")
         except ValueError:
             bw = pybigtools.open(path)
             return numpy.array([bw.values(chrom, start, start + width) for chrom,

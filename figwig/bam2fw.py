@@ -55,8 +55,8 @@ def _parser(prog):
 	parser.add_argument('-m', '--metadata', default=None, help="A tab- or "
 		"comma-separated table with a header and one row per input file, "
 		"matched on its first column by the path given here or its base name. "
-		"A 'name' column names the file's tracks, and every other column is an "
-		"attribute of them.")
+		"A 'name' column names the file's tracks, a 'dtype' column sets their "
+		"dtype over --dtype, and every other column is an attribute of them.")
 	parser.add_argument('-g', '--genome', default=None, help="The reference "
 		"genome, as a name or a URL, recorded in the file.")
 	parser.add_argument('--barcode-column', default=None, type=int, help="The "
@@ -124,12 +124,15 @@ def _tracks_for_files(filenames, metadata, unstranded, dtype=None,
 	tracks, groups = [], []
 	for filename, row in zip(filenames, rows):
 		name = _base_name(filename)
+		file_dtype = dtype
 		attributes = {}
 		if row is not None:
 			first = list(row)[0]
 			for column, value in row.items():
 				if column == 'name' and len(value) > 0:
 					name = value
+				elif column == 'dtype' and len(value) > 0:
+					file_dtype = value
 				elif column not in ('name', 'dtype', first):
 					attributes[column] = value
 
@@ -142,7 +145,7 @@ def _tracks_for_files(filenames, metadata, unstranded, dtype=None,
 
 		group = []
 		for track_name, strand in zip(names, strands):
-			track = {'name': track_name, 'dtype': dtype}
+			track = {'name': track_name, 'dtype': file_dtype}
 			if strand is not None:
 				track['strand'] = strand
 			track.update(attributes)

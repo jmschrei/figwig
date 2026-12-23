@@ -154,9 +154,9 @@ def test_command_line(tmp_path, fw):
 	assert 'group 0: ' in result.stderr and 'chrM' not in result.stderr
 	assert len(os.listdir(tmp_path / 'cli')) == 6
 	again = ['fw2bw', fw, '-o', str(tmp_path / 'cli')]
-	with pytest.raises(SystemExit, match="exists; -f writes over it"):
+	with pytest.raises(SystemExit, match="exists; --force writes over it"):
 		main(again)
-	main(again + ['-f'])
+	main(again + ['--force'])
 
 
 def test_failed_conversion_leaves_no_bigwig(tmp_path, fw, monkeypatch):

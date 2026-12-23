@@ -1,6 +1,6 @@
 # Reading bigWigs
 
-`BigWigReader(path).read(chroms, starts, width, out=None, n_jobs=8, missing=0.0, keep_nan=False, *, oob=nan, engine='auto', dtype=None, cast='raise', return_counts=False)`
+`BigWigReader(path).read(chroms, starts, width, *, out=None, n_jobs=8, missing=0.0, keep_nan=False, oob=nan, engine='auto', dtype=None, cast='raise', return_counts=False, device=None, absent='raise')`
 and `read_bigwig(bigwigs, chroms, starts, width, ...)`, where `bigwigs` is
 one path or reader (result `(n, width)`) or a list, even of one (result
 `(n, len(bigwigs), width)`, channel `i` from `bigwigs[i]`). float32 unless
@@ -45,7 +45,7 @@ print(y.shape)
 | covered by no interval | `missing`, 0.0 unless given |
 | covered by an interval whose value is NaN | `missing`, or NaN with `keep_nan=True` |
 | past the end of its chromosome | `oob`, NaN unless given, whatever `missing` is |
-| on a chromosome the file does not have | `missing`, with one `UserWarning` per read |
+| on a chromosome the file does not have | raises; `missing` with `absent='zero'` |
 
 Defaults match pybigtools' `values()`; `missing=numpy.nan` matches pyBigWig's.
 Pass NaN when a measured 0 must be told from no data. `oob=0.0` fills the
@@ -74,14 +74,12 @@ The rules are those of a figwig file read:
 ## Chromosome names
 
 Many writers leave out chromosomes without data (figwig's keeps every one
-of `chrom_sizes`), so a window on one is `missing` throughout, with a
-warning naming the chromosomes and some of the file's own. The same
-warning is what `1` against `chr1` looks like: check
-`set(chroms) - set(reader.chrom_sizes)` before reading, and map names in the
-call (`numpy.char.add("chr", chroms)`) rather than renaming your tables.
+of `chrom_sizes`), so a window on one raises, naming the chromosomes and some
+of the file's own; `absent="zero"` reads it as `missing`. `1` against `chr1`
+raises the same way: map names in the call
+(`numpy.char.add("chr", chroms)`) rather than renaming your tables.
 `reader.chrom_sizes` is in the file's order, which is name order (`chr1`,
-`chr10`, `chr11`, …) in ENCODE and UCSC files. Under pytest's
-`filterwarnings = error` the warning is an exception.
+`chr10`, `chr11`, …) in ENCODE and UCSC files.
 
 ## Reuse the reader
 
@@ -156,7 +154,7 @@ from figwig import BigWigReader
 
 def read(path, chroms, starts, width):
 	try:
-		return BigWigReader(path).read(chroms, starts, width)
+		return BigWigReader(path).read(chroms, starts, width, absent="zero")
 	except ValueError:
 		bw = pybigtools.open(path)
 		return numpy.array([bw.values(chrom, start, start + width) for chrom,

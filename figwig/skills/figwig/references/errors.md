@@ -8,6 +8,7 @@ partway, as on a full disk, closes it and saves nothing.
 
 | Message | Cause → fix |
 |---|---|
+| `unrecognized arguments: -f` (`bw2fw`, `fw2bw`, `merge`, `reorder`) | since 0.4.0 `-f` means only `--fragments` → `--force` |
 | numba `TypingError: … Invalid use of type(CPUDispatcher(<function …>)) with parameters …`, `TypeError: can't unbox array from PyObject into native value` | processes that compiled at the same time into one numba cache saved one kernel version over another → delete the cache's `.nbi`/`.nbc` files (`figwig/__pycache__`, or `NUMBA_CACHE_DIR`), then warm up in one process before starting workers (`references/threads-and-memory.md`) |
 
 ## Reading bigWigs
@@ -24,7 +25,8 @@ partway, as on a full disk, closes it and saves nothing.
 | `out must be a writeable, C-contiguous float32 array of shape (n, width).` | a list of files needs `(n, len(files), width)` |
 | `FileNotFoundError` on an `https://` path | → download first |
 | `has been replaced or rewritten since this reader opened it` | the file at the path changed → open the reader again |
-| `UserWarning: N windows are on chromosomes not in X, and are 0.0 throughout: …` | no data there, or `1` against `chr1` → `set(chroms) - set(reader.chrom_sizes)` |
+| `N windows are on chromosomes not in X: …` | no data there → `absent='zero'`; `1` against `chr1` → rename in the call |
+| `takes 4 positional arguments but N were given` (`BigWigReader.read`, `FigWigReader.read`, `read_bigwig`, `read_figwig`) | since 0.4.0 everything after `width` is keyword-only → `tracks=`, `out=`, `n_jobs=` |
 
 ## Writing bigWigs
 
@@ -101,5 +103,5 @@ partway, as on a full disk, closes it and saves nothing.
 | `has been replaced or rewritten since this reader opened it`, `has been truncated` | a conversion or a closed append changed the file → open the reader again |
 | `it is version ... of the format, and this figwig reads version 1`, `needs a feature this figwig does not know (bits ...)`, `its flags hold a bit this figwig does not know` | a newer figwig wrote it → upgrade |
 | `... does not match its checksum` (tables, index, header, or a chunk with `verify=True`), `cannot be read as a figwig file`, `a chunk of ... cannot be read`, `is not a regular file` | damaged, truncated, crafted, or not a file; always `ValueError` |
-| `exists; --append adds tracks to it, and -f writes over it`, `exists; -f writes over it`, `exists; --force writes over it` | a command onto an existing output |
+| `exists; --append adds tracks to it, and --force writes over it`, `exists; --force writes over it` | a command onto an existing output |
 | `... has no row for ... in its first column ... The table has one column; a table is tab-separated, or comma-separated with a .csv extension.` | a space-separated metadata table |

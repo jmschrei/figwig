@@ -121,8 +121,9 @@ def test_bigwig_without_data_reads_as_missing(tmp_path):
 	assert y.shape == (2, 20) and (y[0] == 7).all() and (y[1, :10] == 7).all()
 	assert numpy.isnan(y[1, 10:]).all()
 	assert (read_bigwig([path, path], 'chr1', [5], 3) == 0).all()
-	with pytest.warns(UserWarning, match='chromosomes not in'):
-		assert (reader.read('absent', [0], 4, missing=1) == 1).all()
+	assert (reader.read('absent', [0], 4, missing=1, absent='zero') == 1).all()
+	with pytest.raises(ValueError, match='chromosomes not in'):
+		reader.read('absent', [0], 4)
 
 
 def test_past_chromosome_end_is_nan(dense_bw):
@@ -153,8 +154,7 @@ def test_past_chromosome_end_is_oob(dense_bw, oob):
 	assert_identical(Z[0, 0], Y[0])
 	assert_identical(Z[0, 1], Y[0])
 
-	with pytest.warns(UserWarning, match='chromosomes not in'):
-		W = read_bigwig(path, 'absent', [0], 4, missing=1, oob=oob)
+	W = read_bigwig(path, 'absent', [0], 4, missing=1, oob=oob, absent='zero')
 	assert (W == 1).all()
 
 	with pytest.raises(TypeError, match='oob must be a number'):
@@ -396,28 +396,30 @@ def test_absent_chromosome_is_missing(dense_bw, missing):
 
 	path, _ = dense_bw
 	bw = BigWigReader(path)
-	with pytest.warns(UserWarning, match=r'^3 windows are on chromosomes not in '
-			r".*, and are (0\.0|nan) throughout: 'chr7', 'chrZ'\. Its chromosomes "
-			r"include 'chr1', 'chr2', 'chrM'\.$") as record:
-		X = bw.read(['chr1', 'chrZ', 'chr7', 'chrZ', 'chr2'], [0, 0, 5, 2**31,
-			100], 10, missing=missing)
+	with pytest.raises(ValueError, match=r'^3 windows are on chromosomes not in '
+			r".*: 'chr7', 'chrZ'\. Its chromosomes include 'chr1', 'chr2', 'chrM'\. "
+			r"Pass absent='zero'"):
+		bw.read(['chr1', 'chrZ', 'chr7', 'chrZ', 'chr2'], [0, 0, 5, 2**31, 100],
+			10, missing=missing)
 
-	assert len(record) == 1 and record[0].filename == __file__
+	X = bw.read(['chr1', 'chrZ', 'chr7', 'chrZ', 'chr2'], [0, 0, 5, 2**31, 100],
+		10, missing=missing, absent='zero')
 	assert_identical(X[[0, 4]], bw.read(['chr1', 'chr2'], [0, 100], 10,
 		missing=missing))
 	assert_identical(X[1:4], numpy.full((3, 10), missing, dtype=numpy.float32))
 
 
 def test_absent_chromosome_names(dense_bw):
-	"""Another naming scheme (1 against chr1) leaves every window missing; the
-	warning shows the file's own names, and lists at most ten absent."""
+	"""Another naming scheme (1 against chr1) leaves every window out; the
+	message shows the file's own names, and lists at most ten absent."""
 
 	names = [str(i) for i in range(1, 13)]
-	with pytest.warns(UserWarning, match=r"^12 windows .*: '1', '10', '11', "
+	with pytest.raises(ValueError, match=r"^12 windows .*: '1', '10', '11', "
 			r"'12', '2', '3', '4', '5', '6', '7', and 2 more\. Its chromosomes "
 			r"include 'chr1', 'chr2'"):
-		X = BigWigReader(dense_bw[0]).read(names, [0] * 12, 5)
+		BigWigReader(dense_bw[0]).read(names, [0] * 12, 5)
 
+	X = BigWigReader(dense_bw[0]).read(names, [0] * 12, 5, absent='zero')
 	assert (X == 0).all()
 
 
@@ -425,16 +427,21 @@ def test_absent_chromosome_names_are_quoted(dense_bw):
 	"""An empty or padded name, as from slicing a string or reading a BED
 	file with stray spaces, showed as nothing or as the name it resembles."""
 
-	with pytest.warns(UserWarning, match=r"throughout: '', 'chr1 '\."):
+	with pytest.raises(ValueError, match=r": '', 'chr1 '\."):
 		BigWigReader(dense_bw[0]).read(['', 'chr1 '], [0, 0], 5)
 
 
 def test_one_numpy_name_is_quoted_as_a_name(dense_bw):
 	"""A single name given as a numpy string, such as one element of an array
-	of names, showed as np.str_('chrUn') in the warning."""
+	of names, showed as np.str_('chrUn') in the message."""
 
-	with pytest.warns(UserWarning, match=r"throughout: 'chrUn'\. Its"):
+	with pytest.raises(ValueError, match=r": 'chrUn'\. Its"):
 		BigWigReader(dense_bw[0]).read(numpy.array(['chrUn'])[0], [0], 5)
+
+
+def test_an_absent_argument_that_is_neither_is_refused(dense_bw):
+	with pytest.raises(ValueError, match="absent must be"):
+		BigWigReader(dense_bw[0]).read(['chr1'], [0], 5, absent='warn')
 
 
 def test_range_is_checked_before_absent_chromosomes(dense_bw):
@@ -487,26 +494,25 @@ def test_read_bigwig_several_files(dense_bw, sparse_bw, deep_bw, container,
 	names = numpy.array(['chr1'] * 400 + ['chr2'] * 100)
 	starts = rng.integers(0, 110_000, size=500)
 
-	# deep_bw has no chr2, so its channel warns for those windows alone.
-	with pytest.warns(UserWarning, match='100 windows are on chromosomes not in '
-			'.*deep.bw') as record:
-		X = read_bigwig(container(files), names, starts, 300, n_jobs=4,
-			missing=numpy.nan)
+	# deep_bw has no chr2, so it is what a read without absent='zero' names.
+	with pytest.raises(ValueError, match='100 windows are on chromosomes not in '
+			'.*deep.bw'):
+		read_bigwig(container(files), names, starts, 300)
+	X = read_bigwig(container(files), names, starts, 300, n_jobs=4,
+		missing=numpy.nan, absent='zero')
 
-	assert len(record) == 1
 	assert X.shape == (500, 4, 300) and X.dtype == numpy.float32
 	assert X.flags['C_CONTIGUOUS']
 
-	with pytest.warns(UserWarning, match='deep.bw'):
-		for i, bigwig in enumerate(files):
-			assert_identical(X[:, i], read_bigwig(bigwig, names, starts, 300,
-				missing=numpy.nan))
+	for i, bigwig in enumerate(files):
+		assert_identical(X[:, i], read_bigwig(bigwig, names, starts, 300,
+			missing=numpy.nan, absent='zero'))
 
 	assert numpy.isnan(X[400:, 2]).all() and not numpy.isnan(X[:400, 2]).all()
 
 	# A list of one file gives one channel.
-	assert_identical(read_bigwig([files[0]], names, starts, 300),
-		read_bigwig(files[0], names, starts, 300)[:, None])
+	assert_identical(read_bigwig([files[0]], names, starts, 300, absent='zero'),
+		read_bigwig(files[0], names, starts, 300, absent='zero')[:, None])
 
 
 @pytest.mark.parametrize('loaded', [True, False])
@@ -679,12 +685,9 @@ def test_read_bigwig_bad_bigwigs(bigwigs, error, match):
 		read_bigwig(bigwigs, 'chr1', [0], 10)
 
 
-def test_read_bigwig_warning_names_the_caller(dense_bw):
-	with pytest.warns(UserWarning, match='chromosomes not in') as record:
+def test_read_bigwig_names_the_file_that_lacks_a_chromosome(dense_bw):
+	with pytest.raises(ValueError, match=dense_bw[0]):
 		read_bigwig([dense_bw[0], dense_bw[0]], 'chrZ', [0], 10)
-
-	assert len(record) == 2
-	assert all(warning.filename == __file__ for warning in record)
 
 
 def test_read_bigwig_failure_names_the_file(tmp_path, dense_bw):
@@ -1668,11 +1671,11 @@ def test_read_dtype_stores_and_counts_missing_and_oob(special_bw, dtype,
 	names = names + ['chrZ'] * 3
 	starts = numpy.concatenate([starts, [0, 10, 20]])
 	bw = BigWigReader(path)
-	with pytest.warns(UserWarning, match='chrZ'):
-		x = bw.read(names, starts, 100, missing=missing, oob=missing + 2)
-	with pytest.warns(UserWarning, match='chrZ'):
-		y, n_capped, n_rounded = bw.read(names, starts, 100, missing=missing,
-			oob=missing + 2, dtype=dtype, cast='round', return_counts=True)
+	x = bw.read(names, starts, 100, missing=missing, oob=missing + 2,
+		absent='zero')
+	y, n_capped, n_rounded = bw.read(names, starts, 100, missing=missing,
+		oob=missing + 2, dtype=dtype, cast='round', return_counts=True,
+		absent='zero')
 
 	expected, expected_capped, expected_rounded = cast_reference(x, dtype)
 	assert_same_values(y, expected)
@@ -1716,10 +1719,9 @@ def test_read_oob_nan_raises_before_writing_out(special_bw):
 	names = numpy.array(names + ['chrZ'])
 	starts = numpy.concatenate([starts, [0]])
 	out = numpy.full((len(starts), 100), 7, dtype=numpy.uint8)
-	with pytest.warns(UserWarning, match='chrZ'):
-		with pytest.raises(ValueError, match="oob is nan"):
-			BigWigReader(path).read(names, starts, 100, out=out, dtype='uint8',
-				cast='round')
+	with pytest.raises(ValueError, match="oob is nan"):
+		BigWigReader(path).read(names, starts, 100, out=out, dtype='uint8',
+			cast='round', absent='zero')
 	assert (out == 7).all()
 
 

@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy
 
+from .bam2bw import _cores
 from ._tables import _exit
 from ._tables import _match_rows
 from ._tables import _refuse_existing
@@ -54,7 +55,7 @@ def _parser(prog):
 		"bigWigs as tracks to the figwig file at the output, which must exist, "
 		"in place; its chromosomes, tile and level are kept, and -s, -t and -l "
 		"are refused.")
-	parser.add_argument('-f', '--force', action='store_true', help="Write "
+	parser.add_argument('--force', action='store_true', help="Write "
 		"over a figwig file at the output; without it an existing output is "
 		"refused, as it may hold tracks that --append would keep.")
 	parser.add_argument('-m', '--metadata', default=None, help="A tab- or "
@@ -94,7 +95,8 @@ def _parser(prog):
 		"way. Default is 0, or with --append the value the file records, which "
 		"a given value must match.")
 	parser.add_argument('-p', '--parallel', default=1, type=int, help="The "
-		"number of threads to read and compress on. Default is 1.")
+		"number of threads to read and compress on, or a negative number to "
+		"count back from the number of CPUs: -1 is all of them. Default is 1.")
 	parser.add_argument('-v', '--verbose', action='store_true')
 	return parser
 
@@ -223,10 +225,8 @@ def _convert(filenames, output, tracks, chrom_sizes, genome=None, tile=_DEFAULT_
 
 	def read_piece(piece):
 		g, group, names, chrom, starts, width = piece
-		with warnings.catch_warnings():
-			warnings.simplefilter('ignore')
-			values = read_bigwig(group, [chrom] * len(starts), starts, width,
-				n_jobs=n_jobs, missing=missing, keep_nan=True)
+		values = read_bigwig(group, [chrom] * len(starts), starts, width,
+			n_jobs=n_jobs, missing=missing, keep_nan=True, absent='zero')
 		# The writer takes only NaN or 0 past a chromosome's end, and a bigWig
 		# without the chromosome gives `missing` there.
 		end = lengths[chrom] - int(starts[-1])
@@ -301,11 +301,11 @@ def main(argv=None, prog='figwig bw2fw'):
 			if args.missing is None:
 				args.missing = 0.0
 			if not args.force:
-				_refuse_existing(args.output, "--append adds tracks to it, and -f")
+				_refuse_existing(args.output, "--append adds tracks to it, and --force")
 			chrom_sizes = _shared_chrom_sizes(readers, args.sizes)
 		_convert(args.bigwig, args.output, tracks, chrom_sizes, genome=args.genome,
 			tile=args.tile, groups=args.groups, level=args.level,
-			n_jobs=args.parallel, verbose=args.verbose, missing=args.missing,
+			n_jobs=_cores(args.parallel), verbose=args.verbose, missing=args.missing,
 			append=args.append, zooms=args.zooms,
 			summary_index=args.summary_index)
 	except (ValueError, TypeError, OSError) as e:

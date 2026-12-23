@@ -3001,3 +3001,21 @@ def test_a_cut_short_gzip_file_is_a_message(tmp_path, command):
 	with pytest.raises(SystemExit, match='end-of-stream'):
 		main([command, str(tmp_path / 'f.tsv.gz'), '-s', str(tmp_path / 's.tsv'),
 			'-n', str(tmp_path / 'a'), '-u', '-f'])
+
+
+@pytest.mark.parametrize('flags', [['-u'], [], ['-u', '-c']])
+def test_the_metadata_dtype_column_sets_each_files_dtype(tmp_path, flags):
+	(tmp_path / 's.tsv').write_text('chr1\t100\n')
+	for name in ('a.tsv', 'b.tsv'):
+		(tmp_path / name).write_text('chr1\t1\t20\n')
+	(tmp_path / 'm.tsv').write_text('file\tdtype\na.tsv\tfloat32\nb.tsv\t\n')
+	main(['bam2fw', str(tmp_path / 'a.tsv'), str(tmp_path / 'b.tsv'), '-s',
+		str(tmp_path / 's.tsv'), '-n', str(tmp_path / 'out'), '-m',
+		str(tmp_path / 'm.tsv'), '--dtype', 'uint16'] + flags)
+
+	tracks = FigWigReader(str(tmp_path / 'out.fw')).tracks
+	per_file = len(tracks) // 2
+	assert [track['dtype'] for track in tracks] == ['float32'] * per_file + [
+		'uint16'] * per_file
+	assert all('dtype' not in track or track['dtype'] in ('float32', 'uint16')
+		for track in tracks)

@@ -277,10 +277,13 @@ def test_bigwig_out_and_counts_on_the_device(bigwigs):
 	assert '_pinned' not in copy.__dict__
 
 
-def test_bigwig_device_warnings_name_the_caller(bigwigs):
-	with pytest.warns(UserWarning) as caught:
-		BigWigReader(bigwigs[0]).read(['chrX'], [0], 8, device='cuda')
-	assert caught[0].filename == __file__
+def test_bigwig_absent_chromosomes_on_the_device(bigwigs):
+	reader = BigWigReader(bigwigs[0])
+	with pytest.raises(ValueError, match='chromosomes not in'):
+		reader.read(['chrX'], [0], 8, device='cuda')
+	y = reader.read(['chrX'], [0], 8, device='cuda', absent='zero')
+	numpy.testing.assert_array_equal(y.get(),
+		numpy.zeros((1, 8), dtype=numpy.float32))
 
 
 @pytest.mark.parametrize('kind', ['bigwig', 'dense', 'binned'])
