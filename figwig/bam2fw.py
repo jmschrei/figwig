@@ -29,6 +29,7 @@ from ._tables import _read_table
 from ._tables import _refuse_existing
 from .figwig import _DEFAULT_TILE
 from .figwig import FigWigWriter
+from .writer import _check_chrom_sizes
 
 _FRAGMENT_EXTENSIONS = ('.tsv', '.tsv.gz', '.bed', '.bed.gz')
 
@@ -54,8 +55,8 @@ def _parser(prog):
 	parser.add_argument('-m', '--metadata', default=None, help="A tab- or "
 		"comma-separated table with a header and one row per input file, "
 		"matched on its first column by the path given here or its base name. "
-		"A 'name' column names the file's tracks, and every other column is an "
-		"attribute of them.")
+		"A 'name' column names the file's tracks, a 'dtype' column sets their "
+		"dtype over --dtype, and every other column is an attribute of them.")
 	parser.add_argument('-g', '--genome', default=None, help="The reference "
 		"genome, as a name or a URL, recorded in the file.")
 	parser.add_argument('--barcode-column', default=None, type=int, help="The "
@@ -123,12 +124,15 @@ def _tracks_for_files(filenames, metadata, unstranded, dtype=None,
 	tracks, groups = [], []
 	for filename, row in zip(filenames, rows):
 		name = _base_name(filename)
+		file_dtype = dtype
 		attributes = {}
 		if row is not None:
 			first = list(row)[0]
 			for column, value in row.items():
 				if column == 'name' and len(value) > 0:
 					name = value
+				elif column == 'dtype' and len(value) > 0:
+					file_dtype = value
 				elif column not in ('name', 'dtype', first):
 					attributes[column] = value
 
@@ -141,7 +145,7 @@ def _tracks_for_files(filenames, metadata, unstranded, dtype=None,
 
 		group = []
 		for track_name, strand in zip(names, strands):
-			track = {'name': track_name, 'dtype': dtype}
+			track = {'name': track_name, 'dtype': file_dtype}
 			if strand is not None:
 				track['strand'] = strand
 			track.update(attributes)
@@ -404,7 +408,7 @@ def _cells_main(args, prog, cores, chrom_sizes):
 		cells = None
 		if args.cells is not None:
 			cells = _cell_table(args.cells)
-	except (ValueError, TypeError, OSError) as e:
+	except (ValueError, TypeError, OSError, EOFError) as e:
 		raise _exit(prog, e)
 
 	listed = None if cells is None else cells[0]
@@ -419,7 +423,7 @@ def _cells_main(args, prog, cores, chrom_sizes):
 			message, refuse = _left_out(filename, args.sizes, chrom_sizes, lines)
 			if refuse:
 				raise ValueError(message)
-		except (ValueError, TypeError, OSError) as e:
+		except (ValueError, TypeError, OSError, EOFError) as e:
 			raise _exit(prog, e)
 		if message is not None:
 			print("{}: warning: {}".format(prog, message), file=sys.stderr)
@@ -486,7 +490,7 @@ def _cells_main(args, prog, cores, chrom_sizes):
 						cell_ids += offset
 					writer.write_sparse(chrom, positions, cell_ids, values)
 				offset += len(barcodes)
-	except (ValueError, TypeError, OSError) as e:
+	except (ValueError, TypeError, OSError, EOFError) as e:
 		raise _exit(prog, e)
 
 
@@ -574,13 +578,14 @@ def main(argv=None, prog='figwig bam2fw'):
 			if not os.path.isfile(filename):
 				raise ValueError("{} is not a file.".format(filename))
 		chrom_sizes = read_chrom_sizes(args.sizes)
+		_check_chrom_sizes(chrom_sizes)
 		for problem in _check_bam_headers(args.filename, chrom_sizes):
 			raise ValueError(problem)
 		cores = _cores(args.parallel)
 		if args.barcode_column is None:
 			tracks, groups = _tracks_for_files(args.filename, args.metadata,
 				args.unstranded, args.dtype, args.coverage)
-	except (ValueError, TypeError, OSError) as e:
+	except (ValueError, TypeError, OSError, EOFError) as e:
 		raise _exit(prog, e)
 
 	if args.barcode_column is not None:
@@ -601,7 +606,7 @@ def main(argv=None, prog='figwig bam2fw'):
 			if lines is not None:
 				_warn_left_out(args, prog, chrom_sizes, lines)
 				return
-		except (ValueError, TypeError, OSError) as e:
+		except (ValueError, TypeError, OSError, EOFError) as e:
 			raise _exit(prog, e)
 
 	# Fragments files whose chromosomes each come together are counted a
@@ -621,7 +626,7 @@ def main(argv=None, prog='figwig bam2fw'):
 	try:
 		reads, lines = read_files(args, chrom_sizes, cores)
 		_refuse_left_out(args, chrom_sizes, lines)
-	except (ValueError, TypeError, OSError) as e:
+	except (ValueError, TypeError, OSError, EOFError) as e:
 		raise _exit(prog, e)
 	if args.verbose:
 		print("\n" * len(args.filename))
@@ -662,5 +667,5 @@ def main(argv=None, prog='figwig bam2fw'):
 				else:
 					_write_counts(writer, group, strands, chrom_sizes,
 						args.scale_factor, read_depth)
-	except (ValueError, TypeError, OSError) as e:
+	except (ValueError, TypeError, OSError, EOFError) as e:
 		raise _exit(prog, e)

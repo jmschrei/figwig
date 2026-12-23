@@ -99,6 +99,8 @@ packages = ["figwig"]
 include = [
     "figwig",
     "tests",
+    # tests/test_readme_table.py imports it.
+    "benchmarks/readme_table",
     "README.md",
     "LICENSE",
     "pyproject.toml",

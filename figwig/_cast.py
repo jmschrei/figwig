@@ -200,6 +200,9 @@ def _check_dtype(dtype):
 	if dtype.kind not in 'iuf' or dtype.itemsize > 8 or dtype.char == 'g':
 		raise ValueError("dtype must be an integer or float type of at most "
 			"64 bits, not {}.".format(dtype))
+	if not dtype.isnative:
+		raise ValueError("dtype must be in the machine's byte order, not {}."
+			.format(dtype.str))
 
 	return dtype
 

@@ -9,7 +9,20 @@ Release History
 Unreleased
 ==========
 
-These changes read bigWigs and figwig files into any integer type, float16, float32 or float64, storing each value in that type as it is decoded, read bigWigs onto a GPU, and fix cases that wrote or read wrong data without an error. A read without the new arguments gives the same values as in 0.3.2. Some calls that succeeded in 0.3.2 now raise; each is listed under Fixes.
+These changes read bigWigs and figwig files into any integer type, float16, float32 or float64, storing each value in that type as it is decoded, read bigWigs onto a GPU, and fix cases that wrote or read wrong data without an error. A read that succeeds gives the same values as in 0.3.2. Some calls and commands that succeeded in 0.3.2 now raise; see Upgrading from 0.3 below, and Fixes.
+
+Upgrading from 0.3
+------------------
+
+These changes are not backward compatible. Each is a line to change:
+
+	- A window on a chromosome a bigWig does not have raises, as it does for a figwig file, where it was ``missing`` with a warning. Pass ``absent="zero"`` to read it as ``missing``, for files that leave out chromosomes without data and loci on contigs a file lacks. A name in another scheme (``1`` for ``chr1``) now raises too.
+
+	- Everything after ``width`` is keyword-only in ``BigWigReader.read``, ``read_bigwig``, ``FigWigReader.read`` and ``read_figwig``, whose third arguments differed. Write ``reader.read(chroms, starts, 1000, tracks=[...])``, ``out=out`` and ``n_jobs=4``.
+
+	- ``figwig bw2fw``, ``fw2bw``, ``merge`` and ``reorder`` no longer take ``-f`` for ``--force``, since ``-f`` means ``--fragments`` in ``bam2bw`` and ``bam2fw``. Write ``--force``.
+
+	- ``bam2fw -m`` applies a ``dtype`` column that it ignored. Remove the column to keep the dtypes it chose.
 
 Reading
 -------
@@ -85,6 +98,24 @@ Fixes
 	- ``figwig bam2fw -c --summary-index`` wrote no index for large BAMs.
 
 	- A window starting near 2**63 was accepted by a track-order writer, which saved an unreadable file.
+
+	- Figwig ``paired=True`` sums, and reads with ``absent="zero"`` of windows on chromosomes the file lacks, returned arrays on the current GPU whatever ``device=`` named.
+
+	- A process forked while another thread was reading a ``BigWigReader``'s or ``FigWigReader``'s index, or starting the shared thread pool, hung at its next read.
+
+	- A ``BigWigReader`` opened by a relative path failed after a ``chdir``, and a ``FigWigWriter`` opened by one wrote its file in the directory it was closed from.
+
+	- ``figwig bam2bw`` takes ``-ps -3``, and ``-ns`` likewise, where only ``-ps=-3`` worked.
+
+	- A chromosome named twice in the sizes given to ``figwig bam2fw``, and a gzip file cut short given to it or to ``bam2bw``, are messages rather than tracebacks.
+
+	- A ``dtype`` in the other byte order to a read, such as ``">f4"`` on x86, and ``bins`` that do not divide the width on a read with ``device=``, raise a ``ValueError`` that says so.
+
+	- The tests of the README's table run from the source distribution.
+
+	- ``figwig bw2fw``, ``fw2bw`` and ``reorder`` take a negative ``-p``, counted back from the number of CPUs, as ``bam2bw`` does.
+
+	- ``figwig bam2fw -m`` ignored a ``dtype`` column, which now sets the dtype of its file's tracks over ``--dtype``, as it does for ``bw2fw`` and ``bam2fw --cells``. A table that holds one now gives tracks of that dtype.
 
 
 Version 0.3.2

@@ -34,7 +34,7 @@ def _parser(prog):
 	parser.add_argument('-g', '--genome', default=None, help="The reference "
 		"genome to record. Default is the genome the files name; files that "
 		"name different genomes are refused.")
-	parser.add_argument('-f', '--force', action='store_true', help="Write "
+	parser.add_argument('--force', action='store_true', help="Write "
 		"over a figwig file at the output other than one of the inputs, which "
 		"is refused without it.")
 	parser.add_argument('--summary-index', action=argparse.BooleanOptionalAction,
@@ -95,7 +95,7 @@ def main(argv=None, prog='figwig merge'):
 
 	try:
 		if not args.force:
-			_refuse_existing(args.output, '-f', besides=args.figwig)
+			_refuse_existing(args.output, '--force', besides=args.figwig)
 		_merge(args.figwig, args.output, genome=args.genome,
 			verbose=args.verbose, summary_index=args.summary_index)
 	except (ValueError, TypeError, OSError) as e:

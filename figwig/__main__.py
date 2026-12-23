@@ -108,7 +108,8 @@ def _main(argv=None, fast_exit=True):
 					print("figwig bam2bw: warning: {}".format(problem),
 						file=sys.stderr)
 			bam2bw.main(argv[1:], prog='figwig bam2bw', fast_exit=fast_exit)
-		except (ValueError, TypeError, OSError) as e:
+		# gzip raises EOFError for a file that is cut short.
+		except (ValueError, TypeError, OSError, EOFError) as e:
 			raise SystemExit("figwig bam2bw: {}".format(e))
 		return
 	if len(argv) > 0 and argv[0] == 'bam2fw':

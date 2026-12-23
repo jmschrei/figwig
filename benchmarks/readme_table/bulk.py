@@ -248,7 +248,7 @@ def bw2fw(ctx, workdir, n, jobs):
 	import compare_formats
 	path = compare_formats.figwig_path(workdir, n)
 	bigwigs = [compare_formats.track_path(workdir, i) for i in range(n)]
-	seconds = compare_formats.shell([sys.executable, '-m', 'figwig', 'bw2fw', '-o', path, '-f',
+	seconds = compare_formats.shell([sys.executable, '-m', 'figwig', 'bw2fw', '-o', path, '--force',
 		'-p', str(jobs), '--groups', str(n), '-t', '16384', '-l', '6'] + bigwigs, dict(os.environ))
 	return {'seconds': seconds, 'mb': common.size_mb(path),
 		'bigwig_mb': sum(common.size_mb(b) for b in bigwigs)}
@@ -265,7 +265,7 @@ def fw2bw(ctx, workdir, n, jobs, zooms):
 	# a dense output over the 8 GiB limit, so the bigWigs come from groups of 8
 	source = os.path.join(workdir, 'tracks_groups8_{}.fw'.format(n))
 	if not os.path.exists(source):
-		compare_formats.shell([sys.executable, '-m', 'figwig', 'bw2fw', '-o', source, '-f',
+		compare_formats.shell([sys.executable, '-m', 'figwig', 'bw2fw', '-o', source, '--force',
 			'-p', str(jobs), '--groups', '8', '-t', '16384', '-l', '6'] + [
 			compare_formats.track_path(workdir, i) for i in range(n)], dict(os.environ))
 	seconds = compare_formats.shell([sys.executable, '-m', 'figwig', 'fw2bw',

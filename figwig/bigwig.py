@@ -9,8 +9,8 @@ import errno
 import math
 import zlib
 import struct
-import warnings
 import threading
+import weakref
 
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait
@@ -61,6 +61,34 @@ def _file_identity(fd):
 	return (stat.st_ino, _pread(fd, 64, 0)), stat.st_size, stat.st_mtime_ns
 
 
+class _ForkLock:
+	"""A lock that is free again in a forked child, where the thread that held
+	it in the parent does not exist."""
+
+	_all = weakref.WeakSet()
+
+	def __init__(self):
+		self.reset()
+		self._all.add(self)
+
+	def reset(self):
+		self._lock = threading.Lock()
+
+	def locked(self):
+		return self._lock.locked()
+
+	def __enter__(self):
+		self._lock.acquire()
+
+	def __exit__(self, *exception):
+		self._lock.release()
+
+
+if hasattr(os, 'register_at_fork'):
+	os.register_at_fork(after_in_child=lambda: [lock.reset() for lock in
+		list(_ForkLock._all)])
+
+
 class BigWigReader:
 	"""A bigWig file, read many windows at a time on several threads.
 
@@ -90,9 +118,9 @@ class BigWigReader:
 
 	A writer leaves out a chromosome that has no data, so a sample without
 	reads on chrY, say, has no chrY in its file. A window on a chromosome the
-	file does not have is `missing` throughout, and a warning names the
-	chromosomes, so that a naming mismatch (1 against chr1) does not go
-	unnoticed.
+	file does not have raises, naming the chromosomes, so that a naming
+	mismatch (1 against chr1) does not go unnoticed; with `absent='zero'` it
+	is `missing` throughout.
 
 	bigWigs with bedGraph, varStep and fixedStep sections are read, whether
 	compressed or not. Anything else raises a ValueError rather than being
@@ -166,7 +194,10 @@ class BigWigReader:
 		self.chrom_sizes = {name: length for name, (_, length) in
 			self._chroms.items()}
 		self._index = None
-		self._index_lock = threading.Lock()
+		self._index_lock = _ForkLock()
+		# A later chdir must not change which file a read opens.
+		if not os.path.isabs(self.path):
+			self.path = os.path.join(os.getcwd(), self.path)
 
 	def __repr__(self):
 		return "BigWigReader('{}', {} chromosomes)".format(self.path,
@@ -195,7 +226,7 @@ class BigWigReader:
 
 	def __setstate__(self, state):
 		self.__dict__.update(state)
-		self._index_lock = threading.Lock()
+		self._index_lock = _ForkLock()
 
 	def _read_chrom_tree(self, handle, offset):
 		"""The chromosome B+ tree, as {name: (chromosome id, length)}.
@@ -356,11 +387,12 @@ class BigWigReader:
 		return self._index
 
 	def read(self, chroms: str | list[str] | numpy.ndarray, starts: list[int] |
-		numpy.ndarray, width: int, out: numpy.ndarray | None = None,
-		n_jobs: int = 8, missing: float = 0.0, keep_nan: bool = False, *,
+		numpy.ndarray, width: int, *, out: numpy.ndarray | None = None,
+		n_jobs: int = 8, missing: float = 0.0, keep_nan: bool = False,
 		oob: float = numpy.nan, engine: str = 'auto', dtype=None,
 		cast: str = 'raise', return_counts: bool = False,
-		device: str | int | None = None) -> numpy.ndarray | tuple:
+		device: str | int | None = None, absent: str = 'raise'
+		) -> numpy.ndarray | tuple:
 		"""Read the per-base values of many windows of one width.
 
 		Window j covers [starts[j], starts[j] + width) on chroms[j], and its
@@ -383,8 +415,8 @@ class BigWigReader:
 		----------
 		chroms: str, list of str, or numpy.ndarray of str
 			The chromosome of each window, or one name for every window. A
-			window on a chromosome that is not one of `self.chrom_sizes` is
-			`missing` throughout, with a warning.
+			window on a chromosome that is not one of `self.chrom_sizes` raises
+			unless `absent='zero'`.
 
 		starts: list of int or numpy.ndarray of int, shape=(n,)
 			The start of each window, inclusive and base-0. Every window must
@@ -457,6 +489,11 @@ class BigWigReader:
 			synchronized before the array is returned. `out` must then be a
 			cupy array. Default is None, a numpy array in host memory.
 
+		absent: str, optional
+			What a window on a chromosome the file does not have gives: 'raise'
+			raises a ValueError naming the chromosomes, and 'zero' reads it as
+			`missing` throughout. Default is 'raise'.
+
 
 		Returns
 		-------
@@ -475,16 +512,16 @@ class BigWigReader:
 		"""
 
 		return _read([self], True, chroms, starts, width, out, n_jobs, missing,
-			keep_nan, engine, oob, dtype, cast, return_counts, device)
+			keep_nan, engine, oob, dtype, cast, return_counts, device,
+			absent=absent)
 
-	def _warn_absent(self, windows, missing, stacklevel):
-		"""Warn about windows on chromosomes the file does not have.
+	def _check_absent(self, windows):
+		"""Raise if windows are on chromosomes the file does not have.
 
 		A writer leaves out a chromosome that has no data, so a sample without
 		reads on chrY, say, has no chrY. A misspelt or differently named
-		chromosome (1 against chr1) is absent too, so the warning lists some
-		of the file's own names. `stacklevel` counts from the caller of this
-		method.
+		chromosome (1 against chr1) is absent too, so the message lists some
+		of the file's own names.
 		"""
 
 		absent = [k for k, name in enumerate(windows.names) if name not in
@@ -493,17 +530,18 @@ class BigWigReader:
 			return
 
 		n = int(numpy.isin(windows.codes, absent).sum())
+		if n == 0:
+			return
 		# Names are quoted, so that an empty name or one with stray spaces can
 		# be told from the name it resembles.
 		shown = ", ".join(repr(windows.names[k]) for k in absent[:10])
 		if len(absent) > 10:
 			shown += ", and {} more".format(len(absent) - 10)
 
-		warnings.warn("{} windows are on chromosomes not in {}, and are {} "
-			"throughout: {}. Its chromosomes include {}.".format(n, self.path,
-			float(missing), shown, ", ".join(repr(name) for name in
-			list(self.chrom_sizes)[:3])),
-			stacklevel=stacklevel + 1)
+		raise ValueError("{} windows are on chromosomes not in {}: {}. Its "
+			"chromosomes include {}. Pass absent='zero' to read them as `missing`."
+			.format(n, self.path, shown, ", ".join(repr(name) for name in
+			list(self.chrom_sizes)[:3])))
 
 	def _read_blocks(self, fd, leaves, index, decoder):
 		"""Read and decompress data blocks into one array of 32-bit words.
@@ -839,15 +877,14 @@ def _past_end(bigwig, windows):
 
 def _read(bigwigs, single, chroms, starts, width, out, n_jobs, missing,
 	keep_nan=False, engine='auto', oob=numpy.nan, dtype=None, cast='raise',
-	return_counts=False, device=None, stacklevel=3):
+	return_counts=False, device=None, absent='raise'):
 	"""Read windows from one or more open bigWigs into one array.
 
 	With `single`, `bigwigs` holds one BigWigReader and the output has shape
 	(n, width); otherwise it has shape (n, len(bigwigs), width), and channel
 	i holds the values from bigwigs[i]. Every file's batches run on one
 	pool of threads, which store each value in the output's dtype as they
-	decode it. This is called by `BigWigReader.read` and `read_bigwig`, and
-	the warnings it raises name the line that called them.
+	decode it. This is called by `BigWigReader.read` and `read_bigwig`.
 	"""
 
 	decoder = _decoder(engine)
@@ -855,6 +892,9 @@ def _read(bigwigs, single, chroms, starts, width, out, n_jobs, missing,
 	missing = _check_missing(missing)
 	oob = _check_missing(oob, 'oob')
 	cast = _check_cast(cast)
+	if absent not in ('raise', 'zero'):
+		raise ValueError("absent must be 'raise' or 'zero', not {!r}.".format(
+			absent))
 	dtype = numpy.dtype(numpy.float32) if dtype is None else _check_dtype(dtype)
 	windows = _Windows(chroms, starts, width)
 	n, width = windows.n, windows.width
@@ -862,12 +902,11 @@ def _read(bigwigs, single, chroms, starts, width, out, n_jobs, missing,
 	shape = (n, width) if single else (n, len(bigwigs), width)
 	if device is not None:
 		from ._cuda import _read_bigwig_on_device
-		# The same read into a pinned host array, four frames further from the
-		# caller that its warnings name.
+		# The same read into a pinned host array.
 		return _read_bigwig_on_device(bigwigs[0], device, shape, dtype, out,
 			lambda host: _read(bigwigs, single, chroms, starts, width, host,
 				n_jobs, missing, keep_nan, engine, oob, dtype, cast, return_counts,
-				stacklevel=stacklevel + 4))
+				absent=absent))
 	if out is None:
 		out = numpy.empty(shape, dtype=dtype)
 	elif not isinstance(out, numpy.ndarray):
@@ -896,8 +935,9 @@ def _read(bigwigs, single, chroms, starts, width, out, n_jobs, missing,
 		return (out, 0, 0) if return_counts else out
 
 	windows.check_range()
-	for bigwig in bigwigs:
-		bigwig._warn_absent(windows, missing, stacklevel=stacklevel)
+	if absent == 'raise':
+		for bigwig in bigwigs:
+			bigwig._check_absent(windows)
 
 	out3 = out.reshape(n, 1, width) if single else out
 	if conversion.mode == _INTEGER and numpy.isnan(oob):
@@ -962,7 +1002,7 @@ def _decoder(engine):
 
 
 _POOL = None
-_POOL_LOCK = threading.Lock()
+_POOL_LOCK = _ForkLock()
 
 
 def _shared_pool(n_threads):
@@ -1055,11 +1095,11 @@ def _run(reads, n_jobs):
 
 def read_bigwig(bigwigs: str | os.PathLike | BigWigReader | list | tuple,
 	chroms: str | list[str] | numpy.ndarray, starts: list[int] | numpy.ndarray,
-	width: int, out: numpy.ndarray | None = None, n_jobs: int = 8,
-	missing: float = 0.0, keep_nan: bool = False, *, oob: float = numpy.nan,
+	width: int, *, out: numpy.ndarray | None = None, n_jobs: int = 8,
+	missing: float = 0.0, keep_nan: bool = False, oob: float = numpy.nan,
 	engine: str = 'auto', dtype=None, cast: str = 'raise',
-	return_counts: bool = False, device: str | int | None = None
-	) -> numpy.ndarray | tuple:
+	return_counts: bool = False, device: str | int | None = None,
+	absent: str = 'raise') -> numpy.ndarray | tuple:
 	"""Read the per-base values of many windows of one width from bigWigs.
 
 	Given one bigWig, this reads the windows as `BigWigReader.read` does, into
@@ -1077,9 +1117,8 @@ def read_bigwig(bigwigs: str | os.PathLike | BigWigReader | list | tuple,
 	`BigWigReader` and pass those, which keep their indexes.
 
 	Each file is read as `BigWigReader.read` describes: a window on a
-	chromosome that one file does not have is `missing` throughout in that
-	file's channel, with a warning, and the files need not share
-	chromosomes.
+	chromosome that one file does not have raises, unless `absent='zero'`,
+	which gives `missing` throughout in that file's channel.
 
 
 	Parameters
@@ -1139,6 +1178,10 @@ def read_bigwig(bigwigs: str | os.PathLike | BigWigReader | list | tuple,
 		reader, so pass readers rather than paths to read in a loop. Default
 		is None.
 
+	absent: str, optional
+		What a window on a chromosome a file does not have gives, as
+		`BigWigReader.read` describes. Default is 'raise'.
+
 
 	Returns
 	-------
@@ -1166,4 +1209,5 @@ def read_bigwig(bigwigs: str | os.PathLike | BigWigReader | list | tuple,
 	files = [bigwig if isinstance(bigwig, BigWigReader) else BigWigReader(
 		bigwig) for bigwig in files]
 	return _read(files, single, chroms, starts, width, out, n_jobs, missing,
-		keep_nan, engine, oob, dtype, cast, return_counts, device)
+		keep_nan, engine, oob, dtype, cast, return_counts, device,
+		absent=absent)

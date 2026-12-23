@@ -215,8 +215,8 @@ def test_every_command_refuses_an_existing_output(tmp_path):
 	write_figwig(b, CHROM_SIZES, ['x'], 'chr1', [0], numpy.ones((1, 1, 10)),
 		tile=64)
 	cases = [
-		(['merge', '-o', b, a], 'exists; -f writes over it'),
-		(['reorder', a, b, '--order', 'tracks'], 'exists; -f writes over it'),
+		(['merge', '-o', b, a], 'exists; --force writes over it'),
+		(['reorder', a, b, '--order', 'tracks'], 'exists; --force writes over it'),
 		(['merge', '-o', str(tmp_path / 'm.fw'), str(tmp_path / 'none.fw')],
 			'is not a file'),
 		(['reorder', str(tmp_path / 'none.fw'), str(tmp_path / 'o.fw'),
@@ -232,7 +232,7 @@ def test_every_command_refuses_an_existing_output(tmp_path):
 		with pytest.raises(SystemExit, match=message):
 			main(argv)
 	assert len(FigWigReader(b).tracks) == 1
-	main(['merge', '-o', b, '-f', a])
+	main(['merge', '-o', b, '--force', a])
 	assert len(FigWigReader(b).tracks) == 5
 
 

@@ -10,7 +10,7 @@ of tracks and a summary of the output on stderr; ``-t`` is the tile in
 ``bw2fw``, ``bam2fw``, ``fiberbam2fw`` and ``reorder`` and the track list in ``fw2bw``, and
 ``-m`` takes a tab-separated table, or a comma-separated one when its name
 ends in ``.csv``. Every converter refuses to write over an output that
-exists unless ``-f`` is given (``--force`` for ``bam2fw``, whose ``-f``
+exists unless ``--force`` is given (``--force`` for ``bam2fw``, whose ``-f``
 means fragments, and ``fiberbam2fw``), every converter writes its output beside its path and
 moves it into place when complete, so a conversion that fails or is
 killed leaves no half-written output, a missing input is a message rather
@@ -150,8 +150,8 @@ bam2bw`` pools every file into one pair of bigWigs, ``figwig bam2fw``
 writes each file as its own pair of tracks, ``<name>.+`` and ``<name>.-``,
 in one group, or one track with ``-u``, into ``<-n>.fw``. ``<name>`` is the
 file's name without its extension unless the metadata table's ``name``
-column gives another; the table's other columns become attributes of the
-file's tracks, and stranded tracks carry a ``strand`` attribute. ``-r``
+column gives another; a ``dtype`` column sets the dtype of the file's tracks
+over ``--dtype``, the table's other columns become their attributes, and stranded tracks carry a ``strand`` attribute. ``-r``
 divides each file's counts by that file's read depth. Counts are written
 as entries with ``write_sparse``, which encodes them on the ``-p``
 threads, at compression level 1, like ``figwig bam2bw``'s, unless ``-l``
@@ -327,7 +327,7 @@ track order, so a file reordered to track order is uncompressed, and
 regional summary index when the header of the input announces one, unless
 ``--no-summary-index`` says otherwise, and ``--summary-index`` writes one for
 an input that has none. The output may
-be the input's own path, and no other existing file unless ``-f`` is
+be the input's own path, and no other existing file unless ``--force`` is
 given: the input is read
 whole before the output takes its place. The values are read in the
 narrowest type that holds every track exactly, so a uint32 track beside a
@@ -353,7 +353,7 @@ file announces one, unless ``--no-summary-index`` says otherwise, and
 ``--summary-index`` writes one when it does not; it is written anew over the
 merged tracks, not copied.
 The output may be one of the inputs, and no other existing file
-unless ``-f`` is given. ``-g`` records a reference genome; without it the
+unless ``--force`` is given. ``-g`` records a reference genome; without it the
 merged file takes the genome the files name, and files that name different
 genomes are refused. The first file's attributes are kept. Files that record
 different ``missing`` values are refused, since ``fw2bw`` writes every track

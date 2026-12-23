@@ -939,7 +939,7 @@ Seconds at 1 / 8 / 32 threads (scipy at 1 / 8):
    * - 10 pseudobulks over the windows (``labels=``)
      - 1.61 / 0.23 / 0.078
      - 15.9 / 8.0 / refused
-     - 5.1 / 4.9
+     - 0.46 / 0.73
      - 136 / 95 / 96
    * - 128 cells dense over the windows
      - 0.96 / 0.16 / 0.082
@@ -952,9 +952,12 @@ Seconds at 1 / 8 / 32 threads (scipy at 1 / 8):
      - 4.3 / 4.7
      - not run
 
-Pseudobulks in the read are 21 times faster than from the sparse matrix on
-8 threads and 410 times faster than from one bigWig per cell, and the file
-is a sixteenth of the matrix's size; a tile of cut sites whose nonzero values
+The scipy pseudobulks were measured apart, by
+``benchmarks/readme_table/scatac.py``, which slices each window's rows and
+sums them per label; in that run figwig took 0.27 s on 8 threads with the
+same output, so it is 1.7 times faster than the matrix at its fastest, on 1
+thread. Pseudobulks in the read are 410 times faster than from one bigWig per
+cell, and the file is a sixteenth of the matrix's size; a tile of cut sites whose nonzero values
 are all 1 stores no values. Track order sums 10,246 tracks one block task
 at a time, and at 16 and 32 threads its per-thread output copies pass the
 8 GiB guard, so it is refused there. The scipy writer only sorts and
