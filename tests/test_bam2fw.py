@@ -16,6 +16,9 @@ import subprocess
 
 from pathlib import Path
 
+import tempfile
+import zlib
+
 import numpy
 import pytest
 
@@ -2282,3 +2285,692 @@ def test_crams_are_shared_among_processes(tmp_path):
 		Path(path).touch()
 	args = argparse.Namespace(filename=paths, mate_pairs=False)
 	assert figwig.bam2bw._plan(args, 4) == ([2], [0, 1], 2, 2)
+
+
+## Fragments counted a chromosome at a time (`figwig._stream`)
+
+import figwig._stream  # noqa: E402
+
+STREAM_SIZES = [("chrB", 1000), ("chrA", 700), ("chrC", 90), ("chrD", 5000)]
+
+
+def stream_rows(seed=0, n=400, order=("chrB", "chrA", "chrC", "chrD")):
+	"""Fragments grouped by chromosome in `order`, by default that of the
+	sizes, and sorted within each; their ends cross tile boundaries, and
+	some are outside the chromosome or become so with a shift."""
+
+	rng = numpy.random.default_rng(seed)
+	lengths = dict(STREAM_SIZES)
+	rows = []
+	for chrom in order:
+		size = lengths[chrom]
+		starts = numpy.sort(rng.integers(-3, size + 3, n))
+		for start in starts:
+			rows.append((chrom, int(start), int(start) + int(rng.integers(1, 60)),
+				"cell", 1))
+		# A hot base and a run of repeats.
+		rows += [(chrom, 5, 40, "cell", 1)] * 7
+	return rows
+
+
+@pytest.fixture
+def stream_sizes(tmp_path_factory):
+	path = tmp_path_factory.mktemp("stream") / "stream.chrom.sizes"
+	return str(write_chrom_sizes(path, STREAM_SIZES))
+
+
+@pytest.fixture(autouse=True)
+def temporary_folder(tmp_path_factory, monkeypatch):
+	"""A folder of each test's own for temporary files, so that the tests that
+	check that none is left do not find those of tests running beside them."""
+
+	monkeypatch.setattr(tempfile, "tempdir", str(tmp_path_factory.mktemp(
+		"temporary")))
+
+
+@pytest.fixture
+def spy(monkeypatch):
+	"""The chromosomes `count_chromosomes` emitted, in order, and how often
+	it was called."""
+
+	record = {"calls": 0, "emitted": []}
+	original = figwig._stream.count_chromosomes
+
+	def wrapper(filename, args, chroms, sizes, idx, name, threads, emit):
+		record["calls"] += 1
+
+		def watch(chrom, dense, parts):
+			record["emitted"].append((chrom, dense is not None))
+			emit(chrom, dense, parts)
+
+		return original(filename, args, chroms, sizes, idx, name, threads, watch)
+
+	monkeypatch.setattr(figwig._stream, "count_chromosomes", wrapper)
+	return record
+
+
+def read_everything(path):
+	reader = FigWigReader(path)
+	out = {}
+	for chrom, length in reader.chrom_sizes.items():
+		out[chrom] = reader.read(chrom, [0], length)
+	return [t["name"] for t in reader.tracks], out
+
+
+def whole_file_path(tmp_path, filenames, sizes, monkeypatch, *flags):
+	"""The file the whole-file reader writes."""
+
+	with monkeypatch.context() as patch:
+		patch.setattr(figwig._stream, "bam2fw_counts", lambda *args: False)
+		return bam2fw(tmp_path / "whole", filenames, sizes, *flags)
+
+
+def assert_same_values(a, b):
+	names_a, values_a = read_everything(a)
+	names_b, values_b = read_everything(b)
+	assert names_a == names_b
+	assert list(values_a) == list(values_b)
+	for chrom in values_a:
+		assert values_a[chrom].dtype == values_b[chrom].dtype
+		numpy.testing.assert_array_equal(values_a[chrom], values_b[chrom])
+
+
+@pytest.mark.parametrize("flags", [("-f",), ("-f", "-u"), ("-f", "-ps", "4",
+	"-ns", "-4"), ("-f", "-ps", "-6", "-ns", "9", "-u"), ("-3p",), (),
+	("-f", "-sf", "2.5"), ("-f", "-u", "-t", "16")])
+@pytest.mark.parametrize("name,cores", [("rows.tsv", "1"), ("rows.tsv.gz",
+	"1"), ("rows.tsv.gz", "3"), ("rows.tsv", "3")])
+def test_stream_is_the_whole_file_reader(tmp_path, stream_sizes, monkeypatch,
+		spy, flags, name, cores):
+	path = str(write_intervals(tmp_path / name, stream_rows()))
+	flags = flags + ("-t", "16") if "-t" not in flags else flags
+	flags = flags + ("-p", cores)
+	streamed = bam2fw(tmp_path / "stream", [path], stream_sizes, *flags)
+	assert spy["calls"] == 1
+	assert [chrom for chrom, _ in spy["emitted"]] == ["chrB", "chrA", "chrC",
+		"chrD"]
+	assert_same_values(streamed, whole_file_path(tmp_path, [path],
+		stream_sizes, monkeypatch, *flags))
+
+
+@pytest.mark.parametrize("order", [("chrC", "chrA", "chrD", "chrB"), ("chrD",
+	"chrC", "chrB", "chrA"), ("chrA", "chrC", "chrB"), ("chrB", "chrC", "chrA"),
+	("chrC",)])
+@pytest.mark.parametrize("cores", ["1", "3"])
+def test_chromosomes_out_of_the_order_of_the_sizes(tmp_path, stream_sizes,
+		monkeypatch, spy, order, cores):
+	"""The chromosomes of a file in another order than the sizes' are read in
+	the order of the sizes, once, and the file is the one of the whole-file
+	reader."""
+
+	path = str(write_intervals(tmp_path / "rows.tsv", stream_rows(11,
+		order=order)))
+	streamed = bam2fw(tmp_path / "stream", [path], stream_sizes, "-f", "-p",
+		cores)
+	assert [chrom for chrom, _ in spy["emitted"]] == [chrom for chrom, _ in
+		STREAM_SIZES if chrom in order]
+	assert_same_values(streamed, whole_file_path(tmp_path, [path],
+		stream_sizes, monkeypatch, "-f", "-p", cores))
+	with open(streamed, "rb") as a, open(str(tmp_path / "whole" / "out.fw"),
+			"rb") as b:
+		assert a.read() == b.read()
+	assert [name for name in os.listdir(tempfile.gettempdir()) if name.startswith(
+		"figwig-bam2fw-")] == []
+
+
+@pytest.mark.parametrize("bases", [0, 10**9])
+def test_dense_and_sorted_counting_agree(tmp_path, stream_sizes, monkeypatch,
+		spy, bases):
+	"""Every chromosome is counted in an array, or every one by sorting its
+	keys."""
+
+	monkeypatch.setattr(figwig._stream, "_SPARSE_BASES", bases)
+	path = str(write_intervals(tmp_path / "rows.tsv", stream_rows(1)))
+	streamed = bam2fw(tmp_path / "stream", [path], stream_sizes, "-f", "-ns",
+		"2", "-p", "1")
+	assert {dense for _, dense in spy["emitted"]} == {bases > 0}
+	assert_same_values(streamed, whole_file_path(tmp_path, [path],
+		stream_sizes, monkeypatch, "-f", "-ns", "2", "-p", "1"))
+
+
+@pytest.mark.parametrize("bases", [0, 10**9])
+@pytest.mark.parametrize("cores", ["1", "3"])
+def test_chromosomes_written_in_slices(tmp_path, stream_sizes, monkeypatch,
+		capsys, bases, cores):
+	"""A chromosome extracted a tile at a time, from an array or from its keys,
+	gives the file and the discarded entries of one extracted whole."""
+
+	monkeypatch.setattr(figwig._stream, "_SPARSE_BASES", bases)
+	path = str(write_intervals(tmp_path / "rows.tsv", stream_rows(6)))
+	flags = ("-f", "-t", "1024", "-sf", "2.5", "-p", cores)
+	whole = bam2fw(tmp_path / "one", [path], stream_sizes, *flags)
+	said = capsys.readouterr().out
+	monkeypatch.setattr(figwig._stream, "_SLICE", 1024)
+	sliced = bam2fw(tmp_path / "many", [path], stream_sizes, *flags)
+	assert capsys.readouterr().out == said
+	assert "discarded" in said
+	with open(sliced, "rb") as a, open(whole, "rb") as b:
+		assert a.read() == b.read()
+
+
+def test_dense_counts_turn_into_64_bit(tmp_path, stream_sizes, monkeypatch):
+	monkeypatch.setattr(figwig._stream, "_SPARSE_BASES", 10**9)
+	monkeypatch.setattr(figwig._stream, "_LIMIT", 50)
+	path = str(write_intervals(tmp_path / "rows.tsv", stream_rows(2)))
+	seen = []
+	original = figwig._stream._write_counts
+
+	def watch(writer, track, chrom, size, counts, *args):
+		seen.append(counts.dtype)
+		return original(writer, track, chrom, size, counts, *args)
+
+	monkeypatch.setattr(figwig._stream, "_write_counts", watch)
+	streamed = bam2fw(tmp_path / "stream", [path], stream_sizes, "-f", "-p", "1")
+	assert numpy.dtype("uint64") in seen
+	assert_same_values(streamed, whole_file_path(tmp_path, [path],
+		stream_sizes, monkeypatch, "-f", "-p", "1"))
+
+
+def test_stream_across_blocks_and_units(tmp_path, stream_sizes, monkeypatch):
+	"""Blocks and units that end in the middle of a chromosome, and a
+	chromosome that starts in the middle of one."""
+
+	rows = stream_rows(3, n=900)
+	plain = str(write_intervals(tmp_path / "rows.tsv", rows))
+	import pysam
+	os.makedirs(tmp_path / "gz")
+	bgzf = str(tmp_path / "gz" / "rows.tsv.gz")
+	pysam.tabix_compress(plain, bgzf)
+	whole = whole_file_path(tmp_path, [plain], stream_sizes, monkeypatch, "-f",
+		"-p", "1")
+	monkeypatch.setattr(figwig.bam2bw, "_INTERVAL_BLOCK", 100)
+	small = bam2fw(tmp_path / "blocks", [plain], stream_sizes, "-f", "-p", "1")
+	assert_same_values(small, whole)
+	monkeypatch.setattr(figwig.bam2bw, "_IV_UNIT_BLOCKS", 1)
+	units = bam2fw(tmp_path / "units", [bgzf], stream_sizes, "-f", "-p", "4")
+	assert_same_values(units, whole)
+
+
+def test_stream_several_files(tmp_path, stream_sizes, monkeypatch, spy):
+	first = str(write_intervals(tmp_path / "first.tsv", stream_rows(4)))
+	import pysam
+	second = str(write_intervals(tmp_path / "second.tsv", stream_rows(5,
+		order=("chrA", "chrD"))))
+	pysam.tabix_compress(second, second + ".gz")
+	second += ".gz"
+	streamed = bam2fw(tmp_path / "stream", [first, second], stream_sizes, "-f",
+		"-p", "2")
+	assert spy["calls"] == 2
+	assert_same_values(streamed, whole_file_path(tmp_path, [first, second],
+		stream_sizes, monkeypatch, "-f", "-p", "2"))
+	# A gzip file that is not BGZF is read on one thread by a process of the
+	# pool, beside the others, and the files go through the whole-file reader.
+	plain_gz = str(write_intervals(tmp_path / "plain.tsv.gz", stream_rows(6)))
+	bam2fw(tmp_path / "pooled", [first, plain_gz], stream_sizes, "-f", "-p", "2")
+	assert spy["calls"] == 2
+
+
+def test_stream_reports_what_is_outside_the_sizes(tmp_path, stream_sizes,
+		monkeypatch, capsys):
+	rows = stream_rows(6) + [("chrB", 5000, 5010, "cell", 1)]
+	rows.sort(key=lambda row: ["chrB", "chrA", "chrC", "chrD"].index(row[0]))
+	path = str(write_intervals(tmp_path / "rows.tsv", rows))
+	bam2fw(tmp_path / "stream", [path], stream_sizes, "-f", "-ns", "3")
+	streamed = capsys.readouterr().out
+	whole_file_path(tmp_path, [path], stream_sizes, monkeypatch, "-f", "-ns",
+		"3")
+	whole = capsys.readouterr().out
+	assert "fell outside" in streamed
+	assert sorted(streamed.split(" (")[1].split(", ")) == sorted(whole.split(
+		" (")[1].split(", "))
+	assert streamed.split(" ")[0] == whole.split(" ")[0]
+
+
+def test_stream_names_chromosomes_not_in_the_sizes(tmp_path, stream_sizes,
+		capsys):
+	rows = stream_rows(7) + [("chrZ", 5, 50, "cell", 1)]
+	path = str(write_intervals(tmp_path / "rows.tsv", rows))
+	bam2fw(tmp_path / "stream", [path], stream_sizes, "-f", "-v")
+	assert "chrZ encountered in input but not in FASTA/chrom sizes." in \
+		capsys.readouterr().out
+
+
+def test_unsorted_file_is_read_as_a_whole(tmp_path, stream_sizes, monkeypatch,
+		spy, capsys):
+	"""A chromosome that comes back leaves nothing of the streamed attempt,
+	and the file is counted as before."""
+
+	rows = stream_rows(8)
+	rows = rows[:200] + [("chrA", 10, 30, "cell", 1)] + rows[200:]
+	path = str(write_intervals(tmp_path / "rows.tsv", rows))
+	out = str(tmp_path / "out")
+	main(["bam2fw", path, "-s", stream_sizes, "-n", out, "-f", "-p", "2", "-v"])
+	assert spy["calls"] == 1
+	assert "counting" in capsys.readouterr().out
+	assert_same_values(out + ".fw", whole_file_path(tmp_path, [path],
+		stream_sizes, monkeypatch, "-f", "-p", "2"))
+	assert [name for name in os.listdir(tmp_path) if name.startswith("out")] == [
+		"out.fw"]
+
+
+def test_unsorted_positions_within_chromosomes_are_streamed(tmp_path,
+		stream_sizes, monkeypatch, spy):
+	rng = numpy.random.default_rng(9)
+	rows = stream_rows(9)
+	groups = {}
+	for row in rows:
+		groups.setdefault(row[0], []).append(row)
+	rows = []
+	for chrom, group in groups.items():
+		rng.shuffle(group)
+		rows += group
+	path = str(write_intervals(tmp_path / "rows.tsv.gz", rows))
+	streamed = bam2fw(tmp_path / "stream", [path], stream_sizes, "-f", "-p", "2")
+	assert len(spy["emitted"]) == 4
+	assert_same_values(streamed, whole_file_path(tmp_path, [path],
+		stream_sizes, monkeypatch, "-f", "-p", "2"))
+
+
+def test_stream_leaves_other_runs_to_the_whole_file_reader(tmp_path, bam,
+		other_bam, sizes, tsv_gz, monkeypatch, spy):
+	bam2fw(tmp_path / "bam", [bam], sizes, "-f")
+	bam2fw(tmp_path / "depth", [tsv_gz], sizes, "-f", "-r")
+	bam2fw(tmp_path / "coverage", [tsv_gz], sizes, "-c", "-r")
+	bam2fw(tmp_path / "mixed", [tsv_gz, other_bam], sizes, "-f")
+	assert spy["calls"] == 0
+	bam2fw(tmp_path / "tsv", [tsv_gz], sizes, "-f")
+	assert spy["calls"] == 1
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+def test_stream_falls_back_on_lines_only_the_per_line_loop_reads(tmp_path,
+		stream_sizes, monkeypatch, spy):
+	rows = stream_rows(10)
+	rows.insert(30, ("chrC", "12.0", "40.0", "cell", 1))
+	path = str(write_intervals(tmp_path / "rows.tsv", rows))
+	out = bam2fw(tmp_path / "stream", [path], stream_sizes, "-f", "-p", "1")
+	assert_same_values(out, whole_file_path(tmp_path, [path], stream_sizes,
+		monkeypatch, "-f", "-p", "1"))
+
+
+def test_stream_memory_does_not_follow_the_fragments(tmp_path, stream_sizes):
+	"""Peak memory of counting a chromosome, a hundred times over, with
+	tracemalloc: the second hundred thousand fragments cost nothing."""
+
+	import tracemalloc
+
+	args = figwig.bam2fw._parser("figwig bam2fw").parse_args(["x.tsv", "-s",
+		"y", "-n", "z", "-f", "-p", "1"])
+	chroms, sizes = ["chrA"], [100_000]
+
+	def peak(n):
+		rng = numpy.random.default_rng(0)
+		starts = numpy.sort(rng.integers(0, 99_000, n))
+		rows = [("chrA", int(s), int(s) + 50) for s in starts]
+		path = str(write_intervals(tmp_path / "{}.tsv".format(n), rows))
+		tracemalloc.start()
+		figwig._stream.count_chromosomes(path, args, chroms, sizes, 0, "x", 1,
+			lambda *args: None)
+		_, high = tracemalloc.get_traced_memory()
+		tracemalloc.stop()
+		return high
+
+	small, large = peak(20_000), peak(200_000)
+	assert large < 2 * small + 2_000_000
+
+
+@pytest.mark.parametrize("flags", [("-u",), (), ("-u", "-ps", "-2", "-ns", "3"),
+	("-u", "-sf", "2.5"), ("-u", "-t", "1024")])
+@pytest.mark.parametrize("cores", ["1", "3"])
+@pytest.mark.parametrize("bases", [0, 10**9])
+def test_stream_coverage(tmp_path, stream_sizes, monkeypatch, spy, capsys, flags,
+		cores, bases):
+	"""Coverage counted a chromosome at a time, in an array of events or by
+	sorting them, gives the file and the message of the whole-file reader."""
+
+	monkeypatch.setattr(figwig._stream, "_SPARSE_BASES", bases)
+	path = str(write_intervals(tmp_path / "rows.tsv", stream_rows(7)))
+	flags = ("-c",) + flags + ("-p", cores)
+	whole = whole_file_path(tmp_path, [path], stream_sizes, monkeypatch, *flags)
+	said = capsys.readouterr().out
+	streamed = bam2fw(tmp_path / "stream", [path], stream_sizes, *flags)
+	assert spy["calls"] == 1
+	assert {dense for _, dense in spy["emitted"]} == {bases > 0}
+	assert capsys.readouterr().out == said
+	with open(streamed, "rb") as a, open(whole, "rb") as b:
+		assert a.read() == b.read()
+
+
+@pytest.mark.parametrize("flags", [("-u",), ()])
+def test_stream_coverage_out_of_order_and_64_bit(tmp_path, stream_sizes,
+		monkeypatch, flags):
+	monkeypatch.setattr(figwig._stream, "_SPARSE_BASES", 10**9)
+	monkeypatch.setattr(figwig._stream, "_EVENT_LIMIT", 50)
+	path = str(write_intervals(tmp_path / "rows.tsv", stream_rows(8,
+		order=("chrD", "chrA", "chrB"))))
+	second = str(write_intervals(tmp_path / "more.tsv", stream_rows(9)))
+	flags = ("-c",) + flags + ("-p", "3")
+	streamed = bam2fw(tmp_path / "stream", [path, second], stream_sizes, *flags)
+	whole = whole_file_path(tmp_path, [path, second], stream_sizes, monkeypatch,
+		*flags)
+	with open(streamed, "rb") as a, open(whole, "rb") as b:
+		assert a.read() == b.read()
+
+
+def cell_rows(seed, n=300):
+	"""Fragments of a few hundred cells, grouped by no chromosome order."""
+
+	rng = numpy.random.default_rng(seed)
+	rows = []
+	for _ in range(n):
+		chrom, size = STREAM_SIZES[int(rng.integers(len(STREAM_SIZES)))]
+		start = int(rng.integers(-3, size))
+		rows.append((chrom, start, start + int(rng.integers(1, 60)),
+			"cell{}".format(int(rng.integers(40))), 1))
+	return rows
+
+
+@pytest.mark.parametrize("flags", [("-f",), ("-f", "-r", "-sf", "2.5"), (),
+	("-f", "--groups", "7"), ("-f", "--cells")])
+@pytest.mark.parametrize("cores", ["1", "3"])
+@pytest.mark.parametrize("name", ["rows.tsv", "rows.tsv.gz"])
+def test_barcode_keys_on_disk(tmp_path, stream_sizes, monkeypatch, capsys,
+		flags, cores, name):
+	"""Keys kept in files give the file and the messages of keys held in
+	memory, and leave nothing behind."""
+
+	import pysam
+	rows = sorted(cell_rows(1), key=lambda row: (row[0], row[1]))
+	plain = str(write_intervals(tmp_path / "rows.tsv", rows))
+	other = str(write_intervals(tmp_path / "other.tsv", sorted(cell_rows(2),
+		key=lambda row: (row[0], row[1]))))
+	path = plain
+	if name.endswith(".gz"):
+		path = str(tmp_path / name)
+		pysam.tabix_compress(plain, path)
+	if "--cells" in flags:
+		cells = tmp_path / "cells.tsv"
+		cells.write_text("barcode\n" + "".join("cell{}\n".format(k) for k in
+			range(0, 40, 2)))
+		flags = flags + (str(cells),)
+	flags = ("--barcode-column", "4", "-p", cores) + flags
+	monkeypatch.setattr(figwig.bam2bw, "_IV_UNIT_BLOCKS", 1)
+
+	held = bam2fw(tmp_path / "held", [path, other], stream_sizes, *flags)
+	said = capsys.readouterr().out
+	monkeypatch.setattr(figwig._cells, "_HELD_KEYS", 100)
+	spilled = bam2fw(tmp_path / "spilled", [path, other], stream_sizes, *flags)
+	assert capsys.readouterr().out == said
+	with open(spilled, "rb") as a, open(held, "rb") as b:
+		assert a.read() == b.read()
+	assert [name for name in os.listdir(tempfile.gettempdir()) if name.startswith(
+		"figwig-cells-")] == []
+
+
+@pytest.mark.parametrize("cores", ["1", "3"])
+def test_plain_gzip_out_of_order_is_read_again(tmp_path, stream_sizes,
+		monkeypatch, spy, cores):
+	"""A gzip file that is not BGZF cannot be read from the middle, so each
+	chromosome is kept until the file ends."""
+
+	order = ("chrD", "chrA", "chrB")
+	path = str(write_intervals(tmp_path / "rows.tsv.gz", stream_rows(12,
+		order=order)))
+	streamed = bam2fw(tmp_path / "stream", [path], stream_sizes, "-f", "-p",
+		cores)
+	assert [chrom for chrom, _ in spy["emitted"]][-len(order):] == list(order)
+	whole = whole_file_path(tmp_path, [path], stream_sizes, monkeypatch, "-f",
+		"-p", cores)
+	with open(streamed, "rb") as a, open(whole, "rb") as b:
+		assert a.read() == b.read()
+
+
+@pytest.mark.parametrize("end", [True, False])
+@pytest.mark.parametrize("compressed", [True, False])
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_segments_in_the_order_of_the_sizes(tmp_path, end, compressed, seed):
+	"""Files of many BGZF blocks, with chromosomes of one line and of many:
+	the segments hold every line once, a chromosome at a time."""
+
+	import pysam
+	from figwig._order import plan
+	from figwig._order import units
+
+	rng = numpy.random.default_rng(seed)
+	chroms = ["chr{}".format(k) for k in range(1, 13)]
+	present = sorted(rng.choice(chroms, 9, replace=False).tolist()) + ["un1",
+		"un2"]
+	lines = ["# a header\n"]
+	for chrom in present:
+		n = int(rng.choice([1, 2, 3000, 40000]))
+		lines += ["{}\t{}\t{}\tAAAC-1\t1\n".format(chrom, k, k + 7) for k in
+			range(n)]
+	text = "".join(lines)
+	if not end:
+		text = text[:-1]
+	path = tmp_path / "rows.tsv"
+	path.write_text(text)
+	if compressed:
+		packed = str(tmp_path / "rows.tsv.gz")
+		pysam.tabix_compress(str(path), packed)
+		path = packed
+
+	segments = plan(str(path), compressed, chroms)
+	assert segments is not None
+	got = bytearray()
+	with open(path, "rb") as handle:
+		for unit in units(handle, compressed, segments):
+			if isinstance(unit, tuple):
+				data, spans = unit
+				for at, size in spans:
+					got += zlib.decompress(bytes(data[at:at + size]), 31)
+			else:
+				got += unit
+
+	expected = [line for chrom in chroms + ["un1", "un2"] for line in
+		text.splitlines() if line.split("\t")[0] == chrom]
+	assert [line for line in got.decode().splitlines() if line and line[0]
+		!= "#"] == expected
+
+
+def test_no_segments_for_files_in_order_or_not_grouped(tmp_path):
+	from figwig._order import plan
+
+	for k, order in enumerate((["chrA", "chrB"], ["chrB", "chrA", "chrB"])):
+		path = tmp_path / "{}.tsv".format(k)
+		path.write_text("".join("{}\t1\t5\n".format(chrom) for chrom in order))
+		assert plan(str(path), False, ["chrA", "chrB"]) is None
+
+
+@pytest.mark.parametrize("cores", ["1", "3"])
+@pytest.mark.parametrize("flags", [(), ("-f", "-u"), ("-c", "-u")])
+def test_a_chromosome_interleaved_within_a_block(tmp_path, stream_sizes,
+		monkeypatch, flags, cores):
+	"""A file that leaves a chromosome and comes back to it within one block,
+	ending on it, is read as a whole."""
+
+	path = str(write_intervals(tmp_path / "rows.tsv", [("chrB", 10, 20),
+		("chrA", 30, 40), ("chrB", 50, 60)]))
+	streamed = bam2fw(tmp_path / "stream", [path], stream_sizes, *flags, "-p",
+		cores)
+	whole = whole_file_path(tmp_path, [path], stream_sizes, monkeypatch,
+		*flags, "-p", cores)
+	with open(streamed, "rb") as a, open(whole, "rb") as b:
+		assert a.read() == b.read()
+
+
+@pytest.mark.parametrize("cores", ["1", "3"])
+def test_discarded_entries_are_listed_in_the_order_of_the_sizes(tmp_path,
+		stream_sizes, capsys, cores):
+	"""Also from a gzip file whose chromosomes come in another order."""
+
+	path = str(write_intervals(tmp_path / "rows.tsv.gz", [("chrA", -5, 20),
+		("chrB", -5, 20)]))
+	bam2fw(tmp_path / "stream", [path], stream_sizes, "-p", cores)
+	assert "(chrB: 1, chrA: 1)" in capsys.readouterr().out
+
+
+def test_sizes_with_many_sequences_are_read_as_a_whole(tmp_path, stream_sizes,
+		monkeypatch, spy):
+	monkeypatch.setattr(figwig._stream, "_MOST_CHROMS", len(STREAM_SIZES) - 1)
+	path = str(write_intervals(tmp_path / "rows.tsv", stream_rows(13)))
+	bam2fw(tmp_path / "stream", [path], stream_sizes)
+	assert spy["emitted"] == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a file size limit")
+def test_barcode_keys_that_do_not_fit_on_disk_raise(monkeypatch):
+	"""A key file cut short by a full disk is an error, not fewer counts."""
+
+	import resource
+	from figwig._cells import _Held
+	from figwig._cells import _Keys
+
+	monkeypatch.setattr(figwig._cells, "_HELD_KEYS", 1)
+	keys = _Keys(_Held(), 40, True)
+	soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+	resource.setrlimit(resource.RLIMIT_FSIZE, (1000, hard))
+	try:
+		with pytest.raises(OSError, match="figwig-cells-"):
+			keys.add(numpy.arange(200, dtype=numpy.int64))
+	finally:
+		resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+
+
+# How a file reaches `count_chromosomes`: read in blocks on one core, in units
+# on threads, as a gzip stream, with its chromosomes read in the order of the
+# sizes, or twice with each chromosome kept in a temporary file.
+LEFT_OUT_ROUTES = ["blocks", "units", "bgzf units", "gzip", "gzip on threads",
+	"bgzf then gzip", "reordered", "reordered bgzf", "spilled"]
+
+
+def write_route(folder, rows, route, monkeypatch):
+	"""The rows as a file that `route` reads, and the flags for it."""
+
+	import pysam
+
+	folder.mkdir()
+	plain = str(write_intervals(folder / "rows.tsv", rows))
+	monkeypatch.setattr(figwig.bam2bw, "_IV_UNIT_BYTES", 500)
+	monkeypatch.setattr(figwig.bam2bw, "_IV_UNIT_BLOCKS", 1)
+	monkeypatch.setattr(figwig.bam2bw, "_INTERVAL_BLOCK", 100)
+	cores = "1" if route in ("blocks", "gzip", "spilled") else "3"
+	path = plain + ".gz"
+	if route in ("blocks", "units", "reordered"):
+		path = plain
+	elif route in ("bgzf units", "reordered bgzf"):
+		pysam.tabix_compress(plain, path)
+	elif route == "bgzf then gzip":
+		text = Path(plain).read_bytes()
+		cut = text.index(b"\n", len(text) // 2) + 1
+		Path(plain).write_bytes(text[:cut])
+		pysam.tabix_compress(plain, path)
+		with open(path, "ab") as handle:
+			handle.write(gzip.compress(text[cut:]))
+	else:
+		Path(path).write_bytes(gzip.compress(Path(plain).read_bytes()))
+	return path, ("-p", cores)
+
+
+@pytest.mark.parametrize("coverage", [False, True])
+@pytest.mark.parametrize("route", LEFT_OUT_ROUTES)
+def test_stream_reports_lines_left_out(tmp_path, stream_sizes, monkeypatch, spy,
+		capsys, route, coverage):
+	"""A file counted a chromosome at a time gives the warning, and the bytes,
+	of the whole-file reader."""
+
+	order = ("chrA", "chrB", "chrD") if route in ("reordered", "reordered bgzf",
+		"spilled") else ("chrB", "chrA", "chrD")
+	rows = stream_rows(12, n=5000 if "bgzf" in route else 400, order=order)
+	kept = len(rows)
+	middle = [row[0] for row in rows].index(order[1])
+	rows[middle:middle] = [("B", 5, 50, "cell", 1)] * 300
+	rows += [("chrZ", 5, 50, "cell", 1)] * 2
+	path, flags = write_route(tmp_path / "in", rows, route, monkeypatch)
+	flags += ("-c", "-u") if coverage else ("-f",)
+
+	streamed = bam2fw(tmp_path / "stream", [path], stream_sizes, *flags)
+	assert spy["calls"] == (2 if route == "spilled" else 1)
+	message = capsys.readouterr().err
+	assert message.startswith("figwig bam2fw: warning: 302 of the {:,} lines of {} "
+		"(".format(kept + 302, path))
+	assert "left out: B (300), chrZ (2). The sizes name these chromosomes " \
+		"differently ('B' is 'chrB')" in message
+	assert message.count("\n") == 1
+
+	whole = whole_file_path(tmp_path, [path], stream_sizes, monkeypatch, *flags)
+	assert capsys.readouterr().err == message
+	assert Path(streamed).read_bytes() == Path(whole).read_bytes()
+
+
+@pytest.mark.parametrize("coverage", [False, True])
+@pytest.mark.parametrize("route", [route for route in LEFT_OUT_ROUTES if route
+	not in ("reordered", "reordered bgzf", "spilled")])
+def test_stream_refuses_a_file_with_no_line_kept(tmp_path, stream_sizes,
+		monkeypatch, spy, route, coverage):
+	"""The file at the output's path is left as it was, and the refusal does
+	not read the file a second time."""
+
+	rows = [(row[0][3:],) + row[1:] for row in stream_rows(13, n=5000 if "bgzf" in
+		route else 400)]
+	path, flags = write_route(tmp_path / "in", rows, route, monkeypatch)
+	monkeypatch.setattr(figwig.bam2bw, "read_files", None)
+	out = tmp_path / "out" / "out.fw"
+	out.parent.mkdir()
+	out.write_bytes(b"before")
+	flags += ("-c", "-u") if coverage else ("-f",)
+	with pytest.raises(SystemExit, match=r"^figwig bam2fw: {0:,} of the {0:,} "
+			r"lines of .* \(100%\) are on chromosomes not in .*'B' is 'chrB'".format(
+			len(rows))):
+		main(["bam2fw", path, "-s", stream_sizes, "-n", str(out)[:-3], "--force",
+			*flags])
+	assert spy["calls"] == 1 and spy["emitted"] == []
+	assert out.read_bytes() == b"before"
+	assert os.listdir(out.parent) == ["out.fw"]
+
+
+@pytest.mark.parametrize("cores", ["1", "3"])
+def test_stream_lines_left_out_of_several_files(tmp_path, stream_sizes, spy,
+		capsys, cores):
+	"""Each file has a warning of its own, and one with no line kept refuses
+	them all once the ones before it are counted."""
+
+	paths = []
+	for k, extra in enumerate((1, 0, 3)):
+		paths.append(str(write_intervals(tmp_path / "f{}.tsv".format(k),
+			stream_rows(k) + [("chrZ", 5, 50, "cell", 1)] * extra)))
+	bam2fw(tmp_path / "all", paths, stream_sizes, "-f", "-p", cores)
+	assert spy["calls"] == 3
+	assert [line.split(" are on ")[0].split(" (")[0] for line in
+		capsys.readouterr().err.splitlines()] == ["figwig bam2fw: warning: {} of "
+		"the {:,} lines of {}".format(n, len(stream_rows()) + n, paths[k]) for k, n
+		in ((0, 1), (2, 3))]
+
+	paths[1] = str(write_intervals(tmp_path / "none.tsv", [("chrZ", 5, 50, "cell",
+		1)]))
+	with pytest.raises(SystemExit, match="1 of the 1 lines of .*none.tsv"):
+		bam2fw(tmp_path / "none", paths, stream_sizes, "-f", "-p", cores)
+	assert os.listdir(tmp_path / "none") == []
+
+
+@pytest.mark.parametrize("route", [route for route in LEFT_OUT_ROUTES if route
+	!= "bgzf then gzip"])
+def test_lines_left_out_with_barcode_keys_on_disk(tmp_path, stream_sizes,
+		monkeypatch, capsys, route):
+	"""--barcode-column gives one warning whether its keys are kept in memory
+	or on disk. It refuses a BGZF file that goes on as plain gzip."""
+
+	import figwig._cells
+
+	rows = stream_rows(14, n=5000 if "bgzf" in route else 400)
+	kept = len(rows)
+	rows[50:50] = [("B", 5, 50, "cell", 1)] * 300
+	path, flags = write_route(tmp_path / "in", rows, route, monkeypatch)
+	outputs = []
+	for held in (1 << 26, 100):
+		monkeypatch.setattr(figwig._cells, "_HELD_KEYS", held)
+		outputs.append(Path(bam2fw(tmp_path / str(held), [path], stream_sizes, "-f",
+			"--barcode-column", "4", *flags)).read_bytes())
+		assert "warning: 300 of the {:,} lines of {} (".format(kept + 300, path) in \
+			capsys.readouterr().err
+	assert outputs[0] == outputs[1]

@@ -1999,21 +1999,24 @@ def _text_units(handle):
 		yield text
 
 
-def _scan_units(filename, compressed, scan, table, mode, args, bar, threads):
-	"""The keys, the missing names and the lines counted per name (see
-	_tally) of a tsv/bed file, as the single-threaded loop in _read_intervals
-	finds them, scanned by `threads` threads. Leaves `table` unchanged.
-	Raises _UnsupportedIntervals, or _NotBlockGzip when the file has to be
-	read as a stream instead."""
+def _iter_units(filename, compressed, scan, table, mode, args, bar, threads,
+	missing, tables, reorder=None):
+	"""The keys of a tsv/bed file's units in file order, one array per unit
+	and one for each line cut by the end of a unit, scanned by `threads`
+	threads and handed over as each is done; the names not in the sizes are
+	added to the list `missing`, with repeats, in the order encountered, and
+	every copy of `table` scanned with to the list `tables`, for its line
+	counts (see _tally), which are whole once the last array is handed over.
+	Leaves `table` unchanged. Raises _UnsupportedIntervals, or
+	_NotBlockGzip when the file has to be read as a stream instead. `reorder`,
+	given the open file, yields the units to scan instead of the file's."""
 
 	from concurrent.futures import ThreadPoolExecutor
 
 	local = threading.local()
-	# Every copy of the table the threads scan with, for their line counts.
-	tables = []
 
 	def work(unit, first):
-		text = _inflate_unit(*unit) if compressed else unit
+		text = _inflate_unit(*unit) if isinstance(unit, tuple) else unit
 
 		# The text before the first newline ends the line the unit before
 		# began; a unit without one lies inside a single line.
@@ -2037,8 +2040,6 @@ def _scan_units(filename, compressed, scan, table, mode, args, bar, threads):
 
 		return True, bytes(text[:start]), bytes(text[end:]), keys[:n_keys], n_lines, names
 
-	parts = []
-	missing = []
 	carry = bytearray()
 	carry_table = table.copy()
 	tables.append(carry_table)
@@ -2049,8 +2050,8 @@ def _scan_units(filename, compressed, scan, table, mode, args, bar, threads):
 		keys, n_keys, n_lines = _scan_lines(scan, numpy.frombuffer(carry,
 			dtype=numpy.uint8), 0, len(carry), keys, 0, carry_table, missing,
 			mode, args)
-		parts.append(keys[:n_keys])
 		bar.update(n_lines)
+		return keys[:n_keys]
 
 	def collect(result):
 		nonlocal carry
@@ -2059,34 +2060,107 @@ def _scan_units(filename, compressed, scan, table, mode, args, bar, threads):
 		carry += head
 		if split:
 			if len(carry) > 0:
-				scan_carry()
+				yield scan_carry()
 
 			carry = bytearray(tail)
-			parts.append(keys)
 			missing.extend(names)
 			bar.update(n_lines)
+			yield keys
 
 	pool = ThreadPoolExecutor(threads)
 	try:
 		with open(filename, "rb", buffering=0) as handle:
-			units = _bgzf_units(handle) if compressed else _text_units(handle)
+			if reorder is not None:
+				units = reorder(handle)
+			else:
+				units = _bgzf_units(handle) if compressed else _text_units(handle)
 
 			pending = collections.deque()
 			for k, unit in enumerate(units):
 				pending.append(pool.submit(work, unit, k == 0))
 				if len(pending) > 2 * threads:
-					collect(pending.popleft().result())
+					yield from collect(pending.popleft().result())
 
 			while pending:
-				collect(pending.popleft().result())
+				yield from collect(pending.popleft().result())
 
 		if len(carry) > 0:
-			scan_carry()
+			yield scan_carry()
 	finally:
 		pool.shutdown(wait=True, cancel_futures=True)
 
+
+def _scan_units(filename, compressed, scan, table, mode, args, bar, threads):
+	"""The keys, the missing names and the lines counted per name (see
+	_tally) of a tsv/bed file, as the single-threaded loop in _read_intervals
+	finds them, scanned by `threads` threads. Leaves `table` unchanged.
+	Raises _UnsupportedIntervals, or _NotBlockGzip when the file has to be
+	read as a stream instead."""
+
+	missing, tables = [], []
+	parts = list(_iter_units(filename, compressed, scan, table, mode, args,
+		bar, threads, missing, tables))
+
 	keys = numpy.concatenate(parts) if parts else numpy.empty(0, dtype=numpy.int64)
 	return keys, list(dict.fromkeys(missing)), _tally(tables)
+
+
+def _interval_setup(args, chroms):
+	"""What reading a tsv/bed file takes, as (scan, table, mode): the
+	compiled scanner, the table of the names in `chroms`, whose slots are
+	their places in it, and what to record. Raises _UnsupportedIntervals
+	where the per-line loop must be used."""
+
+	scan = _interval_scanner()
+
+	if max(abs(args.pos_shift), abs(args.neg_shift)) >= 1 << 38:
+		raise _UnsupportedIntervals()
+	if len(chroms) >= 1 << 22:
+		raise _UnsupportedIntervals()
+
+	table = _NameTable(len(chroms))
+	for slot, chrom in enumerate(chroms):
+		data = chrom.encode('utf-8')
+		if len(data) > 0 and min(data) >= 33 and max(data) <= 126:
+			table.add(data, slot)
+
+	mode = 3 if args.coverage else (2 if args.fragments else (1 if
+		args.three_prime else 0))
+	return scan, table, mode
+
+
+def _iter_blocks(handle, scan, table, mode, args, bar, missing):
+	"""The keys of a tsv/bed file read from `handle` on this thread, one
+	array per block of _INTERVAL_BLOCK bytes, valid until the next is asked
+	for; the names not in the sizes are added to the list `missing`, and the
+	lines of each name are counted in `table` (see _tally). Raises
+	_UnsupportedIntervals."""
+
+	keys = numpy.empty(1 << 22, dtype=numpy.int64)
+	pending = bytearray()
+	while True:
+		block = handle.read(_INTERVAL_BLOCK)
+		pending += block
+
+		if len(block) > 0:
+			end = pending.rfind(b'\n') + 1
+			if end == 0:
+				continue
+		else:
+			end = len(pending)
+
+		buf = numpy.frombuffer(pending, dtype=numpy.uint8)
+		keys, n_keys, n_lines = _scan_lines(scan, buf, 0, end, keys, 0, table,
+			missing, mode, args)
+
+		bar.update(n_lines)
+		del buf
+		del pending[:end]
+		if n_keys > 0:
+			yield keys[:n_keys]
+
+		if len(block) == 0:
+			return
 
 
 def _read_intervals(filename, args, chroms, idx, name, threads=1):
@@ -2105,21 +2179,7 @@ def _read_intervals(filename, args, chroms, idx, name, threads=1):
 	raised, when the per-line loop must be used instead.
 	"""
 
-	scan = _interval_scanner()
-
-	if max(abs(args.pos_shift), abs(args.neg_shift)) >= 1 << 38:
-		raise _UnsupportedIntervals()
-	if len(chroms) >= 1 << 22:
-		raise _UnsupportedIntervals()
-
-	table = _NameTable(len(chroms))
-	for slot, chrom in enumerate(chroms):
-		data = chrom.encode('utf-8')
-		if len(data) > 0 and min(data) >= 33 and max(data) <= 126:
-			table.add(data, slot)
-
-	mode = 3 if args.coverage else (2 if args.fragments else (1 if
-		args.three_prime else 0))
+	scan, table, mode = _interval_setup(args, chroms)
 	compressed = filename[-4:] not in ('.tsv', '.bed')
 
 	if compressed:

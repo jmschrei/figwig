@@ -34,7 +34,12 @@ whatever the number of threads.
 """
 
 import collections
+import os
+import shutil
+import tempfile
+import weakref
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy
 
@@ -523,10 +528,130 @@ def _inflate_blocks(inflate, data, spans):
 	return text
 
 
-def _scan_file_units(state, compressed, bar, threads):
+# The keys held in memory, over every file, before they go to disk: 8 bytes
+# each, and about 40 while they are counted.
+_HELD_KEYS = 1 << 26
+# The chromosomes of keys on disk counted before they are asked for, at most.
+_AHEAD = 3
+
+
+class _Held:
+	"""The keys kept in memory by the files read so far."""
+
+	def __init__(self):
+		self.n = 0
+
+
+class _Keys:
+	"""The keys of one file's units. They stay in memory while every file's
+	are no more than `_HELD_KEYS`; past that, this file's are appended to a
+	file per chromosome in a temporary directory, under TMPDIR, so that the
+	memory does not grow with the fragments."""
+
+	def __init__(self, held, shift, presorted):
+		self.held = held
+		self.shift = shift
+		self.presorted = presorted
+		self.parts = []
+		self.n = 0
+		self.directory = None
+		self.sizes = collections.Counter()
+
+	def add(self, keys):
+		if len(keys) == 0:
+			return
+		self.n += len(keys)
+		if self.directory is not None:
+			self._write(keys)
+			return
+
+		self.parts.append(keys)
+		self.held.n += len(keys)
+		if self.held.n > _HELD_KEYS:
+			self.directory = tempfile.mkdtemp(prefix="figwig-cells-")
+			# Removed when these keys are dropped, or at exit.
+			weakref.finalize(self, shutil.rmtree, self.directory, True)
+			self.held.n -= self.n
+			for part in self.parts:
+				self._write(part)
+			self.parts = []
+
+	def _write(self, keys):
+		slot = int(keys.min()) >> self.shift
+		if slot == int(keys.max()) >> self.shift:
+			self._append(slot, keys)
+			return
+
+		# A unit on several chromosomes, which sorting cuts apart.
+		if not self.presorted:
+			keys = numpy.sort(keys)
+		slots = keys >> self.shift
+		edges = numpy.flatnonzero(slots[1:] != slots[:-1]) + 1
+		for a, b in zip([0, *edges], [*edges, len(keys)]):
+			self._append(int(slots[a]), keys[a:b])
+
+	def _append(self, slot, keys):
+		path = os.path.join(self.directory, str(slot))
+		try:
+			# Not tofile, which loses a failed last flush without an error.
+			with open(path, "ab") as handle:
+				handle.write(numpy.ascontiguousarray(keys))
+		except OSError as e:
+			raise OSError(e.errno, e.strerror, path)
+		self.sizes[slot] += len(keys)
+
+
+class _SpilledCounts:
+	"""The counts `_finish` gives, for keys on disk, each chromosome's file
+	removed once it is read. Asking for one also starts counting the ones
+	after it in the order of the sizes, which is the order they are written
+	in, on up to `ahead` threads."""
+
+	def __init__(self, keys, chroms, cell_bits, tile_bits, ahead):
+		self.keys = keys
+		self.slots = {chroms[slot]: slot for slot in sorted(keys.sizes)}
+		self.cell_bits = cell_bits
+		self.tile_bits = tile_bits
+		self.ahead = ahead
+		self.waiting = list(self.slots)
+		self.counting = {}
+		self.pool = None
+		# Every key is one count.
+		self.total = keys.n
+
+	def __contains__(self, chrom):
+		return chrom in self.slots
+
+	def __getitem__(self, chrom):
+		if self.ahead < 2:
+			return self._count(chrom)
+
+		if self.pool is None:
+			self.pool = ThreadPoolExecutor(self.ahead)
+		if chrom not in self.counting:
+			self.waiting.remove(chrom)
+			self.counting[chrom] = self.pool.submit(self._count, chrom)
+		while self.waiting and len(self.counting) <= self.ahead:
+			following = self.waiting.pop(0)
+			self.counting[following] = self.pool.submit(self._count, following)
+
+		counts = self.counting.pop(chrom).result()
+		if not self.waiting and not self.counting:
+			self.pool.shutdown()
+		return counts
+
+	def _count(self, chrom):
+		path = os.path.join(self.keys.directory, str(self.slots[chrom]))
+		keys = numpy.fromfile(path, dtype=numpy.int64)
+		os.remove(path)
+		keys.sort()
+		return _finish_slot(keys, self.cell_bits, self.tile_bits)
+
+
+def _scan_file_units(state, compressed, bar, threads, sink):
 	"""Scan a BGZF or uncompressed file in units on `threads` threads, as
-	bam2bw's _scan_units does, returning the keys. Raises _NotBlockGzip
-	when a compressed file is not a series of BGZF blocks."""
+	bam2bw's _scan_units does, adding the keys to `sink`. Raises
+	_NotBlockGzip when a compressed file is not a series of BGZF blocks."""
 
 	from concurrent.futures import ThreadPoolExecutor
 
@@ -573,7 +698,6 @@ def _scan_file_units(state, compressed, bar, threads):
 		return (True, bytes(text[:start]), bytes(text[end:]), keys, n_lines,
 			names, (first_new, new_cells), (dropped, skipped))
 
-	parts = []
 	carry = bytearray()
 	carry_table = state.table.copy()
 	state.tables.append(carry_table)
@@ -583,7 +707,7 @@ def _scan_file_units(state, compressed, bar, threads):
 		keys, n_keys, n_lines = state.scan_lines(numpy.frombuffer(carry,
 			dtype=numpy.uint8), 0, len(carry), keys, 0, carry_table, state.cells,
 			state.missing, [], state.dropped, state.skipped)
-		parts.append(keys[:n_keys])
+		sink.add(keys[:n_keys])
 		bar.update(n_lines)
 
 	def collect(result):
@@ -599,7 +723,7 @@ def _scan_file_units(state, compressed, bar, threads):
 			if state.keep_all:
 				keys = _renumber(keys, found[0], found[1], state.cells,
 					state.cell_bits, state.tile_bits)
-			parts.append(keys)
+			sink.add(keys)
 			state.missing.extend(names)
 			state.dropped += counters[0]
 			state.skipped += counters[1]
@@ -629,12 +753,11 @@ def _scan_file_units(state, compressed, bar, threads):
 		pool.shutdown(wait=True, cancel_futures=True)
 
 	state.missing = list(dict.fromkeys(state.missing))
-	return parts, not state.keep_all
 
 
-def _scan_file_stream(state, compressed, bar):
+def _scan_file_stream(state, compressed, bar, sink):
 	"""Scan a file as a stream on the calling thread, which any gzip file
-	allows, returning the keys."""
+	allows, adding the keys to `sink`."""
 
 	if compressed:
 		from isal import igzip
@@ -643,7 +766,6 @@ def _scan_file_stream(state, compressed, bar):
 		handle = open(state.filename, "rb")
 
 	keys = numpy.empty(1 << 22, dtype=numpy.int64)
-	n_keys = 0
 	state.tables.append(state.table)
 	with handle:
 		pending = bytearray()
@@ -659,9 +781,10 @@ def _scan_file_stream(state, compressed, bar):
 				end = len(pending)
 
 			buf = numpy.frombuffer(pending, dtype=numpy.uint8)
-			keys, n_keys, n_lines = state.scan_lines(buf, 0, end, keys, n_keys,
+			keys, n_keys, n_lines = state.scan_lines(buf, 0, end, keys, 0,
 				state.table, state.cells, state.missing, [], state.dropped,
 				state.skipped)
+			sink.add(keys[:n_keys].copy())
 
 			bar.update(n_lines)
 			del buf
@@ -669,8 +792,6 @@ def _scan_file_stream(state, compressed, bar):
 
 			if len(block) == 0:
 				break
-
-	return [keys[:n_keys]], False
 
 
 def _finish_slot(keys, cell_bits, tile_bits):
@@ -779,7 +900,7 @@ def _check_bgzf_end(filename):
 
 
 def _read_cells(filename, args, chrom_sizes, field, barcodes, threads, idx=0,
-		tile=16384):
+		tile=16384, held=None):
 	"""Count each barcode's fragment ends in a fragments file.
 
 	Parameters
@@ -811,14 +932,19 @@ def _read_cells(filename, args, chrom_sizes, field, barcodes, threads, idx=0,
 	tile: int
 		The figwig file's tile, a power of two, which orders the entries.
 
+	held: _Held or None
+		The keys the files before this one left in memory.
+
 	Returns
 	-------
-	counts: dict
+	counts: dict or _SpilledCounts
 		Chromosome name -> (positions, cells, counts), the distinct
 		(position, cell) pairs with fragment ends and how many each has, as
 		int64, int64 and float64 arrays, sorted by tile, then cell, then
 		position: the order `FigWigWriter.write_sparse` encodes in when the
-		cells are one group, in the types it takes without a copy.
+		cells are one group, in the types it takes without a copy. A file of
+		more keys than are held in memory gives a `_SpilledCounts`, which
+		counts a chromosome when it is asked for.
 
 	barcodes: list of str
 		The barcodes kept, cell number i being barcodes[i].
@@ -870,25 +996,37 @@ def _read_cells(filename, args, chrom_sizes, field, barcodes, threads, idx=0,
 
 	bar = _tqdm(args.verbose)(disable=not args.verbose, position=idx,
 		desc=filename.split('/')[-1])
+	held = _Held() if held is None else held
+	shift = cell_bits + _POSITION_BITS
 	try:
-		parts = None
+		sink = None
 		if threads > 1 and (not compressed or bgzf):
+			# Listed barcodes' keys are sorted by the threads that scan them.
+			sink = _Keys(held, shift, barcodes is not None)
 			try:
-				parts, presorted = _scan_file_units(state, compressed, bar, threads)
+				_scan_file_units(state, compressed, bar, threads, sink)
 			except _NotBlockGzip:
 				bar.reset()
 				state.tables = []
-		if parts is None:
-			parts, presorted = _scan_file_stream(state, compressed, bar)
+				if sink.directory is None:
+					held.n -= sink.n
+				sink = None
+		if sink is None:
+			sink = _Keys(held, shift, False)
+			_scan_file_stream(state, compressed, bar, sink)
 	except (EOFError, IsalError, zlib.error) as e:
 		raise ValueError("{} is cut short, or is not a gzip file: {}".format(
 			filename, e))
 	finally:
 		bar.close()
 
-	parts = [keys for keys in parts if len(keys) > 0]
-	counts = _finish(parts, presorted, chroms, cell_bits, tile_bits, threads)
-	del parts
+	if sink.directory is None:
+		counts = _finish(sink.parts, sink.presorted, chroms, cell_bits, tile_bits,
+			threads)
+		sink.parts = []
+	else:
+		counts = _SpilledCounts(sink, chroms, cell_bits, tile_bits,
+			min(threads, _AHEAD))
 
 	if barcodes is None:
 		table = state.cells
