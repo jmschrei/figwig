@@ -2,8 +2,8 @@
 # Contact: Jacob Schreiber <jmschreiber91@gmail.com>
 
 """
-`figwig bam2bw`: convert one or more SAM/BAM files, or BED/tsv files of
-fragments, into a pair of stranded bigWig files of per-base counts of the
+`figwig bam2bw`: convert one or more SAM/BAM/CRAM files, or BED/tsv files
+of fragments, into a pair of stranded bigWig files of per-base counts of the
 reads' 5' ends, or into one unstranded file. When several files are given,
 their reads are pooled. Only mapped reads are counted.
 
@@ -19,8 +19,9 @@ bam2bw's code reads them, and writing its bigWigs with `BigWigWriter`:
   threads when it is BGZF or uncompressed.
 - Anything those readers do not take exactly as htslib or the original
   per-line loop would -- a malformed record or line, --mate_pairs, a SAM
-  file, a remote file -- is read by the original pysam or per-line loop, so
-  that its result, or its error, is what bam2bw 0.5.1 gives.
+  or CRAM file, a remote file -- is read by the original pysam or per-line
+  loop, so that its result, or its error, is what bam2bw 0.5.1 gives. bam2bw
+  0.5.1 does not take CRAM; one gives what a BAM of the same reads gives.
 
 The counts are written by `BigWigWriter` rather than pyBigWig, so the bigWigs
 hold the same entries as bam2bw's but not the same bytes, and -z writes the
@@ -72,7 +73,7 @@ def _input_arguments(parser):
 			container._negative_number_matcher = re.compile(r'^-\d+$|^-\d*\.\d+$')
 
 	parser.add_argument('filename', nargs='+',
-		help="""The SAM/BAM or tsv/tsv.gz file to be processed.""")
+		help="""The SAM/BAM/CRAM or tsv/tsv.gz file to be processed.""")
 	parser.add_argument('-s', '--sizes', required=True,
 		help="""A chrom_sizes, .fai, or FASTA file. Only the first two columns of
 		a chrom_sizes/.fai file are read. A compressed FASTA must be BGZF, not
@@ -105,7 +106,7 @@ def _input_arguments(parser):
 		help="""Treat paired-end reads as a single RNA/fragment tag instead of
 		counting each mate independently: buffer reads by name, and once both
 		mates of a pair are seen, record one jointly-determined position (see
-		--rna5 and --opposite_strand). BAM/SAM input only.""")
+		--rna5 and --opposite_strand). BAM/SAM/CRAM input only.""")
 	parser.add_argument('--rna5', choices=('read1', 'read2'), default='read1',
 		help="""Which mate carries the 5' end of the RNA/fragment. The other
 		mate's own 5' end is used as the RNA's 3' end. Only used with
@@ -184,10 +185,13 @@ def _tqdm(verbose):
 	return _QuietBar
 
 
+# Files of reads, which pysam opens, against BED/tsv files of fragments.
+_ALIGNMENT_EXTENSIONS = ('.bam', '.sam', '.cram')
+
 def _check_filenames(args):
 	"""Raise for an input that bam2bw does not read."""
 
-	acceptable_formats = '.bam', '.sam', '.tsv', '.tsv.gz', '.bed', '.bed.gz'
+	acceptable_formats = '.bam', '.sam', '.cram', '.tsv', '.tsv.gz', '.bed', '.bed.gz'
 
 	for filename in args.filename:
 		if not filename.endswith(acceptable_formats):
@@ -195,8 +199,8 @@ def _check_filenames(args):
 
 	if args.mate_pairs:
 		for filename in args.filename:
-			if not filename.endswith(('.bam', '.sam')):
-				raise ValueError("--mate_pairs only supports BAM/SAM input files.")
+			if not filename.endswith(_ALIGNMENT_EXTENSIONS):
+				raise ValueError("--mate_pairs only supports BAM/SAM/CRAM input files.")
 		if getattr(args, 'coverage', False):
 			raise ValueError("--coverage does not take --mate_pairs: a pair's "
 				"span is not defined by one position.")
@@ -266,11 +270,11 @@ def read_chrom_sizes(path):
 
 # This is the main loop that goes through the reads and records them in
 # one or two dictionaries (depending on if the data is stranded). The
-# processing of BAM/SAM files relies on pysam, whereas tsv/tsv.gz files use
+# processing of BAM/SAM/CRAM files relies on pysam, whereas tsv/tsv.gz files use
 # basic file iteration. The processing of reads in both cases is largely the
 # same except that, usually, the -f flag will be passed in for .tsv/.tsv.gz
 # files because those come from fragments from ATAC-seq-like experiments,
-# whereas BAM/SAM files are usually just reads.
+# whereas BAM/SAM/CRAM files are usually just reads.
 
 # First, a function that reads a single file and returns one or two
 # dictionaries of reads. This can be parallelized across files.
@@ -2382,9 +2386,17 @@ def extract_reads(args, chrom_sizes, idx, threads=1):
 	return _extract_reads(args, chrom_sizes, idx, threads)[:2]
 
 
+# The fields of a CRAM's records that are decoded, as the SAM_* bits of htslib:
+# the name, flag, chromosome, position and CIGAR. The sequence is the only one
+# that needs the reference genome, so a CRAM is read without it, and nothing
+# looks for it or downloads it. The threads that decode a CRAM beside the one
+# that runs the loop over its reads, which more do not speed up.
+_CRAM_FIELDS = b'required_fields=0x2f'
+_CRAM_THREADS = 4
+
 def _extract_reads(args, chrom_sizes, idx, threads=1):
 	"""extract_reads' (pos_reads, neg_reads), and (total, missing): the lines
-	of a BED/tsv file, or the mapped reads of a BAM or SAM file, and a dict
+	of a BED/tsv file, or the mapped reads of a BAM, SAM or CRAM file, and a dict
 	from each chromosome not in the sizes to the ones on it (see
 	_left_out)."""
 
@@ -2402,14 +2414,18 @@ def _extract_reads(args, chrom_sizes, idx, threads=1):
 	# Extract the file being considered	
 	filename = args.filename[idx]
 	name = filename.split("/")[-1]
-	if filename.endswith((".bam", ".sam")):
-		# pysam has to be told which of the two it is -- "rb" is binary BAM
-		# and "r" is text SAM. Neither needs an index because the loop below
+	if filename.endswith(_ALIGNMENT_EXTENSIONS):
+		# pysam has to be told which it is -- "rb" is binary BAM, "rc" is CRAM
+		# and "r" is text SAM. None needs an index because the loop below
 		# fetches until_eof.
 		import pysam
 
-		mode = "rb" if filename.endswith(".bam") else "r"
-		bam = pysam.AlignmentFile(filename, mode)
+		mode = {"bam": "rb", "cram": "rc", "sam": "r"}[filename.rsplit(".", 1)[1]]
+		options = {}
+		if mode == "rc":
+			options = dict(format_options=[_CRAM_FIELDS], threads=max(1, min(
+				threads - 1, _CRAM_THREADS)))
+		bam = pysam.AlignmentFile(filename, mode, **options)
 
 		if mode == "rb" and not args.mate_pairs:
 			mapped = count_bam_reads(bam, filename, chrom_sizes, pos_reads,
@@ -2614,7 +2630,7 @@ def _extract_reads(args, chrom_sizes, idx, threads=1):
 # in this process, each on every core -p gives, rather than each in a process
 # of its own on one core, where the largest file sets the time and each result
 # is pickled back. Files that are read on one thread whatever it is
-# given -- SAM, --mate_pairs or a file that is not local, read by pysam's
+# given -- SAM, CRAM, --mate_pairs or a file that is not local, read by pysam's
 # loop, and a gzipped BED/tsv file that is not BGZF, whose members cannot be
 # found without inflating them -- are read by a pool of processes instead,
 # while this process reads the others on the cores the pool leaves.
@@ -2637,7 +2653,7 @@ def _reads_on_one_thread(filename, args):
 	given. A file that cannot be opened here is left to the reader that would
 	read it, so that the error is the one it gives."""
 
-	if args.mate_pairs or filename.endswith('.sam') or not os.path.isfile(filename):
+	if args.mate_pairs or filename.endswith(('.sam', '.cram')) or not os.path.isfile(filename):
 		return True
 
 	if filename.endswith(('.tsv.gz', '.bed.gz')):
@@ -2716,7 +2732,7 @@ def read_files(args, chrom_sizes, cores):
 	return split()
 
 
-# The lines of a BED/tsv file and the mapped reads of a BAM or SAM file on
+# The lines of a BED/tsv file and the mapped reads of a BAM, SAM or CRAM file on
 # chromosomes the sizes do not name are left out, as bam2bw 0.5.1 leaves them
 # out. Sizes of the other naming, Ensembl's 1 against UCSC's chr1, leave out
 # nearly all of a 10x file but the few on the GenBank contigs both name alike,
@@ -2739,7 +2755,7 @@ def _other_name(chrom):
 
 def _left_out(filename, sizes, chrom_sizes, lines):
 	"""What to say of the lines of the BED/tsv file, or the mapped reads of
-	the BAM or SAM file, `filename` that are on chromosomes not in the sizes
+	the BAM, SAM or CRAM file, `filename` that are on chromosomes not in the sizes
 	file `sizes`, given `lines` as _extract_reads gives it: (message, refuse),
 	message being None when none was left out, and refuse saying whether every
 	one was. A read mapped to no chromosome is listed under *. The message
@@ -2768,7 +2784,7 @@ def _left_out(filename, sizes, chrom_sizes, lines):
 		percent = ">99.99"
 	elif 100 * n < 0.01 * total:
 		percent = "<0.01"
-	what = "mapped reads" if filename.endswith((".bam", ".sam")) else "lines"
+	what = "mapped reads" if filename.endswith(_ALIGNMENT_EXTENSIONS) else "lines"
 	message = ("{:,} of the {:,} {} of {} ({}%) are on chromosomes not in "
 		"{}, and were left out: {}.").format(n, total, what, filename, percent,
 		sizes, listing)

@@ -3,7 +3,7 @@
 
 """
 The `figwig` command, also run as `python -m figwig`. `figwig bam2bw`
-converts SAM/BAM files or BED/tsv files of fragments into per-base bigWig
+converts SAM/BAM/CRAM files or BED/tsv files of fragments into per-base bigWig
 tracks (see `figwig.bam2bw`), `figwig bam2fw` converts them into one figwig
 file (see `figwig.bam2fw`), `figwig fiberbam2fw` converts a Fiber-seq BAM into a
 figwig file with a track per read and channel (see `figwig.fiberbam2fw`),
@@ -32,10 +32,10 @@ def _parser():
 
 	commands = parser.add_subparsers(dest='command', metavar='command',
 		required=True)
-	commands.add_parser('bam2bw', help="Convert SAM/BAM or BED/tsv files into "
-		"per-base bigWig tracks of reads' 5' ends; see figwig bam2bw -h.")
-	commands.add_parser('bam2fw', help="Convert SAM/BAM or BED/tsv files into "
-		"one figwig file of per-base counts, a track per strand of each file; "
+	commands.add_parser('bam2bw', help="Convert SAM/BAM/CRAM or BED/tsv files "
+		"into per-base bigWig tracks of reads' 5' ends; see figwig bam2bw -h.")
+	commands.add_parser('bam2fw', help="Convert SAM/BAM/CRAM or BED/tsv files "
+		"into one figwig file of per-base counts, a track per strand of each file; "
 		"see figwig bam2fw -h.")
 	commands.add_parser('fiberbam2fw', help="Convert a Fiber-seq BAM into one "
 		"figwig file with a track per read and channel (m6A, 5mC, nucleosomes, "

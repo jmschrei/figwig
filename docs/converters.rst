@@ -133,7 +133,7 @@ figwig bam2fw
     figwig bam2fw -s hg38.chrom.sizes -n k562 -f -u -p 8 fragments.tsv.gz
     figwig bam2fw -s hg38.chrom.sizes -n pbmc -f -p 8 --barcode-column 4 --cells cells.tsv fragments.tsv.gz
 
-``figwig bam2fw`` takes what :doc:`figwig bam2bw <bam2bw>` takes, SAM/BAM
+``figwig bam2fw`` takes what :doc:`figwig bam2bw <bam2bw>` takes, SAM/BAM/CRAM
 files of reads or BED/tsv files of fragments and the same options for what
 to count, and reads them the same way, on ``-p`` cores. Each BAM's header is checked against ``-s`` first: a chromosome both
 name must have one length, and the BAM must share a chromosome with the

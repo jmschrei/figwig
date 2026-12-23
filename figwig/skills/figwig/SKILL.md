@@ -6,7 +6,7 @@ description: >-
   under many genomic windows (peaks, training regions, a model's inputs)
   from one bigWig or several into a numpy array on threads; to write
   bigWigs from numpy arrays, model predictions, intervals or per-base
-  counts; to convert BAM, SAM, BED or fragment files to count tracks with
+  counts; to convert BAM, SAM, CRAM, BED or fragment files to count tracks with
   `figwig bam2bw` or `bam2fw`; and to build a figwig file of many tracks,
   cells or reads with attributes per track, or Hi-C contact matrices with a
   track per bin or per cell, read in windows from any subset of them, summed
@@ -70,7 +70,7 @@ say.
 |---|---|
 | read windows from one bigWig or several; reuse readers; a Dataset or DataLoader over bigWigs | `references/reading.md` |
 | write model predictions, intervals or per-base counts to bigWigs; a genome-wide track a batch at a time; files identical to pyBigWig's | `references/writing.md` |
-| BAM, SAM, BED or fragment files → bigWig count tracks | `references/bam2bw.md` |
+| BAM, SAM, CRAM, BED or fragment files → bigWig count tracks | `references/bam2bw.md` |
 | bigWigs ↔ figwig file (`bw2fw`, `fw2bw`), reads → figwig tracks (`bam2fw`), a Fiber-seq BAM → a track per read and channel (`fiberbam2fw`), `reorder`, `merge`, `info`, the metadata table, `--missing nan` | `references/converters.md` |
 | read a figwig file: tracks by attribute, dtype, `sparse=`, `labels=` pseudobulks, `bins=`, `sums` over peaks or genes, `tile_sums`, zoom levels, reads or cells as `channels=`/`items=`, GPU output, DataLoader | `references/figwig-reading.md` |
 | write a figwig file: tracks and dtypes, tile, groups and order, `write_sparse` for cells or reads, `append=True`, `add_file`, `verify=True`, `summary_index=` | `references/figwig-writing.md` |

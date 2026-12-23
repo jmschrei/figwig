@@ -4,7 +4,7 @@
 """The `figwig bam2fw` command: reads or fragments into one figwig file of
 per-base counts.
 
-It takes what `figwig bam2bw` takes, SAM/BAM files of reads or BED/tsv
+It takes what `figwig bam2bw` takes, SAM/BAM/CRAM files of reads or BED/tsv
 files of fragments and the same options for what to count, and reads them
 the same way. Where `figwig bam2bw` pools every file into one pair of
 bigWigs, this writes each file as its own pair of tracks, `<name>.+` and
@@ -36,13 +36,13 @@ _FRAGMENT_EXTENSIONS = ('.tsv', '.tsv.gz', '.bed', '.bed.gz')
 # which FigWigWriter checks; a file's cells are grouped within it by default.
 _CHUNK_VALUES = (1 << 29) - 1
 
-_EXTENSIONS = ('.bam', '.sam', '.tsv.gz', '.tsv', '.bed.gz', '.bed')
+_EXTENSIONS = ('.bam', '.sam', '.cram', '.tsv.gz', '.tsv', '.bed.gz', '.bed')
 
 
 def _parser(prog):
 	from .bam2bw import _input_arguments
 
-	parser = argparse.ArgumentParser(prog=prog, description="Convert SAM/BAM "
+	parser = argparse.ArgumentParser(prog=prog, description="Convert SAM/BAM/CRAM "
 		"files of reads, or BED/tsv files of fragments, into one figwig file of "
 		"per-base counts, with a track per strand of each file.")
 	_input_arguments(parser)
@@ -498,7 +498,7 @@ def _refuse_left_out(args, chrom_sizes, lines):
 
 
 def _check_bam_headers(filenames, chrom_sizes):
-	"""Compare each BAM or SAM file's header with the sizes and return a
+	"""Compare each BAM, SAM or CRAM file's header with the sizes and return a
 	message for each file that disagrees: a chromosome they share must have
 	one length, and a file must share at least one, since the sizes name the
 	assembly the counts are placed on and the file the one its reads were
@@ -512,10 +512,12 @@ def _check_bam_headers(filenames, chrom_sizes):
 	shorter ends; a sizes file of other names dropped every read.
 	"""
 
+	from .bam2bw import _ALIGNMENT_EXTENSIONS
+
 	lengths = dict(chrom_sizes)
 	problems = []
 	for filename in filenames:
-		if not filename.endswith(('.bam', '.sam')):
+		if not filename.endswith(_ALIGNMENT_EXTENSIONS):
 			continue
 		import pysam
 		with pysam.AlignmentFile(filename, check_sq=False) as handle:

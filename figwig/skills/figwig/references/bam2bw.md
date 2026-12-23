@@ -28,7 +28,7 @@ figwig bam2bw fragments.tsv.gz -s hg38.chrom.sizes -n sample -p 8 -f -u   # samp
 | `-3p` | 3' ends instead of 5' |
 | `-c` | every aligned base of each read (CIGAR M, = and X runs; a deletion or skipped intron is not covered), or every base of a BED/tsv interval: deepTools `bamCoverage --binSize 1`, which it matched at every base on eleven experiments (ChIP-seq, ATAC, DNase, PRO-cap, RNA-seq, CUT&RUN, MNase, ChIP-nexus, PacBio RNA); written as intervals of one value; not with `-f`, `-3p`, `-mp`. At `-p 8` or more a coordinate-sorted BAM with a `.bai` no older than it is read region by region on every core, holding only the regions in flight, from 128 MiB and 5 M mapped reads in the indexes (`bam2bw`) or 128 MiB and 50,000 mapped reads per file (`bam2fw`); the output is the same |
 | `-ps`, `-ns` | added to each start (`-ps`) and end (`-ns`); counting 5' ends that shifts plus-strand reads by `-ps` and minus-strand by `-ns`, with `-3p` the two swap. ATAC-seq Tn5 correction: `-ps 4 -ns -5` |
-| `-mp` | one count per read pair at a position both mates fix (PRO-seq, PRO-cap); BAM/SAM only; `--rna5 read1\|read2` picks the mate with the RNA's 5' end, `--opposite_strand` reports the other mate's strand |
+| `-mp` | one count per read pair at a position both mates fix (PRO-seq, PRO-cap); BAM/SAM/CRAM only; `--rna5 read1\|read2` picks the mate with the RNA's 5' end, `--opposite_strand` reports the other mate's strand |
 | `-sf` | multiply every count |
 | `-r` | divide by total read depth before `-sf` |
 | `-v` | progress bars and the chromosomes not in `-s` |
@@ -43,7 +43,7 @@ figwig bam2bw fragments.tsv.gz -s hg38.chrom.sizes -n sample -p 8 -f -u   # samp
 
 ## Inputs
 
-- Names must end in `.bam`, `.sam`, `.tsv`, `.tsv.gz`, `.bed` or `.bed.gz`
+- Names must end in `.bam`, `.sam`, `.cram`, `.tsv`, `.tsv.gz`, `.bed` or `.bed.gz`
   (rename `.txt.gz` to `.tsv.gz`). Several inputs are pooled into one track.
 - Reads and BED/tsv lines on chromosomes missing from `-s` are dropped with
   a warning on stderr that gives their number and percentage.
@@ -52,8 +52,10 @@ figwig bam2bw fragments.tsv.gz -s hg38.chrom.sizes -n sample -p 8 -f -u   # samp
   assembly's or naming's sizes); `bam2fw` refuses it.
 - BAM, and BED/tsv that is uncompressed or BGZF, are read on the `-p`
   threads. A plain-gzip `.tsv.gz` is inflated in order on one core:
-  recompress it with `bgzip` under the same name. SAM, `-mp` and URLs go
-  through bam2bw's pysam loop on one core, as slowly as bam2bw.
+  recompress it with `bgzip` under the same name. SAM, CRAM, `-mp` and URLs
+  go through bam2bw's pysam loop on one core, as slowly as bam2bw.
+- A CRAM needs no reference FASTA (sequences are not decoded) and gives a
+  BAM's output, several times slower: use the BAM when there is one.
 - `-p` is cores, not processes: fast files are read one after another on
   every core, slow ones in a pool of processes beside them. `-p -1` is every
   CPU; `-p 0` raises.

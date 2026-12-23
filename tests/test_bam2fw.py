@@ -8,6 +8,7 @@ the figwig file must read as the bigWigs `figwig bam2bw` writes from that
 file alone, under the same options.
 """
 
+import argparse
 import gzip
 import os
 import sys
@@ -2061,9 +2062,29 @@ BAM_READS = [("1", 10 * i, 30, bool(i % 2)) for i in range(20)] + [("2", 10 *
 CONTIG_READ = ("chr3", 50, 30, False)
 
 
+def as_cram(path):
+	"""A copy of the BAM at `path` as a CRAM beside it, whose sequences are
+	stored against a reference that is then deleted."""
+
+	import pysam
+
+	fasta = path[:-4] + ".reference.fa"
+	with pysam.AlignmentFile(path) as source:
+		with open(fasta, "w") as handle:
+			for name, length in zip(source.references, source.lengths):
+				handle.write(">{}\n{}\n".format(name, "C" * length))
+		with pysam.AlignmentFile(path[:-3] + "cram", "wc", template=source,
+				reference_filename=fasta) as target:
+			for read in source:
+				target.write(read)
+	os.remove(fasta)
+	os.remove(fasta + ".fai")
+	return path[:-3] + "cram"
+
+
 @pytest.mark.parametrize("command", ["bam2bw", "bam2fw"])
 @pytest.mark.parametrize("route", ["one thread", "threads", "pysam", "sam",
-	"mate pairs", "coverage", "indexed"])
+	"cram", "mate pairs", "coverage", "indexed"])
 def test_reads_left_out_of_a_bam(tmp_path, sizes, command, route, capsys,
 		monkeypatch):
 	"""Every reader of BAM and SAM files counts the mapped reads on
@@ -2098,6 +2119,8 @@ def test_reads_left_out_of_a_bam(tmp_path, sizes, command, route, capsys,
 				for read in source:
 					target.write(read)
 			path = path[:-3] + "sam"
+		if route == "cram":
+			path = as_cram(path)
 		message = ("figwig {}: {}{} are on chromosomes not in {}, and were left "
 			"out: 1 (20), 2 (5). The sizes name these chromosomes differently ('1' "
 			"is 'chr1', '2' is 'chr2'): give sizes that name the chromosomes as the "
@@ -2160,3 +2183,87 @@ def test_reads_mapped_to_no_chromosome_are_left_out(tmp_path, sizes, capsys,
 	assert errors[0] == errors[1] == ("figwig bam2bw: warning: 2 of the 3 mapped "
 		"reads of {} (66.67%) are on chromosomes not in {}, and were left out: * "
 		"(2).\n".format(path, sizes))
+
+
+@pytest.mark.parametrize("flags", [[], ["-u", "-f"], ["-3p", "-ps", "4"],
+	["-c"], ["-c", "-r", "-u"], ["-p", "4"]])
+def test_cram_gives_what_its_bam_gives(tmp_path, indexed_bams, sizes, flags,
+		monkeypatch):
+	"""A CRAM is read without the reference its sequences are stored
+	against, which is gone, into the same bigWigs and tracks as its BAM."""
+
+	import shutil
+
+	monkeypatch.setenv("REF_PATH", str(tmp_path / "none"))
+	monkeypatch.setenv("REF_CACHE", str(tmp_path / "none"))
+	bam = str(tmp_path / "reads.bam")
+	shutil.copy(indexed_bams[0], bam)
+	cram = as_cram(bam)
+	decoded = subprocess.run([sys.executable, "-c", "import pysam, sys; "
+		"list(pysam.AlignmentFile(sys.argv[1], 'rc').fetch(until_eof=True))", cram],
+		capture_output=True)
+	assert decoded.returncode != 0
+
+	for ours, theirs in zip(bam2bw(tmp_path, cram, sizes, *flags), bam2bw(
+			tmp_path, bam, sizes, *flags)):
+		assert Path(ours).read_bytes() == Path(theirs).read_bytes()
+	outputs = [bam2fw(tmp_path / kind, [path], sizes, *flags) for kind, path in
+		(("cram", cram), ("bam", bam))]
+	assert Path(outputs[0]).read_bytes() == Path(outputs[1]).read_bytes()
+
+
+def test_cram_mate_pairs_and_several_files(tmp_path, sizes):
+	"""-mp takes a CRAM, and CRAMs beside a BAM are read in processes."""
+
+	import pysam
+
+	bam = str(tmp_path / "pairs.bam")
+	with pysam.AlignmentFile(bam, "wb", header={"HD": {"VN": "1.6"}, "SQ": [
+			{"SN": "chr1", "LN": 1000}]}) as handle:
+		for i in range(20):
+			for first in (True, False):
+				read = pysam.AlignedSegment()
+				read.query_name, read.query_sequence = "p%d" % i, "A" * 20
+				read.reference_id = read.next_reference_id = 0
+				read.reference_start = 10 * i + (0 if first else 100)
+				read.next_reference_start = 10 * i + (100 if first else 0)
+				read.cigartuples = [(0, 20)]
+				read.flag = 99 if first else 147
+				handle.write(read)
+	cram = as_cram(bam)
+	for ours, theirs in zip(bam2bw(tmp_path, cram, sizes, "-mp"), bam2bw(
+			tmp_path, bam, sizes, "-mp")):
+		assert Path(ours).read_bytes() == Path(theirs).read_bytes()
+	pairs = bam2bw(tmp_path, cram, sizes, "-mp", "-u")[0]
+	assert BigWigReader(pairs).read("chr1", [0], 1000).sum() == 20
+
+	other = str(write_bam(tmp_path / "other.bam", BAM_CHROM_SIZES, READS[:-1]))
+	third = as_cram(str(write_bam(tmp_path / "third.bam", BAM_CHROM_SIZES,
+		OTHER_READS)))
+	mixed = FigWigReader(bam2fw(tmp_path / "mixed", [cram, other, third], sizes,
+		"-u", "-p", "3"))
+	assert [track["name"] for track in mixed.tracks] == ["pairs", "other", "third"]
+	assert mixed.stats["sum"].tolist() == [40, 8, 4]
+
+
+def test_cram_header_is_checked_against_the_sizes(tmp_path, capsys):
+	"""A CRAM of another assembly is refused by bam2fw and warned of by the
+	bam2bw command, from its header, as a BAM is."""
+
+	cram = as_cram(str(write_bam(tmp_path / "r.bam", BAM_CHROM_SIZES, READS)))
+	other = tmp_path / "other.sizes"
+	other.write_text("chr1\t1001\nchr2\t500\nchr3\t200\nchrUN\t100\n")
+	with pytest.raises(SystemExit, match="must be on one assembly"):
+		bam2fw(tmp_path, [cram], str(other))
+	main(["bam2bw", cram, "-s", str(other), "-n", str(tmp_path / "o")])
+	assert "must be on one assembly" in capsys.readouterr().err
+
+
+def test_crams_are_shared_among_processes(tmp_path):
+	"""pysam's loop runs on one core, so several CRAMs take a process each."""
+
+	paths = [str(tmp_path / name) for name in ("a.cram", "b.cram", "c.bam")]
+	for path in paths:
+		Path(path).touch()
+	args = argparse.Namespace(filename=paths, mate_pairs=False)
+	assert figwig.bam2bw._plan(args, 4) == ([2], [0, 1], 2, 2)
