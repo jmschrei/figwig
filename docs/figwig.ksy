@@ -21,11 +21,10 @@ doc: |
   summary index is found through an offset in the metadata (JSON again),
   so summary_index takes the root's offset as a parameter, and
   summary_page takes the number of descriptors the page holds; docs/format.rst
-  says how to find both. view_index is the head and the directories of the
-  optional view index, and view_page one of its pages, whose offset and
-  length docs/format.rst derives from the directory. tests/test_kaitai.py parses
-  the test files with the parser compiled from this file and compares
-  them with the reference reader.
+  says how to find both. The view index is parsed whole, and a .fwi file,
+  which holds a view index alone, is parsed as the type view_index.
+  tests/test_kaitai.py parses the test files with the parser compiled from
+  this file and compares them with the reference reader.
 seq:
   - id: header
     type: header
@@ -50,6 +49,17 @@ instances:
     pos: header.index_offset
     type: index
     doc: The directory and one record per group.
+  len_view_index:
+    pos: 152
+    type: u8
+    if: header.has_view_index
+    doc: The len_index of the view index, which follows the header.
+  view_index:
+    pos: 128
+    size: len_view_index
+    type: view_index
+    if: header.has_view_index
+    doc: The optional view index, announced by header optional bit 2.
 types:
   header:
     doc: The 128-byte header.
@@ -110,7 +120,7 @@ types:
           Feature bits a reader may ignore. Bit 0 says each record ends with
           a zoom section. Bit 1 says the file has a regional summary index,
           found through the metadata key org.figwig.summary-restarts.
-          Bit 2 says the file has a view index, whose head follows the header.
+          Bit 2 says the file has a view index, which follows the header.
       - id: header_crc
         type: u4
         doc: CRC-32 of these 128 bytes with this field as 0.
@@ -356,13 +366,9 @@ types:
         if: _root.header.codec == 1
   view_index:
     doc: |
-      The head of the optional view index, announced by header optional bit
-      2, and each group's directory of page lengths.
-    instances:
-      head:
-        pos: 128
-        type: view_head
-  view_head:
+      The optional view index, whose offsets count from its own first byte.
+      Inside a figwig file it is the root's view_index; a .fwi file beside
+      one holds nothing else, so parse its stream as this type.
     seq:
       - id: magic
         contents: ['FWVIEW1', 0]
@@ -371,58 +377,68 @@ types:
         doc: The extension's own version, 1.
       - id: len_fixed
         type: u2
-        doc: Bytes before the first group's entry, 64.
+        doc: Bytes before the header, 64.
       - id: crc
         type: u4
         doc: CRC-32 of the head's len_head bytes with this field as 0.
       - id: len_head
         type: u4
         doc: Bytes of the head, to the end of the chromosomes.
-      - id: n_groups
-        type: u4
-        doc: The header's number of groups.
-      - id: length
-        type: u8
-        doc: The header's length; an index whose length differs is stale.
-      - id: n_chroms
-        type: u4
       - id: n_levels
         type: u4
         doc: 3.
+      - id: len_index
+        type: u8
+        doc: Bytes of the whole index.
+      - id: chunks_offset
+        type: u8
+        doc: Offset in the figwig file that the pages' chunk offsets count from.
       - id: bin
         type: u4
-        doc: Bases per bin of level 0, 1024.
+        doc: Bases per bin of level 0, 1024 or 4096.
       - id: page_bins
         type: u4
         doc: Bins per page, 1024.
       - id: factor
         type: u4
         doc: Bins of a level per bin of the next, 16.
+      - id: len_chroms
+        type: u4
+        doc: Bytes of the chromosomes' zlib stream.
       - id: reserved
-        size: 12
+        size: 8
+      - id: header
+        type: header
+        doc: The figwig file's 128-byte header; an index whose copy differs from the file's is stale.
       - id: groups
         type: view_group
         repeat: expr
-        repeat-expr: n_groups
+        repeat-expr: header.n_groups
       - id: chroms
+        size: len_chroms
+        process: zlib
+        type: view_chroms(header.n_chroms)
+  view_chroms:
+    params:
+      - id: n_chroms
+        type: u4
+    seq:
+      - id: entries
         type: chrom
         repeat: expr
         repeat-expr: n_chroms
         doc: The entries of the chromosome table.
   view_group:
-    doc: A group's 48-byte entry in the head.
+    doc: A group's 40-byte entry in the head.
     seq:
-      - id: chunks_offset
+      - id: directory_offset
         type: u8
-        doc: Where the group's chunks start; pages count from here.
       - id: pages_offset
         type: u8
         doc: Offset of the group's first page.
       - id: len_pages
         type: u8
         doc: Bytes of all the group's pages.
-      - id: directory_offset
-        type: u8
       - id: len_directory
         type: u4
         doc: Bytes of the directory's zlib stream.
@@ -436,11 +452,16 @@ types:
         type: u4
     instances:
       directory:
-        io: _root._io
         pos: directory_offset
         size: len_directory
         process: zlib
         type: view_directory(n_pages)
+      pages:
+        pos: pages_offset
+        type: view_page(directory.lengths[_index], n_tracks)
+        repeat: expr
+        repeat-expr: n_pages
+        doc: Every page, level by level, by chromosome within a level, then along the chromosome.
   view_directory:
     params:
       - id: n_pages
@@ -452,7 +473,7 @@ types:
         repeat-expr: n_pages
         doc: Each page's bytes, 0 for a page over no live tile. A page starts where the one before it ends.
   view_page:
-    doc: A page, len_page bytes long by the directory, of a group of n_tracks tracks.
+    doc: A page, len_page bytes long by the directory, of a group of n_tracks tracks; empty where len_page is 0.
     params:
       - id: len_page
         type: u4
@@ -463,51 +484,61 @@ types:
         size: len_page - 4
         process: zlib
         type: view_page_body(n_tracks)
+        if: len_page > 0
       - id: crc
         type: u4
+        if: len_page > 0
         doc: CRC-32 of the zlib stream before it.
   view_page_body:
     params:
       - id: n_tracks
         type: u4
     seq:
-      - id: chunks_start
-        type: u8
-        doc: Where the page's first chunk starts, from the group's chunks_offset.
       - id: n_live
         type: u4
         doc: Live tiles of the page; 0 in levels past the first.
       - id: n_bins
         type: u4
+      - id: n_runs
+        type: u4
+        doc: Runs of chunks that lie back to back.
+      - id: reserved
+        type: u4
+      - id: run_offsets
+        type: u8
+        repeat: expr
+        repeat-expr: n_runs
+        doc: Where each run's first chunk starts, counted from the head's chunks_offset.
+      - id: run_firsts
+        type: u4
+        repeat: expr
+        repeat-expr: n_runs
+        doc: The place of each run's first chunk among the page's live tiles.
+      - id: sizes
+        type: u4
+        repeat: expr
+        repeat-expr: n_live
+        doc: The chunks' bytes in the file.
+      - id: raws
+        type: u4
+        repeat: expr
+        repeat-expr: n_live
+        doc: The chunks' decoded bytes.
       - id: tiles
         type: u2
         repeat: expr
         repeat-expr: n_live
         doc: Tile numbers from the page's first tile, ascending.
+      - id: sums
+        type: u2
+        repeat: expr
+        repeat-expr: n_tracks * n_bins
+        doc: Each track's sum over each bin, a track's bins together, as the upper 16 bits of an f4 whose lower 16 are 0.
       - id: kinds
         type: u1
         repeat: expr
         repeat-expr: n_live
-      - id: padding
-        size: (4 - _io.pos % 4) % 4
-      - id: sizes
-        type: u4
-        repeat: expr
-        repeat-expr: n_live
-        doc: The chunks' bytes; they lie back to back.
-      - id: raws
-        type: u4
-        repeat: expr
-        repeat-expr: n_live
-      - id: crcs
-        type: u4
-        repeat: expr
-        repeat-expr: n_live
-      - id: sums
-        type: f4
-        repeat: expr
-        repeat-expr: n_tracks * n_bins
-        doc: Each track's sum over each bin, a track's bins together.
+        doc: The chunks' kind bytes.
   summary_index:
     doc: |
       The optional regional summary index, announced by header optional

@@ -12,8 +12,8 @@ between bigWigs and figwig files (see `figwig.bw2fw` and `figwig.fw2bw`),
 `figwig reorder` writes a figwig file in the other order (see
 `figwig.reorder`), `figwig merge` writes the tracks of several figwig files
 into one (see `figwig.merge`), `figwig info` prints what a figwig file holds
-(see `figwig.info`), `figwig view-index` writes one again with an index for
-viewers (see `figwig.view_index`), and `figwig install-skill` installs figwig's Claude
+(see `figwig.info`), `figwig view-index` writes the index that viewers
+read one by (see `figwig.view_index`), and `figwig install-skill` installs figwig's Claude
 Code skill (see `figwig.install_skill`).
 """
 
@@ -52,9 +52,9 @@ def _parser():
 	commands.add_parser('info', help="Print what a figwig file holds: its "
 		"genome, order, tile, level, chromosomes, size and a table of its "
 		"tracks; see figwig info -h.")
-	commands.add_parser('view-index', help="Write a figwig file again with an "
-		"index for viewers that read a region at a time over HTTP; see figwig "
-		"view-index -h.")
+	commands.add_parser('view-index', help="Write an index beside a figwig "
+		"file, or in a copy of it, for viewers that read a region at a time; see "
+		"figwig view-index -h.")
 
 	install = commands.add_parser('install-skill', help="Install figwig's "
 		"Claude Code skill into a skills directory.", description="Copy "

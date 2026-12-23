@@ -326,7 +326,7 @@ figwig fiberbam2fw fibers.bam -n fibers -g hg38 -p 8                            
 figwig reorder k562.fw by_track.fw --order tracks                                # the other order
 figwig merge -o all.fw k562.fw hepg2.fw                                          # files -> one file
 figwig info k562.fw                                                              # what the file holds
-figwig view-index k562.fw k562.view.fw                                           # an index for browsers over HTTP
+figwig view-index k562.fw                                                        # k562.fw.fwi, an index for genome browsers
 ```
 
 `figwig bw2fw` writes bigWigs as the tracks of one figwig file, named after
@@ -339,8 +339,8 @@ of stranded tracks, or a fragments file as one track per cell with
 read (m6A and 5mC probabilities, nucleosomes, MSPs, FIRE quality) with the
 read's alignment and tags as attributes; `figwig reorder` rewrites a file in the other order;
 `figwig merge` copies several files' tracks into one; `figwig info`
-prints a file's tracks, attributes and statistics; and `figwig view-index` adds
-an index with which a viewer reads one region over HTTP in a few small requests. The
+prints a file's tracks, attributes and statistics; and `figwig view-index` writes
+an index beside a file with which a viewer reads one region in a few small requests. The
 [converters](https://figwig.readthedocs.io/en/latest/converters.html) page
 has the options.
 

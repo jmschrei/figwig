@@ -389,51 +389,81 @@ figwig view-index
 .. code-block:: bash
 
     figwig bw2fw atac.bw -o atac.fw --groups 1 -p 8
-    figwig view-index atac.fw atac.view.fw -p 8
+    figwig view-index atac.fw -p 8                 # writes atac.fw.fwi
+    figwig view-index atac.fw atac.view.fw -p 8    # or a copy that holds the index
 
-``figwig view-index`` writes a figwig file in position order again with a view
-index, for viewers such as genome browsers that draw one region at a time and
-read the file by ranges over HTTP. A request for the file's first 16 KB brings
-the chromosomes and where every page of the index lies, a second brings the
-pages of a region, with its sums over bins of 1,024, 16,384 or 262,144 bases,
-and a third, for a view of single bases, its chunks. Without the index a viewer
-reads most of a group's index to find one chunk, and has no sums between a base
-and a tile.
+``figwig view-index`` writes the view index of a figwig file in position order,
+for viewers such as genome browsers that draw one region at a time and read by
+ranges, over HTTP or from a disk. A request for the index's first 8 KB brings the
+chromosomes and where every page of the index lies, a second brings the pages of
+a region, with its sums over bins, and a third, for a view of single bases, its
+chunks from the figwig file. Without the index a viewer reads most of a group's
+index to find one chunk, and has no sums between a base and a tile.
 
-figwig reads the file as it reads the input, with the same values, and does not
-use the index itself. The chunks are copied, not compressed again. Each page
-holds every track of a group, so a file for a viewer is best written with
-``--groups 1``, and groups of more than 64 tracks are refused, as is a file in
-track order. A regional summary index is left out of the output. An append
-drops the view index, and ``merge`` and ``reorder`` do not write one; run the
-command again after them. The output may be the input's own path, and no other
-existing file unless ``-f`` is given.
+By default the index is a small file beside the figwig file, at its path with
+``.fwi`` after it. The figwig file is only read, so one that is already on a server
+stays as it is, and the ``.fwi`` file is put next to it. With an output path the
+command writes a copy of the figwig file with the index inside it, for one file
+to keep. figwig reads the copy as it reads the input, with the same values, and
+does not use the index itself. The output may be the input's own path; any other
+existing file, a ``.fwi`` file among them, is refused unless ``-f`` is given.
 
-Two hg38 tracks written by ``bw2fw`` at the default tile, with 6 zoom levels:
-the bytes a viewer that starts with nothing requests to draw a region, at the
-median of 300 random regions. "Without" counts the header, the tables, the
-group's index as far as it is needed, and the chunks for views of up to 1 Mb,
-or the tile sums for wider ones, in 3 or 4 requests.
+The bins are 1,024, 16,384 and 262,144 bases, or four times as many in a file
+whose bases take few bytes: there, reading the bases of a megabase costs a viewer
+less than fine bins would add to every file. A sum is kept to within 1/256, which
+is enough to draw. Each page holds every track of a group, so a file for a viewer
+is best written with ``--groups 1``, and groups of more than 64 tracks are refused,
+as is a file in track order. After an append, a ``.fwi`` file is stale, which a
+viewer sees from the header it holds, and an index inside the file is dropped;
+``merge`` and ``reorder`` do not write one. Run the command again after them.
+
+The bytes a viewer that starts with nothing requests to draw a region of two
+hg38 tracks written by ``bw2fw`` at the default tile, at the median of 300 random
+regions. "Without" counts the header, the tables, the group's index as far as it
+is needed, and the chunks for views of up to 1 Mb, or the tile sums for wider
+ones, in 3 or 4 requests; with the index it is 2, or 3 for bases where there are
+any.
 
 =============  ====================  ====================  ====================  ====================
 view           ATAC-seq, without     ATAC-seq, with        RNA-seq, without      RNA-seq, with
 =============  ====================  ====================  ====================  ====================
-40 kb, bases   662 KB                27 KB                 198 KB                17 KB
-250 kb, bases  696 KB                61 KB                 198 KB                18 KB
-1 Mb           846 KB                25 KB                 204 KB                18 KB
-5 Mb           873 KB                43 KB                 281 KB                21 KB
-50 Mb          873 KB                31 KB                 281 KB                22 KB
-the file       974.1 MB              986.9 MB              38.1 MB               40.8 MB
+40 kb, bases   662 KB                16 KB                 198 KB                9 KB
+250 kb, bases  696 KB                48 KB                 198 KB                10 KB
+1 Mb           846 KB                12 KB                 204 KB                9 KB
+5 Mb           873 KB                20 KB                 281 KB                10 KB
+50 Mb          873 KB                14 KB                 281 KB                10 KB
 =============  ====================  ====================  ====================  ====================
 
-With the index a view takes 2 requests, or 3 for bases where there are any.
-Writing it took 3.3 s for the ATAC-seq fold-change track (ENCFF093IIW) and 0.8 s
-for the RNA-seq one on 8 threads, at a peak of 396 and 188 MB.
+The index of the ATAC-seq fold-change track (ENCFF093IIW, 975 MB) takes 5.8 MB,
+0.6% of the file, and that of the RNA-seq track (38 MB) 0.75 MB, 2.0%. Of six
+files measured it was between 0.4% and 8.4%, the most for a sparse coverage track of
+21 MB. Writing it took 1.7 and 0.7 s on 8 threads, or 8.8 and 1.3 s on one, at a
+peak of 235 and 135 MB.
 
-The layout is "The view index" of :doc:`format`. ``tests/view_reference.py`` in
-the repository is a reader of it written from that page, in about 200 lines of
-Python that take a function making a range request.
+The same draws in Chromium, with a reader in JavaScript, at the median of 7 regions
+of chr1, on a link slowed to 250 ms a request and 350 KB/s:
+
+=============  ====================  ====================  ====================  ====================
+view           ATAC-seq, without     ATAC-seq, with        RNA-seq, without      RNA-seq, with
+=============  ====================  ====================  ====================  ====================
+40 kb          2.9 s                 0.8 s                 1.3 s                 0.5 s
+250 kb         3.2 s                 1.1 s                 1.6 s                 0.8 s
+1 Mb           4.3 s                 0.6 s                 1.6 s                 0.8 s
+5 Mb           3.5 s                 0.6 s                 1.8 s                 0.5 s
+50 Mb          3.5 s                 0.6 s                 1.8 s                 0.5 s
+=============  ====================  ====================  ====================  ====================
+
+A viewer gets the most from the index when it asks for the page on either side of
+a region along with the region's own, a few KB more in the same request, so that a
+pan needs no page of its own; when it draws the sums while the chunks of a view
+of bases are on their way; and when it keeps the pages it has read, or lets the
+browser's cache keep them.
+
+The layout is "The view index" of :doc:`format`, and ``docs/figwig.ksy`` parses it
+in both places. ``tests/view_reference.py`` in the repository is a reader of it
+written from that page, in about 200 lines of Python that take a function making a
+range request.
 
 .. code-block:: text
 
-    usage: figwig view-index [-h] [-p PARALLEL] [-f] [-v] figwig output
+    usage: figwig view-index [-h] [-p PARALLEL] [-f] [-v] figwig [output]
