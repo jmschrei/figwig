@@ -708,7 +708,8 @@ class BigWigWriter:
 		varStep for scattered bases; or bedGraph for stretches of one value.
 		Intervals are written as bedGraph sections, as they are given.
 
-		A call that raises writes nothing.
+		A call refused for its arguments writes nothing. A write that fails
+		partway closes the writer and saves nothing.
 
 
 		Parameters

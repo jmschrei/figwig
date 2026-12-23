@@ -5939,6 +5939,71 @@ def test_entries_on_both_sides_of_a_held_tile_read_back(tmp_path):
 	assert_array_equal(y[[0, 20, 40]], [1, 2, 3])
 
 
+@pytest.mark.parametrize('how', ['add_file', 'append'])
+def test_entries_in_an_empty_tile_of_an_adopted_run_read_back(tmp_path, how):
+	"""A run holds empty tiles too, and entries written to one later must not
+	lie in a run of their own inside it."""
+
+	source = tmp_path / 'source.fw'
+	with FigWigWriter(source, {'chr1': 1000, 'chr2': 1000}, ['t0'],
+			tile=16) as writer:
+		writer.write_sparse('chr1', [0, 80, 960], 't0', [1, 4, 5])
+		writer.write_sparse('chr2', [40], 't0', [6])
+
+	path = source if how == 'append' else tmp_path / 'a.fw'
+	with FigWigWriter(path, {'chr1': 1000, 'chr2': 1000},
+			None if how == 'append' else [], tile=16,
+			append=how == 'append') as writer:
+		if how == 'add_file':
+			writer.add_file(source)
+		writer.write_sparse('chr1', [32], 't0', [2])
+		writer.write_sparse('chr1', [48, 992], 't0', [3, 7])
+		writer.write_sparse('chr2', [0], 't0', [8])
+
+	reader = FigWigReader(path)
+	y = reader.read(['chr1', 'chr2'], [0, 0], 1000, tracks='t0')
+	expected = numpy.zeros((2, 1000))
+	expected[0, [0, 32, 48, 80, 960, 992]] = [1, 2, 3, 4, 5, 7]
+	expected[1, [0, 40]] = [8, 6]
+	assert_array_equal(y, expected)
+
+
+def test_a_write_that_fails_while_add_file_drains_saves_nothing(tmp_path,
+		monkeypatch):
+	source = tmp_path / 'source.fw'
+	write_figwig(source, {'chr1': 100}, ['s'], 'chr1', [0], numpy.ones((1, 1, 10)))
+
+	def full(self):
+		raise OSError(28, 'No space left on device')
+
+	writer = FigWigWriter(tmp_path / 'a.fw', {'chr1': 100}, ['t0'])
+	monkeypatch.setattr(FigWigWriter, '_drain', full)
+	with pytest.raises(OSError):
+		writer.add_file(source)
+	with pytest.raises(ValueError, match='nothing was saved'):
+		writer.close()
+	assert os.listdir(tmp_path) == ['source.fw']
+
+
+def test_a_damaged_file_refused_by_add_file_leaves_the_writer_usable(tmp_path,
+		monkeypatch):
+	source = tmp_path / 'source.fw'
+	write_figwig(source, {'chr1': 100}, ['s'], 'chr1', [0], numpy.ones((1, 1, 10)))
+
+	def damaged(self, g):
+		raise ValueError('damaged')
+
+	path = tmp_path / 'a.fw'
+	with FigWigWriter(path, {'chr1': 100}, ['t0']) as writer:
+		writer.write_sparse('chr1', [5], 't0', [1])
+		with monkeypatch.context() as patch:
+			patch.setattr(FigWigReader, '_group_index', damaged)
+			with pytest.raises(ValueError, match='damaged'):
+				writer.add_file(source)
+
+	assert FigWigReader(path).read(['chr1'], [0], 10, tracks='t0').sum() == 1
+
+
 def test_a_failed_write_saves_nothing(tmp_path, monkeypatch):
 	def full(self, data):
 		raise OSError(28, 'No space left on device')

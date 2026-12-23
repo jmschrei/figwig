@@ -183,10 +183,13 @@ def _shared_chrom_sizes(readers, sizes=None):
 def _recorded_missing(attributes):
 	"""The value that a figwig file's attributes record for the bases no
 	bigWig interval covered, as `bw2fw` writes it: 'nan', or a float's repr,
-	and '0.0' where the file records none."""
+	'0.0' where the file records none, and None where the attribute is not a
+	number."""
 
-	noted = attributes.get('missing')
-	return repr(float(noted)) if isinstance(noted, str) else '0.0'
+	try:
+		return repr(float(attributes.get('missing', 0.0)) + 0.0)
+	except (TypeError, ValueError):
+		return None
 
 
 def _convert(filenames, output, tracks, chrom_sizes, genome=None, tile=_DEFAULT_TILE,
@@ -288,10 +291,12 @@ def main(argv=None, prog='figwig bw2fw'):
 			chrom_sizes = _shared_chrom_sizes(readers, existing.chrom_sizes)
 			recorded = _recorded_missing(existing.attributes)
 			if args.missing is None:
-				args.missing = float(recorded)
-			elif repr(args.missing) != recorded:
+				args.missing = float(recorded or 0.0)
+			elif recorded is not None and repr(args.missing + 0.0) != recorded:
 				raise ValueError("--missing {} differs from the {} that {} records "
 					"for its tracks.".format(args.missing, recorded, args.output))
+			# -0.0 is recorded as 0.0.
+			args.missing += 0.0
 		else:
 			if args.missing is None:
 				args.missing = 0.0

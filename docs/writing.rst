@@ -111,7 +111,9 @@ The order of ``chrom_sizes`` is the order the calls must follow. The
 one call each, with those sizes, raises at ``chr10``. Loop over ``writer.chrom_sizes``, or build
 ``chrom_sizes`` in the order the values come in.
 
-A call that raises writes nothing, and the writer can still be used. The
+A call refused for its arguments writes nothing, and the writer can still be
+used. A write that fails partway, as on a full disk, closes the writer and
+saves nothing. The
 header, the index and the zoom levels are written when the writer is closed,
 at the end of the ``with`` block or by ``close()``, so the file is not a
 bigWig until then. An exception inside the ``with`` block leaves the file

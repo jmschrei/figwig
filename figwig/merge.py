@@ -52,13 +52,15 @@ def _merge(paths, output, genome=None, verbose=False, summary_index=None):
 	file's header announces one."""
 
 	first = FigWigReader(paths[0])
-	missing = _recorded_missing(first.attributes)
-	for path in paths[1:]:
-		other = _recorded_missing(FigWigReader(path).attributes)
-		if other != missing:
+	recorded = [(path, _recorded_missing(FigWigReader(path).attributes))
+		for path in paths]
+	named = [(path, value) for path, value in recorded if value is not None]
+	for path, value in named[1:]:
+		if value != named[0][1]:
 			raise ValueError("{} records missing {} and {} records {}; a file "
 				"records one for all of its tracks, so convert the bigWigs with "
-				"one bw2fw --missing.".format(paths[0], missing, path, other))
+				"one bw2fw --missing.".format(named[0][0], named[0][1], path,
+				value))
 	if genome is None:
 		# The files that name a genome must agree; one that names none
 		# takes the others'.

@@ -33,7 +33,7 @@ Reading
 Writing
 -------
 
-	- ``BigWigWriter`` no longer cuts windows with a few percent of their bases missing into a block every few dozen bases. Writing 30 million bases of which 5% are 0 takes 0.56 s on 8 threads instead of 16.5 s, and the file is 209 MB instead of 252 MB; at 3% it takes 0.55 s instead of 10.3 s. Windows with 0.5% to 2% of their bases missing are written as before, and are still slow to write.
+	- ``BigWigWriter`` no longer cuts windows with a few percent of their bases missing into a block every few dozen bases. Writing 30 million bases of which 5% are 0 takes 0.56 s on 8 threads instead of 16.5 s, and the file is 209 MB instead of 252 MB; at 3% it takes 0.55 s instead of 10.3 s. Windows with 0.5% to 1.5% of their bases missing are written as before, and are still slow to write, as at 2%.
 
 	- ``figwig bam2fw`` counts BED/tsv files of fragments whose lines are grouped by chromosome a chromosome at a time, with or without ``-c``, and ``--barcode-column`` keeps a large file's keys in ``TMPDIR``, where it held every fragment until the file ended, about 47 bytes each at the peak at ``-p 8``. On 200 million fragments at ``-p 8``, peak memory is 1.7 GB instead of 9.2 GB and the run takes 5.1 s instead of 7.3 s; with ``-c``, 2.3 GB instead of 9.8 GB in about the same time; with ``--barcode-column``, 4.2 GB instead of 14.7 GB, where memory still grows with the fragments. The file is the same bytes. Without ``--barcode-column``, a ``-s`` of more than 5,000 sequences is read as before, as are other inputs.
 
@@ -68,7 +68,7 @@ Fixes
 
 	- ``FigWigWriter.write_sparse`` kept a float64 array of sorted entries after returning, so that changing the array changed what was written.
 
-	- A figwig file in position order whose chromosomes were written out of order, such as ``chr1``, ``chr3``, ``chr2``, or that had entries written on both sides of a tile it already held, was saved and could not be opened.
+	- A figwig file in position order whose chromosomes were written out of order, such as ``chr1``, ``chr3``, ``chr2``, or that had entries written on both sides of, or between, tiles it already held, was saved and could not be opened.
 
 	- A ``BigWigReader`` whose file had been replaced or rewritten returned values from the wrong places. It now raises.
 

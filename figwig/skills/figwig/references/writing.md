@@ -32,8 +32,8 @@ print(numpy.array_equal(y, y_hat))
 
 ## Rules
 
-Each raises `ValueError`; a call that raises writes nothing and the writer
-stays usable.
+Each raises `ValueError`; a call refused this way writes nothing and the writer
+stays usable. A write that fails partway closes the writer and saves nothing.
 
 - Every chromosome written is in `chrom_sizes`.
 - Within one call items may come in any order but must not overlap. A

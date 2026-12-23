@@ -183,3 +183,16 @@ def test_merge_refuses_files_that_record_other_missing_values(tmp_path):
 	with pytest.raises(SystemExit, match='records missing'):
 		main(['merge', '-o', str(tmp_path / 'other.fw'), paths[0], paths[2]])
 	assert not os.path.exists(tmp_path / 'other.fw')
+
+
+@pytest.mark.parametrize('noted', ['not recorded', '-0.0'])
+def test_merge_takes_missing_attributes_that_name_no_other_value(tmp_path,
+		noted):
+	paths = []
+	for name, attributes in (('a', {'missing': '0.0'}), ('b', {'missing': noted})):
+		paths.append(str(tmp_path / (name + '.fw')))
+		write_figwig(paths[-1], CHROM_SIZES, [name], 'chr2', [100], numpy.ones((1,
+			1, 50)), attributes=attributes)
+
+	main(['merge', '-o', str(tmp_path / 'both.fw')] + paths)
+	main(['merge', '-o', str(tmp_path / 'other.fw')] + paths[::-1])

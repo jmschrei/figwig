@@ -1385,8 +1385,11 @@ class FigWigWriter:
 		# A file appended to keeps its chunks where they are; another file's
 		# are copied whole, and its runs and blocks keep their layout, moved
 		# to where the copy landed.
-		self._drain()
+		# A batch still in flight is written here, but a source that
+		# `_copy_chunks` refuses leaves the writer as it was.
 		self._mutating = True
+		self._drain()
+		self._mutating = False
 		extents = None if first else self._copy_chunks(source)
 
 		n_groups, n_tracks = len(source._groups), len(source.tracks)
@@ -1512,6 +1515,7 @@ class FigWigWriter:
 			ends = ends[numpy.append(firsts[1:], len(ends)) - 1]
 		dests = numpy.zeros(len(starts), dtype=numpy.int64)
 
+		self._mutating = True
 		self._settle_writes()
 		fd = _open_read(source.path)
 		try:
@@ -1822,7 +1826,8 @@ class FigWigWriter:
 		came from another file, through `append=True` or `add_file`, takes
 		entries only in tiles it does not hold, and in track order only
 		after each track's last base. No two entries may name one base of one
-		track. A call that raises writes nothing.
+		track. A call refused for its arguments writes nothing,
+		and a write that fails partway closes the writer and saves nothing.
 
 		One call takes about 60 bytes of memory per entry besides the arrays
 		given, so a genome's entries are best written a chromosome at a
@@ -3568,6 +3573,8 @@ class FigWigWriter:
 		runs = self._runs[g]
 		for a, b, size in zip(cuts[:-1], cuts[1:], sizes):
 			first, last = int(tiles[a]), int(tiles[b - 1])
+			if held is not None and len(held) > 0:
+				self._split_run(g, first, last)
 			if len(runs) > 0 and runs[-1][2] + runs[-1][3] == offset and \
 					runs[-1][3] + size < 2 ** 40 and self._joins(g, runs[-1][1], first):
 				runs[-1][1] = last
@@ -3575,6 +3582,22 @@ class FigWigWriter:
 			else:
 				runs.append([first, last, offset, size])
 			offset += size
+
+	def _split_run(self, g, first, last):
+		"""Split the run of group g taken from a file added or appended to
+		that spans the tiles `first` to `last`, none of which it holds a chunk
+		of, into the runs of the held tiles on either side, since the reader
+		takes no run inside another."""
+
+		runs = self._runs[g]
+		for i, (start, end, offset, size) in enumerate(runs):
+			if start < first and end > last:
+				held, sizes = self._held[g], self._live[g][0]['size']
+				k = int(numpy.searchsorted(held, first))
+				left = int(sizes[numpy.searchsorted(held, start):k].sum())
+				runs[i:i + 1] = [[start, int(held[k - 1]), offset, left],
+					[int(held[k]), end, offset + left, size - left]]
+				return
 
 	def _joins(self, g, last, first):
 		"""Whether a run of group g that ends at tile `last` can go on at tile

@@ -505,3 +505,10 @@ def test_append_keeps_the_recorded_missing_value(tmp_path, bigwigs):
 		read_bigwig(bigwigs[1], 'chr1', [0], 5000, missing=numpy.nan))
 	with pytest.raises(SystemExit, match='differs from the nan'):
 		main(['bw2fw', '-o', out, '--append', '--missing', '0', bigwigs[2]])
+
+
+def test_append_takes_a_negative_zero_as_the_recorded_zero(tmp_path, bigwigs):
+	out = str(tmp_path / 'grow.fw')
+	main(['bw2fw', '-o', out, bigwigs[0]])
+	main(['bw2fw', '-o', out, '--append', '--missing', '-0.0', bigwigs[1]])
+	assert FigWigReader(out).attributes['missing'] == '0.0'

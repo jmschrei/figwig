@@ -490,8 +490,9 @@ time. Items may come in any order within a call but must not overlap, and
 within each group a call's items come after earlier calls' on the same
 chromosome; a group may move to another chromosome in any order but cannot
 return to one it has left. A window may run past the end of its chromosome
-only where its values are NaN or 0. A base that is not written is 0, and a
-call that raises writes nothing.
+only where its values are NaN or 0. A base that is not written is 0. A call
+refused by these rules writes nothing; a write that fails partway closes
+the writer and saves nothing.
 
 ``tracks`` are names, or dicts with a ``name``, an optional ``dtype`` and
 any JSON-serializable attributes; NaN is not JSON and is refused, and
