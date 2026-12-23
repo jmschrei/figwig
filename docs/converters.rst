@@ -171,8 +171,8 @@ file is read twice, the second time keeping each chromosome in a temporary file
 until the file ends. A file is read as a whole if it returns to a chromosome it
 has left or has a line that only the per-line loop reads, is given with ``-mp``,
 with ``-r`` (other than with ``--barcode-column``) or beside a BAM, is a gzip
-file that is not BGZF beside other files at ``-p 2`` or more, or has a ``-s``
-of more than 5,000 sequences.
+file that is not BGZF beside other files at ``-p 2`` or more, or, without
+``--barcode-column``, has a ``-s`` of more than 5,000 sequences.
 With ``--barcode-column``, past 67 million recorded positions the keys are kept
 in a file per chromosome in ``TMPDIR``, 8 bytes each, so ``TMPDIR`` needs that
 much room.

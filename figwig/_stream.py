@@ -79,7 +79,7 @@ _LIMIT = (1 << 32) - 1
 # And of coverage events, each of which changes an entry by 2.
 _EVENT_LIMIT = (1 << 30) - 1
 # Sizes with more sequences than this are read as a whole: writing tens of
-# thousands of scaffolds one at a time takes up to twice as long.
+# thousands of scaffolds one at a time takes about twice as long.
 _MOST_CHROMS = 5000
 
 
