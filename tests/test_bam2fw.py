@@ -9,7 +9,6 @@ file alone, under the same options.
 """
 
 import os
-import re
 import sys
 import subprocess
 
@@ -1888,14 +1887,13 @@ def test_summary_index_is_written_for_cells_too(tmp_path, fragments, sizes,
 
 # The lines of a BED/tsv file on chromosomes the sizes do not name are left
 # out, as bam2bw 0.5.1 leaves them out, and every reader counts them so that
-# they are reported on stderr. bam2fw refuses a file whose chromosomes the
-# sizes name the other way (Ensembl's 1 against UCSC's chr1), and one with
-# no line kept; bam2bw, a drop-in for bam2bw 0.5.1, says so and goes on.
+# they are reported on stderr. bam2fw refuses a file with no line kept;
+# bam2bw, a drop-in for bam2bw 0.5.1, says so and goes on.
 
-# FRAGMENTS with Ensembl's names, but for one line on a chromosome that both
-# name alike, as a 10x file and Ensembl's sizes share the GenBank contigs.
-RENAMED = [(chrom[3:],) + tuple(rest) for chrom, *rest in FRAGMENTS] + [
-	("chr3", 0, 10, "AAAC-1", 1)]
+# FRAGMENTS with Ensembl's names, and one line on a chromosome that both name
+# alike, as a 10x file and Ensembl's sizes share the GenBank contigs.
+RENAMED = [(chrom[3:],) + tuple(rest) for chrom, *rest in FRAGMENTS]
+SHARED = ("chr3", 0, 10, "AAAC-1", 1)
 
 
 def write_lines(path, entries):
@@ -1904,26 +1902,27 @@ def write_lines(path, entries):
 	return str(path)
 
 
-def renamed_message(path, sizes):
-	return (r"8 of the 9 lines of {} \(88.89%\) are on chromosomes not in {}, "
-		r"and were left out: 1 \(4\), 2 \(3\), UN \(1\)\. The sizes name these "
-		r"chromosomes differently \('1' is 'chr1', '2' is 'chr2'\): give sizes "
-		r"that name the chromosomes as the file does\.").format(re.escape(path),
-		re.escape(sizes))
+def renamed_message(path, sizes, total):
+	return ("8 of the {} lines of {} ({}%) are on chromosomes not in {}, and "
+		"were left out: 1 (4), 2 (3), UN (1). The sizes name these chromosomes "
+		"differently ('1' is 'chr1', '2' is 'chr2'): give sizes that name the "
+		"chromosomes as the file does.").format(total, path, {8: "100",
+		9: "88.89"}[total], sizes)
 
 
 @pytest.mark.parametrize("route", ["stream", "units", "per-line"])
 @pytest.mark.parametrize("cells", [False, True])
-def test_chromosomes_named_the_other_way_are_refused(tmp_path, sizes, route,
-		cells, monkeypatch):
+def test_chromosomes_named_the_other_way(tmp_path, sizes, route, cells,
+		monkeypatch, capsys):
+	"""A file with no line kept is refused, and one with a single line kept is
+	converted with a warning."""
+
 	entries = list(RENAMED)
 	if route == "per-line":
 		if cells:
 			pytest.skip("--barcode-column has no per-line loop")
-		# A coordinate the scanner declines sends the file to the per-line
-		# loop.
-		entries[-1] = ("chr3", "0.0", 10, "AAAC-1", 1)
-	path = write_lines(tmp_path / "renamed.tsv", entries)
+		# A byte the scanner declines sends the file to the per-line loop.
+		entries[0] = entries[0][:3] + ("AAAC\x7f",) + entries[0][4:]
 	flags = ["-p", "1"]
 	if route == "units":
 		monkeypatch.setattr(figwig.bam2bw, "_IV_UNIT_BYTES", 64)
@@ -1931,10 +1930,19 @@ def test_chromosomes_named_the_other_way_are_refused(tmp_path, sizes, route,
 	if cells:
 		flags += ["--barcode-column", "4"]
 
-	with pytest.raises(SystemExit, match="^figwig bam2fw: " + renamed_message(
-			path, sizes) + "$"):
+	path = write_lines(tmp_path / "none.tsv", entries)
+	with pytest.raises(SystemExit) as refused:
 		bam2fw(tmp_path, [path], sizes, "-f", "-u", *flags)
+	assert str(refused.value) == "figwig bam2fw: " + renamed_message(path, sizes,
+		8)
 	assert not os.path.exists(tmp_path / "out.fw")
+	capsys.readouterr()
+
+	path = write_lines(tmp_path / "one.tsv", entries + [SHARED])
+	out = bam2fw(tmp_path, [path], sizes, "-f", "-u", *flags)
+	assert FigWigReader(out).stats["sum"].sum() == 2
+	assert capsys.readouterr().err == ("figwig bam2fw: warning: " +
+		renamed_message(path, sizes, 9) + "\n")
 
 
 @pytest.mark.parametrize("route", ["stream", "units", "per-line"])
@@ -1975,13 +1983,31 @@ def test_bam2bw_reports_chromosomes_named_the_other_way(tmp_path, sizes,
 		capsys):
 	"""bam2bw writes what bam2bw 0.5.1 writes, and says what it left out."""
 
-	path = write_lines(tmp_path / "renamed.tsv", RENAMED)
+	path = write_lines(tmp_path / "renamed.tsv", RENAMED + [SHARED])
 	bigwig, = bam2bw(tmp_path, path, sizes, "-f", "-u")
 	assert BigWigReader(bigwig).read("chr3", [0], 10)[0].tolist() == [1] + \
 		[0] * 8 + [1]
 	err = capsys.readouterr().err
-	assert re.fullmatch("figwig bam2bw: warning: " + renamed_message(path,
-		sizes) + "\n", err), err
+	assert err == "figwig bam2bw: warning: " + renamed_message(path, sizes, 9) + (
+		"\n")
+
+
+def test_left_out_message_order_and_share():
+	"""Chromosomes with equal counts are listed by name, whatever order the
+	threads found them in, and a share is 100% only when no line is kept."""
+
+	def say(total, missing):
+		return figwig.bam2bw._left_out("f.bed", "s", [("chr1", 9)], (total,
+			missing))
+
+	message, refuse = say(9, {"c": 1, "a": 1, "b": 3})
+	assert message == ("5 of the 9 lines of f.bed (55.56%) are on chromosomes not "
+		"in s, and were left out: b (3), a (1), c (1).") and not refuse
+	message, refuse = say(10 ** 7, {"a": 10 ** 7 - 1})
+	assert "(>99.99%)" in message and not refuse
+	message, refuse = say(10 ** 7, {"a": 10 ** 7})
+	assert "(100%)" in message and refuse
+	assert say(9, {}) == say(0, {}) == (None, False)
 
 
 def test_files_without_lines_left_out_say_nothing(tmp_path, sizes, bam, capsys):

@@ -488,9 +488,8 @@ def _cells_main(args, prog, cores, chrom_sizes):
 def _report_left_out(args, prog, chrom_sizes, lines):
 	"""Say, on stderr, how many lines of each BED/tsv file are on chromosomes
 	not in the sizes, given `lines` per file as read_files gives them, and
-	refuse a file when the sizes name its chromosomes the other way or none of
-	its lines is kept (see bam2bw._left_out), as _check_bam_headers refuses a
-	BAM of other names."""
+	refuse a file when none of its lines is kept (see bam2bw._left_out), as
+	_check_bam_headers refuses a BAM that shares no chromosome with them."""
 
 	from .bam2bw import _left_out
 

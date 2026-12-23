@@ -2705,8 +2705,8 @@ def read_files(args, chrom_sizes, cores):
 # list of names, and the command ended as if it had worked: a 10x fragments
 # file of 10.9 million fragments, against the sizes of Ensembl's FASTA index,
 # kept the few thousand on the contigs both name alike. So the lines left out
-# are always reported, and bam2fw refuses a file when the sizes name its
-# chromosomes the other way, or none of its lines is kept.
+# are always reported, and bam2fw refuses a file when none of its lines is
+# kept.
 
 def _other_name(chrom):
 	"""The name UCSC gives a chromosome that Ensembl names `chrom`, or the
@@ -2726,10 +2726,9 @@ def _left_out(filename, sizes, chrom_sizes, lines):
 	"""What to say of the lines of the BED/tsv file `filename` that are on
 	chromosomes not in the sizes file `sizes`, given `lines` as
 	_extract_reads gives it: (message, refuse), message being None when no
-	line was left out, and refuse saying whether every line was, or a
-	chromosome left out is in the sizes under its other name (_other_name),
-	which is a sizes file of the other naming rather than one that leaves
-	chromosomes out on purpose."""
+	line was left out, and refuse saying whether every line was. The message
+	names the chromosomes left out that are in the sizes under their other
+	name (_other_name)."""
 
 	if lines is None:
 		return None, False
@@ -2740,7 +2739,7 @@ def _left_out(filename, sizes, chrom_sizes, lines):
 		return None, False
 
 	names = {chrom for chrom, _ in chrom_sizes}
-	ranked = sorted(missing.items(), key=lambda item: -item[1])
+	ranked = sorted(missing.items(), key=lambda item: (-item[1], item[0]))
 	renamed = [(chrom, _other_name(chrom)) for chrom, _ in ranked
 		if _other_name(chrom) in names]
 
@@ -2749,16 +2748,19 @@ def _left_out(filename, sizes, chrom_sizes, lines):
 	if len(ranked) > 5:
 		listing += " and {:,} more".format(len(ranked) - 5)
 
-	message = ("{:,} of the {:,} lines of {} ({:.4g}%) are on chromosomes not in "
-		"{}, and were left out: {}.").format(n, total, filename, 100 * n / total,
-		sizes, listing)
+	percent = "{:.4g}".format(100 * n / total)
+	if percent == "100" and n < total:
+		percent = ">99.99"
+	message = ("{:,} of the {:,} lines of {} ({}%) are on chromosomes not in "
+		"{}, and were left out: {}.").format(n, total, filename, percent, sizes,
+		listing)
 	if len(renamed) > 0:
 		message += (" The sizes name these chromosomes differently ({}{}): give "
 			"sizes that name the chromosomes as the file does.").format(
 			", ".join("{!r} is {!r}".format(chrom, other) for chrom, other in
 			renamed[:3]), ", ..." if len(renamed) > 3 else "")
 
-	return message, len(renamed) > 0 or n == total
+	return message, n == total
 
 
 ### Collect the reads into a single object.
