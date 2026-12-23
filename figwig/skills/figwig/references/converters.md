@@ -1,4 +1,4 @@
-# Converting: bw2fw, fw2bw, bam2fw, fiberbam2fw, reorder, merge, info
+# Converting: bw2fw, fw2bw, bam2fw, fiberbam2fw, reorder, merge, info, view-index
 
 ```bash
 figwig bw2fw -o k562.fw -m tracks.tsv -g hg38 -p 8 atac.+.bw atac.-.bw dnase.bw   # bigWigs -> one file
@@ -11,6 +11,7 @@ figwig fiberbam2fw -n fibers -g hg38 -p 4 fibers.bam                            
 figwig reorder k562.fw by_track.fw --order tracks                                 # or positions, -t, --groups, -l
 figwig merge -o all.fw k562.fw hepg2.fw                                           # copy files' tracks into one
 figwig info k562.fw [-b]                                                          # genome, order, tile, chromosomes, size, a track table
+figwig view-index k562.fw k562.view.fw -p 8                                       # add an index for browsers over HTTP
 ```
 
 ## Common to every command
@@ -143,6 +144,15 @@ and 0.9 GB at 256.
   distinct track names; it drops the dead bytes an append left. `-g`
   records a genome where the files disagree; the output may be an input.
 - `info -b` counts chunk bytes, table and index bytes, a regional summary
-  index's bytes, and the bytes nothing uses (an append's leftovers, which
+  index's and a view index's bytes, and the bytes nothing uses (an append's leftovers, which
   `merge` drops, an appended file's old summary index among them) and any past
   the header's length (a killed append, written over by the next).
+
+## view-index
+
+Writes a position-order file again with the optional view index, for a viewer
+that reads ranges over HTTP: the first 16 KB open the file, one request brings
+a region's pages (chunk locations, sums over 1,024 bp and coarser bins), one
+more its chunks. figwig itself reads the same values and does not use it. Write
+the input with `--groups 1`; groups over 64 tracks and track order are refused.
+`append`, `merge` and `reorder` give a file without it, so run it last.

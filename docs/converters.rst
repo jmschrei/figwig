@@ -1,5 +1,5 @@
-figwig bw2fw, fw2bw, bam2fw, fiberbam2fw, reorder, merge and info
-=================================================================
+figwig bw2fw, fw2bw, bam2fw, fiberbam2fw, reorder, merge, info and view-index
+=============================================================================
 
 Six commands move tracks between bigWigs, reads and :doc:`figwig files
 <figwig>`, between a figwig file's two orders, and between figwig files,
@@ -375,8 +375,65 @@ bases are not counted), sum and every attribute. A control character in a
 name or attribute is escaped and a nested attribute is printed as JSON, so
 every value takes one line. ``-b`` also counts the
 bytes its chunks take, its tables and index take, those of its regional summary
-index, the bytes nothing uses, which an append in place leaves behind (an
+index and of its view index, the bytes nothing uses, which an append in place leaves behind (an
 index it could not use, stale or damaged, among them) and ``merge`` drops, and any bytes
 past the end the header names, which a killed append leaves and the next
 append writes over; it reads every group's index, a few milliseconds per
 group. A file of thousands of tracks prints a line per track.
+
+.. _figwig-view-index:
+
+figwig view-index
+-----------------
+
+.. code-block:: bash
+
+    figwig bw2fw atac.bw -o atac.fw --groups 1 -p 8
+    figwig view-index atac.fw atac.view.fw -p 8
+
+``figwig view-index`` writes a figwig file in position order again with a view
+index, for viewers such as genome browsers that draw one region at a time and
+read the file by ranges over HTTP. A request for the file's first 16 KB brings
+the chromosomes and where every page of the index lies, a second brings the
+pages of a region, with its sums over bins of 1,024, 16,384 or 262,144 bases,
+and a third, for a view of single bases, its chunks. Without the index a viewer
+reads most of a group's index to find one chunk, and has no sums between a base
+and a tile.
+
+figwig reads the file as it reads the input, with the same values, and does not
+use the index itself. The chunks are copied, not compressed again. Each page
+holds every track of a group, so a file for a viewer is best written with
+``--groups 1``, and groups of more than 64 tracks are refused, as is a file in
+track order. A regional summary index is left out of the output. An append
+drops the view index, and ``merge`` and ``reorder`` do not write one; run the
+command again after them. The output may be the input's own path, and no other
+existing file unless ``-f`` is given.
+
+Two hg38 tracks written by ``bw2fw`` at the default tile, with 6 zoom levels:
+the bytes a viewer that starts with nothing requests to draw a region, at the
+median of 300 random regions. "Without" counts the header, the tables, the
+group's index as far as it is needed, and the chunks for views of up to 1 Mb,
+or the tile sums for wider ones, in 3 or 4 requests.
+
+=============  ====================  ====================  ====================  ====================
+view           ATAC-seq, without     ATAC-seq, with        RNA-seq, without      RNA-seq, with
+=============  ====================  ====================  ====================  ====================
+40 kb, bases   662 KB                27 KB                 198 KB                17 KB
+250 kb, bases  696 KB                61 KB                 198 KB                18 KB
+1 Mb           846 KB                25 KB                 204 KB                18 KB
+5 Mb           873 KB                43 KB                 281 KB                21 KB
+50 Mb          873 KB                31 KB                 281 KB                22 KB
+the file       974.1 MB              986.9 MB              38.1 MB               40.8 MB
+=============  ====================  ====================  ====================  ====================
+
+With the index a view takes 2 requests, or 3 for bases where there are any.
+Writing it took 3.3 s for the ATAC-seq fold-change track (ENCFF093IIW) and 0.8 s
+for the RNA-seq one on 8 threads, at a peak of 396 and 188 MB.
+
+The layout is "The view index" of :doc:`format`. ``tests/view_reference.py`` in
+the repository is a reader of it written from that page, in about 200 lines of
+Python that take a function making a range request.
+
+.. code-block:: text
+
+    usage: figwig view-index [-h] [-p PARALLEL] [-f] [-v] figwig output

@@ -767,9 +767,10 @@ tile decodes the chunks under it, through ``bins``, which took 0.05 s on
 took 9.8 s on one (:doc:`benchmarks`); a genome browser needs the tracks written back with
 ``fw2bw -z``. Every value is at
 most float64, and there are no string or categorical tracks. A read from a
-remote file would need the group's index, a few tens of KB for a
-genome-wide track, before its first chunk; the reader does not read over
-HTTP. The format is little-endian, and read and written by this package
+remote file needs most of the group's index before its first chunk, 200 to
+650 KB for the genome-wide tracks measured at the default tile, unless the file has the view index that
+:ref:`figwig view-index <figwig-view-index>` writes; the reader here does not
+read over HTTP. The format is little-endian, and read and written by this package
 alone; the layout below is complete enough to read it without it.
 
 The layout

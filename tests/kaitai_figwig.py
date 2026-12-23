@@ -16,15 +16,17 @@ class Figwig(KaitaiStruct):
 	repository, which is the normative specification; it parses the header,
 	every table, the index with its runs, live tiles, block records,
 	summaries and zoom levels, and the bytes of every chunk and block, and
-	the optional regional summary index of a file that has one. The
-	chunk and block payload types take the parameters the index does not
+	the optional regional summary index and view index of a file that has
+	them. The chunk and block payload types take the parameters the index does not
 	hold by itself: a chunk's kind byte and its group's number of tracks,
 	which come from the metadata's track records (JSON, outside Kaitai's
 	reach), and the tile size from the header. The optional regional
 	summary index is found through an offset in the metadata (JSON again),
 	so summary_index takes the root's offset as a parameter, and
 	summary_page takes the number of descriptors the page holds; docs/format.rst
-	says how to find both. tests/test_kaitai.py parses
+	says how to find both. view_index is the head and the directories of the
+	optional view index, and view_page one of its pages, whose offset and
+	length docs/format.rst derives from the directory. tests/test_kaitai.py parses
 	the test files with the parser compiled from this file and compares
 	them with the reference reader.
 	"""
@@ -247,6 +249,31 @@ class Figwig(KaitaiStruct):
 
 
 
+	class ViewIndex(KaitaiStruct):
+		"""The head of the optional view index, announced by header optional bit
+		2, and each group's directory of page lengths.
+		"""
+		def __init__(self, _io, _parent=None, _root=None):
+			self._io = _io
+			self._parent = _parent
+			self._root = _root if _root else self
+			self._read()
+
+		def _read(self):
+			pass
+
+		@property
+		def head(self):
+			if hasattr(self, '_m_head'):
+				return self._m_head
+
+			_pos = self._io.pos()
+			self._io.seek(128)
+			self._m_head = Figwig.ViewHead(self._io, self, self._root)
+			self._io.seek(_pos)
+			return getattr(self, '_m_head', None)
+
+
 	class SummaryWindow(KaitaiStruct):
 		"""One window's descriptor, all zero for a window with no rows."""
 		def __init__(self, _io, _parent=None, _root=None):
@@ -354,6 +381,40 @@ class Figwig(KaitaiStruct):
 			for i in range(self.n_zooms):
 				self.levels.append(Figwig.ZoomLevel(self._io, self, self._root))
 
+
+
+	class ViewGroup(KaitaiStruct):
+		"""A group's 48-byte entry in the head."""
+		def __init__(self, _io, _parent=None, _root=None):
+			self._io = _io
+			self._parent = _parent
+			self._root = _root if _root else self
+			self._read()
+
+		def _read(self):
+			self.chunks_offset = self._io.read_u8le()
+			self.pages_offset = self._io.read_u8le()
+			self.len_pages = self._io.read_u8le()
+			self.directory_offset = self._io.read_u8le()
+			self.len_directory = self._io.read_u4le()
+			self.directory_crc = self._io.read_u4le()
+			self.n_pages = self._io.read_u4le()
+			self.n_tracks = self._io.read_u4le()
+
+		@property
+		def directory(self):
+			if hasattr(self, '_m_directory'):
+				return self._m_directory
+
+			io = self._root._io
+			_pos = io.pos()
+			io.seek(self.directory_offset)
+			self._raw__raw__m_directory = io.read_bytes(self.len_directory)
+			self._raw__m_directory = zlib.decompress(self._raw__raw__m_directory)
+			_io__raw__m_directory = KaitaiStream(BytesIO(self._raw__m_directory))
+			self._m_directory = Figwig.ViewDirectory(self.n_pages, _io__raw__m_directory, self, self._root)
+			io.seek(_pos)
+			return getattr(self, '_m_directory', None)
 
 
 	class Matrix(KaitaiStruct):
@@ -505,6 +566,39 @@ class Figwig(KaitaiStruct):
 			self.stream = Figwig.ZoomStream(self.n, _io__raw_stream, self, self._root)
 
 
+	class ViewHead(KaitaiStruct):
+		def __init__(self, _io, _parent=None, _root=None):
+			self._io = _io
+			self._parent = _parent
+			self._root = _root if _root else self
+			self._read()
+
+		def _read(self):
+			self.magic = self._io.read_bytes(8)
+			if not self.magic == b"\x46\x57\x56\x49\x45\x57\x31\x00":
+				raise kaitaistruct.ValidationNotEqualError(b"\x46\x57\x56\x49\x45\x57\x31\x00", self.magic, self._io, u"/types/view_head/seq/0")
+			self.version = self._io.read_u2le()
+			self.len_fixed = self._io.read_u2le()
+			self.crc = self._io.read_u4le()
+			self.len_head = self._io.read_u4le()
+			self.n_groups = self._io.read_u4le()
+			self.length = self._io.read_u8le()
+			self.n_chroms = self._io.read_u4le()
+			self.n_levels = self._io.read_u4le()
+			self.bin = self._io.read_u4le()
+			self.page_bins = self._io.read_u4le()
+			self.factor = self._io.read_u4le()
+			self.reserved = self._io.read_bytes(12)
+			self.groups = []
+			for i in range(self.n_groups):
+				self.groups.append(Figwig.ViewGroup(self._io, self, self._root))
+
+			self.chroms = []
+			for i in range(self.n_chroms):
+				self.chroms.append(Figwig.Chrom(self._io, self, self._root))
+
+
+
 	class Block(KaitaiStruct):
 		"""A track-order block's decoded bytes."""
 		def __init__(self, num_positions, kind, _io, _parent=None, _root=None):
@@ -619,6 +713,21 @@ class Figwig(KaitaiStruct):
 			self.len_name = self._io.read_u2le()
 			self.name = (self._io.read_bytes(self.len_name)).decode(u"UTF-8")
 			self.length = self._io.read_u8le()
+
+
+	class ViewDirectory(KaitaiStruct):
+		def __init__(self, n_pages, _io, _parent=None, _root=None):
+			self._io = _io
+			self._parent = _parent
+			self._root = _root if _root else self
+			self.n_pages = n_pages
+			self._read()
+
+		def _read(self):
+			self.lengths = []
+			for i in range(self.n_pages):
+				self.lengths.append(self._io.read_u4le())
+
 
 
 	class ChromTable(KaitaiStruct):
@@ -741,6 +850,14 @@ class Figwig(KaitaiStruct):
 			self._m_has_summary_index = (self.optional & 2) != 0
 			return getattr(self, '_m_has_summary_index', None)
 
+		@property
+		def has_view_index(self):
+			if hasattr(self, '_m_has_view_index'):
+				return self._m_has_view_index
+
+			self._m_has_view_index = (self.optional & 4) != 0
+			return getattr(self, '_m_has_view_index', None)
+
 
 	class SummaryPage(KaitaiStruct):
 		"""A descriptor page, at index_offset + 4096 * p for page p. It holds
@@ -767,6 +884,24 @@ class Figwig(KaitaiStruct):
 
 
 
+	class ViewPage(KaitaiStruct):
+		"""A page, len_page bytes long by the directory, of a group of n_tracks tracks."""
+		def __init__(self, len_page, n_tracks, _io, _parent=None, _root=None):
+			self._io = _io
+			self._parent = _parent
+			self._root = _root if _root else self
+			self.len_page = len_page
+			self.n_tracks = n_tracks
+			self._read()
+
+		def _read(self):
+			self._raw__raw_body = self._io.read_bytes((self.len_page - 4))
+			self._raw_body = zlib.decompress(self._raw__raw_body)
+			_io__raw_body = KaitaiStream(BytesIO(self._raw_body))
+			self.body = Figwig.ViewPageBody(self.n_tracks, _io__raw_body, self, self._root)
+			self.crc = self._io.read_u4le()
+
+
 	class TrackOffsets(KaitaiStruct):
 		def __init__(self, _io, _parent=None, _root=None):
 			self._io = _io
@@ -780,6 +915,45 @@ class Figwig(KaitaiStruct):
 			while not self._io.is_eof():
 				self.deltas.append(Figwig.Varint(self._io, self, self._root))
 				i += 1
+
+
+
+	class ViewPageBody(KaitaiStruct):
+		def __init__(self, n_tracks, _io, _parent=None, _root=None):
+			self._io = _io
+			self._parent = _parent
+			self._root = _root if _root else self
+			self.n_tracks = n_tracks
+			self._read()
+
+		def _read(self):
+			self.chunks_start = self._io.read_u8le()
+			self.n_live = self._io.read_u4le()
+			self.n_bins = self._io.read_u4le()
+			self.tiles = []
+			for i in range(self.n_live):
+				self.tiles.append(self._io.read_u2le())
+
+			self.kinds = []
+			for i in range(self.n_live):
+				self.kinds.append(self._io.read_u1())
+
+			self.padding = self._io.read_bytes(((4 - (self._io.pos() % 4)) % 4))
+			self.sizes = []
+			for i in range(self.n_live):
+				self.sizes.append(self._io.read_u4le())
+
+			self.raws = []
+			for i in range(self.n_live):
+				self.raws.append(self._io.read_u4le())
+
+			self.crcs = []
+			for i in range(self.n_live):
+				self.crcs.append(self._io.read_u4le())
+
+			self.sums = []
+			for i in range((self.n_tracks * self.n_bins)):
+				self.sums.append(self._io.read_f4le())
 
 
 

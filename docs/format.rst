@@ -19,7 +19,10 @@ An optional regional summary index (header ``optional`` bit 1, described in
 summaries <regional-summaries>`)
 lets a reader decode the summaries of a region without inflating a whole
 level. It is an addition of the kind the next paragraph describes: version 1
-readers ignore it and read the file as they read any other.
+readers ignore it and read the file as they read any other. An optional view index
+(bit 2, "The view index" below, written by :ref:`figwig view-index
+<figwig-view-index>`) is another, for viewers that read one region at a time over
+a network.
 
 **Stability.** Version 1 is frozen: the layout on this page does not
 change. A file that needs another layout carries another ``version`` in
@@ -27,7 +30,7 @@ its header, and a reader of version 1 refuses it. An addition that a
 version 1 reader can ignore is announced by a bit of the header's
 ``optional`` field, and one it must know by a bit of ``required``, which a
 reader refuses when it does not know the bit. No ``required`` bit is
-defined, and two ``optional`` bits are.
+defined, and three ``optional`` bits are.
 
 The words *must* and *may* below are requirements on readers and writers;
 *the writer* means the one in this package, whose choices among the
@@ -81,7 +84,8 @@ A file is, in this order:
    in any order and with any unused bytes between them, from offset 128 to
    the chromosome table; when the file has a regional summary index, the
    writer places its structures after the last chunk or block, ending at the
-   chromosome table;
+   chromosome table; when it has a view index, the index's head lies at 128,
+   before the chunks;
 3. the chromosome table, at ``chroms``;
 4. the statistics table, at ``tracks``;
 5. the metadata, at ``metadata``, of ``metadata_length`` bytes;
@@ -95,7 +99,8 @@ ends as the writer lays them out, and ``tables_crc`` covers the bytes from
 it reads any of them.
 
 Every structure below is found through an offset in the header or the
-index, or, for the regional summary index, in the metadata, never by
+index, or, for the regional summary index, in the metadata, or, for the
+view index, in its head at offset 128, never by
 scanning, and the data region may hold bytes nothing
 points to (see "Appending and merging"). A reader must not assume that
 the chunks are contiguous, that they are in tile order in the file, that
@@ -192,7 +197,7 @@ The header
    * - 100
      - ``optional``
      - u4
-     - feature bits a reader may ignore; bit 0 says each index record ends with a zoom section, and the writer sets it in every file; bit 1 says the file has a regional summary index, found through the metadata ("The regional summary index"); a reader that does not know the bit, or any other, ignores it
+     - feature bits a reader may ignore; bit 0 says each index record ends with a zoom section, and the writer sets it in every file; bit 1 says the file has a regional summary index, found through the metadata ("The regional summary index"); bit 2 says it has a view index, whose head follows the header ("The view index"); a reader that does not know the bit, or any other, ignores it
    * - 104
      - ``header_crc``
      - u4
@@ -686,6 +691,135 @@ of it. An append (see "Appending and merging") leaves the index's bytes as unuse
 bytes and clears the bit; a merge into a new file does not copy it, and its
 writer writes one of its own if asked.
 
+.. _view-index:
+
+The view index
+~~~~~~~~~~~~~~
+
+A viewer draws one region of a track at a time and may read the file over a
+network, where each request costs a round trip. The view index gives it, in the
+file's first bytes, where to find a page about any stretch of a chromosome, and
+in that page where the stretch's chunks lie and the tracks' sums over bins finer
+than a tile. It is optional, for readers and for writers, is announced by
+``optional`` bit 2 of the header, and is for files in position order. Everything
+else in the file is as this page says, and a reader that ignores the index reads
+the file as any other. The index has its own version, 1 here.
+
+All integers are little-endian, and offsets count from the start of the file
+unless said otherwise. The parts of the index lie in the data region.
+
+**The head** starts at offset 128, right after the header:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 10 24 66
+
+   * - offset
+     - field
+     - meaning
+   * - 0
+     - magic
+     - the 8 bytes ``FWVIEW1`` and a zero byte
+   * - 8
+     - ``version``, ``len_fixed``
+     - u2 each: 1 and 64
+   * - 12
+     - ``crc``
+     - u4, the CRC-32 of the head's ``len_head`` bytes with this field as 0
+   * - 16
+     - ``len_head``
+     - u4, the bytes from offset 128 to the end of the chromosomes below
+   * - 20
+     - ``n_groups``
+     - u4, the header's
+   * - 24
+     - ``length``
+     - u8, the header's; an index whose ``length`` is another is stale and is ignored
+   * - 32
+     - ``n_chroms``
+     - u4, the header's
+   * - 36
+     - ``n_levels``
+     - u4, 3
+   * - 40
+     - ``bin``
+     - u4, the bases per bin of level 0, 1,024
+   * - 44
+     - ``page_bins``
+     - u4, the bins per page, 1,024
+   * - 48
+     - ``factor``
+     - u4, the bins of a level that make one of the next, 16
+   * - 52
+     - reserved
+     - 12 bytes, zero
+
+Then come ``n_groups`` entries of 48 bytes, one per group: ``chunks_offset``
+(u8, where the group's chunks start), ``pages_offset`` (u8, where its first page
+starts), ``len_pages`` (u8, the bytes of all its pages), ``directory_offset``
+(u8), ``len_directory`` (u4), ``directory_crc`` (u4, the CRC-32 of those bytes),
+``n_pages`` (u4) and ``n_tracks`` (u4, the group's tracks). Then the
+chromosomes, as the chromosome table holds them. A viewer that asks for the
+first 16 KiB of a file of one group and a few dozen chromosomes has all of this
+and the group's directory.
+
+**Levels and pages.** A bin of level *k* is ``bin * factor ** k`` bases: 1,024,
+16,384 and 262,144. Bins are numbered from 0 on each chromosome, the last one
+ending with the chromosome. A page of a level covers ``page_bins`` of its bins,
+so 2**20 bases of level 0, and pages do not cross chromosomes: a chromosome of
+*L* bases has ``ceil(L / (bin * factor ** k * page_bins))`` pages in level *k*.
+A group's pages are numbered by level, then in the order of the chromosomes,
+then along the chromosome.
+
+**A group's directory** is a zlib stream of ``n_pages`` u4: the bytes of each
+page. The pages lie back to back from ``pages_offset`` in that order, so a page
+starts at ``pages_offset`` plus the lengths before its own, and neighboring
+pages are read by one request. A page over no live tile has length 0, takes no
+bytes, and stands for no chunks and sums of 0.
+
+**A page** is a zlib stream and then the CRC-32 (u4) of its bytes, both counted
+in the page's length. The stream inflates to:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 76
+
+   * - field
+     - meaning
+   * - ``chunks_start``
+     - u8, where the chunk of the page's first live tile starts, counted from the group's ``chunks_offset``
+   * - ``n_live``
+     - u4, the live tiles that start in the page; 0 in levels past 0, whose ``chunks_start`` is 0
+   * - ``n_bins``
+     - u4, the page's bins: ``page_bins``, or fewer in a chromosome's last page
+   * - ``tiles``
+     - u2 each, the live tiles, ascending, numbered from the page's first tile
+   * - ``kinds``
+     - u1 each, the kind byte of each tile's chunk; then padding to 4 bytes
+   * - ``sizes``, ``raws``, ``crcs``
+     - ``n_live`` u4 of each in turn: ``size``, ``raw`` and ``crc`` of "A position-order record"
+   * - ``sums``
+     - f4, ``n_bins`` for each of the group's ``n_tracks`` tracks in slot order, a track's bins together: the sum over the bin's bases that are not NaN, rounded to f4
+
+The chunks of a page's live tiles lie back to back in the file, so tile *j*'s
+starts at ``chunks_offset + chunks_start`` plus the ``sizes`` before its own, and
+the chunks of a region that lies in several pages are contiguous too: a viewer
+reads a region's bases with one request for its pages and one for its chunks.
+
+**Checks.** A reader that uses the index checks the magic, the version, and that
+``length`` is the header's, and otherwise ignores the index; then each CRC-32
+before it uses the bytes under it, and that each stream inflates to the length
+its counts give. The group's record remains the authority on its chunks.
+
+**What a writer chooses.** The index is written by ``figwig view-index``, which
+copies an existing file: the header, the head, the directories, each group's
+chunks in tile order as one run, each group's pages, then the tables and the
+index. It refuses groups of more than 64 tracks, since a page holds the sums of
+every track of its group. The copy has no regional summary index, whose offsets
+are those of the file it was written in: it clears bit 1 and keeps the metadata
+key, as an append does. An append clears bit 2, which leaves the index's bytes
+unused, and ``figwig merge`` and ``reorder`` write files without one.
+
 Chunks
 ------
 
@@ -868,8 +1002,8 @@ tables and index are then unused bytes inside the data region, between the
 old chunks and the new, which no run, record or offset points to; a merge
 into a new file copies each run's and block's bytes and drops them. A
 reader that counts a file's bytes may report them, as ``figwig info -b``
-does, but must not read them. An append clears ``optional`` bit 1 and keeps
-the metadata key, so a reader finds no index in the appended file. A merge
+does, but must not read them. An append clears ``optional`` bits 1 and 2 and
+keeps the metadata key, so a reader finds neither index in the appended file. A merge
 writes a new file, with an index of its own if its writer was asked for one.
 
 Limits
@@ -901,6 +1035,8 @@ Limits
      - per group, while the group's ``tracks * n_tiles * 4 <= 2**28`` bytes
    * - regional summary index
      - 16 MiB of structures; windows of at most 2,048 bins and 32 KiB decoded; 102 descriptors per page
+   * - view index
+     - groups of at most 64 tracks, by the writer; 3 levels; pages of 1,024 bins
    * - run bytes
      - the writer starts a new run past 2**40 bytes
 
@@ -934,7 +1070,8 @@ A reader of version 1:
 - treats every failure as a corrupt or unsupported file, never as a value.
 
 A reader may ignore the regional summary index and read every summary and
-zoom stream whole; one that uses it follows "The regional summary index".
+zoom stream whole; one that uses it follows "The regional summary index". The
+same holds for the view index and "The view index".
 
 A reader may skip the check of a track's varints it does not read, since
 their byte count is all it needs to step over them, and may ignore the
