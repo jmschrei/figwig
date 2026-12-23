@@ -33,8 +33,8 @@ is what another assembly's or another naming's sizes look like
 chromosomes the sizes do not list are counted and reported on stderr, with
 the chromosomes that have the most of them, and the report says when the
 sizes name them the other way (``1`` against ``chr1``, ``MT`` against
-``chrM``); ``figwig bam2fw`` refuses a file with no line kept instead.
-Every mapped record
+``chrM``); ``figwig bam2fw`` also refuses a file with no line kept. Every
+mapped record
 counts, including duplicates, secondary and supplementary alignments and QC
 failures, at any mapping quality, so a BAM should be filtered first if they
 should not (``samtools view -b -F 0xF04 -q 30``, say). ``-ps`` is added to

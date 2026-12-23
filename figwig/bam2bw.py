@@ -2698,15 +2698,11 @@ def read_files(args, chrom_sizes, cores):
 	return split()
 
 
-# A BED/tsv file names its chromosomes as its aligner's reference did, and
-# the lines on a chromosome the sizes do not name are left out, as bam2bw
-# 0.5.1 leaves them out. With sizes of the other naming, UCSC's chr1 against
-# Ensembl's 1, nearly every line was left out with nothing said but -v's
-# list of names, and the command ended as if it had worked: a 10x fragments
-# file of 10.9 million fragments, against the sizes of Ensembl's FASTA index,
-# kept the few thousand on the contigs both name alike. So the lines left out
-# are always reported, and bam2fw refuses a file when none of its lines is
-# kept.
+# The lines of a BED/tsv file on chromosomes the sizes do not name are left
+# out, as bam2bw 0.5.1 leaves them out. Sizes of the other naming, Ensembl's 1
+# against UCSC's chr1, leave out nearly all of a 10x fragments file but the few
+# thousand lines on the GenBank contigs both name alike, so the lines left out
+# are always reported, and bam2fw refuses a file with none kept.
 
 def _other_name(chrom):
 	"""The name UCSC gives a chromosome that Ensembl names `chrom`, or the
@@ -2751,6 +2747,8 @@ def _left_out(filename, sizes, chrom_sizes, lines):
 	percent = "{:.4g}".format(100 * n / total)
 	if percent == "100" and n < total:
 		percent = ">99.99"
+	elif 100 * n < 0.01 * total:
+		percent = "<0.01"
 	message = ("{:,} of the {:,} lines of {} ({}%) are on chromosomes not in "
 		"{}, and were left out: {}.").format(n, total, filename, percent, sizes,
 		listing)

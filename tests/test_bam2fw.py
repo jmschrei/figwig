@@ -8,6 +8,7 @@ the figwig file must read as the bigWigs `figwig bam2bw` writes from that
 file alone, under the same options.
 """
 
+import gzip
 import os
 import sys
 import subprocess
@@ -1992,9 +1993,35 @@ def test_bam2bw_reports_chromosomes_named_the_other_way(tmp_path, sizes,
 		"\n")
 
 
+def test_bam2bw_writes_a_file_with_no_line_kept(tmp_path, sizes, capsys):
+	path = write_lines(tmp_path / "renamed.tsv", RENAMED)
+	bigwig, = bam2bw(tmp_path, path, sizes, "-f", "-u")
+	assert os.path.exists(bigwig)
+	assert capsys.readouterr().err == ("figwig bam2bw: warning: " +
+		renamed_message(path, sizes, 8) + "\n")
+
+
+def test_lines_left_out_of_files_read_in_processes(tmp_path, sizes, capsys):
+	"""Gzipped files without BGZF blocks are read in processes of their own, and
+	each is reported with its own count, in the order given."""
+
+	paths = []
+	for k in range(3):
+		path = tmp_path / "part{}.tsv.gz".format(k)
+		lines = [("chr1", 5, 9)] * 4 + [("chrUN", 5, 9)] * k
+		path.write_bytes(gzip.compress("".join("{}\t{}\t{}\n".format(*line) for
+			line in lines).encode()))
+		paths.append(str(path))
+	bam2fw(tmp_path, paths, sizes, "-u", "-p", "4")
+	assert [line.split(" are on ")[0] for line in capsys.readouterr().err
+		.splitlines()] == ["figwig bam2fw: warning: {} of the {} lines of {} ({}%)"
+		.format(k, 4 + k, paths[k], share) for k, share in ((1, 20), (2, 33.33))]
+
+
 def test_left_out_message_order_and_share():
 	"""Chromosomes with equal counts are listed by name, whatever order the
-	threads found them in, and a share is 100% only when no line is kept."""
+	threads found them in, and a share is 100% only when no line is kept and
+	never written with an exponent."""
 
 	def say(total, missing):
 		return figwig.bam2bw._left_out("f.bed", "s", [("chr1", 9)], (total,
@@ -2005,6 +2032,8 @@ def test_left_out_message_order_and_share():
 		"in s, and were left out: b (3), a (1), c (1).") and not refuse
 	message, refuse = say(10 ** 7, {"a": 10 ** 7 - 1})
 	assert "(>99.99%)" in message and not refuse
+	message, refuse = say(10 ** 7, {"a": 2})
+	assert "(<0.01%)" in message and not refuse
 	message, refuse = say(10 ** 7, {"a": 10 ** 7})
 	assert "(100%)" in message and refuse
 	assert say(9, {}) == say(0, {}) == (None, False)
