@@ -13,6 +13,7 @@ is not grouped is still found out by the reader, which sees a chromosome
 come back.
 """
 
+import bisect
 import os
 import zlib
 
@@ -88,6 +89,33 @@ class _Blocks:
 		if start is not None:
 			yield start, _name(pending)
 
+	def span(self, low, high):
+		"""The text of the blocks from the line at `low` through the line at
+		`high`, or to the end when `high` is None, as (text, at, where):
+		at(position) is the index of a position in the text, and where(index)
+		the position of an index."""
+
+		offset, texts, offsets, starts, total = low[0], [], [], [], 0
+		while offset < self.size:
+			text, after = self.block(offset)
+			texts.append(text)
+			offsets.append(offset)
+			starts.append(total)
+			total += len(text)
+			if high is not None and offset >= high[0] and text.find(b'\n',
+					high[1] if offset == high[0] else 0) >= 0:
+				break
+			offset = after
+
+		def at(position):
+			return starts[offsets.index(position[0])] + position[1]
+
+		def where(index):
+			k = bisect.bisect_right(starts, index) - 1
+			return offsets[k], index - starts[k]
+
+		return b''.join(texts), at, where
+
 	def first_line_after(self, offset):
 		"""The position of a line that starts in the block at `offset` or
 		after, past its first newline."""
@@ -123,6 +151,16 @@ class _Text:
 			offset += len(line)
 			self.handle.seek(offset)
 
+	def span(self, low, high):
+		start = low[0]
+		self.handle.seek(start)
+		if high is None:
+			text = self.handle.read()
+		else:
+			text = self.handle.read(high[0] - start) + self.handle.readline()
+		return (text, lambda position: position[0] - start,
+			lambda index: (start + index, 0))
+
 	def first_line_after(self, offset):
 		self.handle.seek(offset)
 		return (offset + len(self.handle.readline()), 0)
@@ -154,14 +192,52 @@ def _starts(source):
 			found.append((where, name))
 
 	def walk(low, high):
-		# Note the changes of name from the line `low` to the line `high`.
-		for where, name in source.lines(low[0]):
-			if where > high[0]:
-				return
-			if name is not None:
-				note(where, name)
+		# Note the changes of name from the line `low` to the line `high`,
+		# or to the end, halving the stretches whose ends differ.
+		text, at, where = source.span(low[0], None if high is None else high[0])
 
-	def bisect(low, high):
+		def line(i):
+			# The first line from the line at `i` on that has a name.
+			while i < len(text):
+				end = text.find(b'\n', i)
+				end = len(text) if end < 0 else end
+				name = _name(text[i:end])
+				if name is not None:
+					return i, name
+				i = end + 1
+			return None
+
+		def halve(a, b):
+			if a[1] == b[1]:
+				return
+			middle = text.find(b'\n', (a[0] + b[0]) // 2, b[0]) + 1
+			middle = line(middle) if middle > a[0] else None
+			if middle is not None and middle[0] < b[0]:
+				halve(a, middle)
+				halve(middle, b)
+				return
+			i = a[0]
+			while i <= b[0]:
+				i, name = line(i)
+				note(where(i), name)
+				i = text.find(b'\n', i) + 1
+				if i == 0:
+					return
+
+		first_line = line(at(low[0]))
+		if high is None:
+			i = text.rfind(b'\n', 0, len(text) - 1) + 1
+			last_line = line(i)
+			while last_line is None and i > 0:
+				i = text.rfind(b'\n', 0, i - 1) + 1
+				last_line = line(i)
+		else:
+			last_line = (at(high[0]), high[1])
+		note(where(first_line[0]), first_line[1])
+		halve(first_line, last_line)
+		note(where(last_line[0]), last_line[1])
+
+	def split(low, high):
 		if low[1] == high[1]:
 			note(*low)
 			return
@@ -170,8 +246,8 @@ def _starts(source):
 			block = source.at_or_after((a + b) // 2)
 			middle = first(source.first_line_after(block))
 			if middle is not None and low[0] < middle[0] < high[0]:
-				bisect(low, middle)
-				bisect(middle, high)
+				split(low, middle)
+				split(middle, high)
 				return
 		walk(low, high)
 
@@ -188,10 +264,8 @@ def _starts(source):
 		back *= 2
 	if near is None or near[0] <= start[0]:
 		near = start
-	bisect(start, near)
-	for where, name in source.lines(near[0]):
-		if name is not None:
-			note(where, name)
+	split(start, near)
+	walk(near, None)
 	return found
 
 
