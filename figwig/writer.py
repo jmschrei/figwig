@@ -76,6 +76,12 @@ _SEGMENT_BASES = 1 << 16
 # about 8 of zlib's own.
 _BLOCK_BYTES = 64
 
+# What starting a run of fixedStep bases is charged, more than the block's
+# bytes: windows with a few percent of their bases missing would otherwise be
+# cut into a block every few dozen bases, each one planned, compressed and
+# inflated on its own, for no smaller a file.
+_RUN_BYTES = 3 * _BLOCK_BYTES
+
 # The data blocks read back in one task to build the zoom levels, the most
 # of these chunks read past the one the slowest level is on, and the zoom
 # blocks compressed in one task.
@@ -95,7 +101,7 @@ _DBL_MIN = sys.float_info.min
 # bedGraph stretch. An item's share of its block's bytes is included.
 _COSTS = numpy.array([
 	4 * _ITEM_WORDS[_FIXEDSTEP] + _BLOCK_BYTES / _BLOCK_ITEMS[_FIXEDSTEP],
-	_BLOCK_BYTES,
+	_RUN_BYTES,
 	4 * _ITEM_WORDS[_VARSTEP] + _BLOCK_BYTES / _BLOCK_ITEMS[_VARSTEP],
 	4 * _ITEM_WORDS[_BEDGRAPH] + _BLOCK_BYTES / _BLOCK_ITEMS[_BEDGRAPH]])
 
