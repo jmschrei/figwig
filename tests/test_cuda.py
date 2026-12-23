@@ -309,3 +309,30 @@ def test_threads_reading_onto_the_device_get_their_own_values(fw, bigwigs, kind,
 
 	with ThreadPoolExecutor(4) as pool:
 		assert all(pool.map(read, range(160)))
+
+
+def test_sums_and_absent_windows_land_on_the_named_device(tmp_path):
+	if cupy.cuda.runtime.getDeviceCount() < 2:
+		pytest.skip('needs 2 GPUs')
+
+	path = tmp_path / 'a.fw'
+	write_figwig(path, {'chr1': 100}, ['t0', 't1'], 'chr1', [0], numpy.ones((1, 2,
+		10)))
+	reader = FigWigReader(path)
+
+	y = reader.sums(['chr1'] * 2, [0, 1], [5, 9], tracks=['t0',
+		't1'], paired=True, device='cuda:1')
+	assert y.device.id == 1
+	for chroms, starts in ((['chrZ'], [0]), (['chrZ', 'chr1'], [0, 0])):
+		y = reader.read(chroms, starts, 10, absent='zero', device='cuda:1')
+		assert y.device.id == 1
+	with pytest.raises(ValueError, match='device must be'):
+		reader.sums(['chr1'] * 2, [0, 1], [5, 9], tracks=['t0', 't1'],
+			paired=True, device='banana')
+
+
+def test_bins_that_do_not_divide_the_width_are_refused_on_the_device(tmp_path):
+	path = tmp_path / 'a.fw'
+	write_figwig(path, {'chr1': 100}, ['t0'], 'chr1', [0], numpy.ones((1, 1, 10)))
+	with pytest.raises(ValueError, match='divisor'):
+		FigWigReader(path).read(['chr1'], [0], 6, bins=-2, device='cuda')

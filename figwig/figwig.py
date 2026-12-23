@@ -37,6 +37,7 @@ chunks and blocks; `docs/figwig.rst` gives every field.
 
 from __future__ import annotations
 
+import contextlib
 import bisect
 import collections
 import ctypes
@@ -138,6 +139,7 @@ from ._kernels import _pread_into
 from ._kernels import _zlib_uncompress
 from .bigwig import _check_n_jobs
 from .bigwig import _chrom_codes
+from .bigwig import _ForkLock
 from .bigwig import _Windows
 from .writer import _FAILED
 from .writer import _all_or_nothing
@@ -1168,6 +1170,9 @@ class FigWigWriter:
 		self._matrix = _MATRIX_CHUNKS
 		self.n_jobs = _check_n_jobs(n_jobs)
 		self.path = os.fspath(path)
+		# The file is replaced at close, after any chdir.
+		if not os.path.isabs(self.path):
+			self.path = os.path.join(os.getcwd(), self.path)
 
 		self._tile_offsets, self._n_tiles = _tile_offsets(self._lengths,
 			self.tile)
@@ -4102,6 +4107,12 @@ def _items_to_entries(starts, ends, values):
 	return positions, numpy.repeat(values[keep], lengths)
 
 
+def _check_bins(bins, width):
+	if bins < 1 or width % bins != 0:
+		raise ValueError("bins must be a divisor of the width, {}, not {}."
+			.format(width, bins))
+
+
 def _open_read(path):
 	"""A descriptor on `path` for reading, which must be a regular file:
 	a directory, a FIFO or a device would hang or fail inside a read."""
@@ -4395,10 +4406,10 @@ class FigWigReader:
 		self._first_summary = None
 		self._sums_cache = collections.OrderedDict()
 		self._sums_cached = 0
-		self._sums_lock = threading.Lock()
+		self._sums_lock = _ForkLock()
 		self._regional = None
 		self._runs = [None] * n_groups
-		self._index_lock = threading.Lock()
+		self._index_lock = _ForkLock()
 		self._pool = None
 		self._hold(held)
 
@@ -4511,8 +4522,8 @@ class FigWigReader:
 
 	def __setstate__(self, state):
 		self.__dict__.update(state)
-		self._index_lock = threading.Lock()
-		self._sums_lock = threading.Lock()
+		self._index_lock = _ForkLock()
+		self._sums_lock = _ForkLock()
 
 	def _check_file(self):
 		"""Raise if the file at the path is no longer the one that was
@@ -5382,9 +5393,17 @@ class FigWigReader:
 			names, codes = _chrom_codes(chroms, len(numpy.atleast_1d(starts)))
 			held = numpy.array([name in self._tids for name in names], dtype=bool)
 		if held is not None and not held.all():
-			y = self._read_held(numpy.array(names, dtype=str)[codes], numpy.asarray(
-				starts), held[codes], width, tracks, out, dtype, n_jobs, sparse,
-				labels, bins, nan, device, channels, items, cast, counts)
+			# The rows of the windows the file lacks are made on the device
+			# named, not the current one.
+			on_device = contextlib.nullcontext()
+			if device is not None:
+				from ._cuda import _on
+				on_device = _on(device)
+			with on_device:
+				y = self._read_held(numpy.array(names, dtype=str)[codes],
+					numpy.asarray(starts), held[codes], width, tracks, out, dtype,
+					n_jobs, sparse, labels, bins, nan, device, channels, items,
+					cast, counts)
 		else:
 			y = self._read_any(chroms, starts, width, tracks, out, dtype, n_jobs,
 				sparse, labels, bins, nan, device, channels, items, cast, counts)
@@ -5588,7 +5607,9 @@ class FigWigReader:
 				nan)
 			if device is not None:
 				from ._cuda import _cupy
-				return _cupy().asarray(sums)
+				from ._cuda import _on
+				with _on(device):
+					return _cupy().asarray(sums)
 			return sums
 		if device is None:
 			split = self._tile_split_sums(chroms, starts, ends, tracks, dtype,
@@ -5882,9 +5903,7 @@ class FigWigReader:
 			if isinstance(bins, bool) or not isinstance(bins, (int,
 					numpy.integer)):
 				raise TypeError("bins must be an integer or None.")
-			if bins < 1 or width % bins != 0:
-				raise ValueError("bins must be a divisor of the width, {}, not {}."
-					.format(width, bins))
+			_check_bins(bins, width)
 			bins = int(bins)
 		summing = labels is not None or bins is not None
 		out_width = width // bins if bins is not None else width

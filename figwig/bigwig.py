@@ -11,6 +11,7 @@ import zlib
 import struct
 import warnings
 import threading
+import weakref
 
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait
@@ -59,6 +60,34 @@ def _file_identity(fd):
 
 	stat = os.fstat(fd)
 	return (stat.st_ino, _pread(fd, 64, 0)), stat.st_size, stat.st_mtime_ns
+
+
+class _ForkLock:
+	"""A lock that is free again in a forked child, where the thread that held
+	it in the parent does not exist."""
+
+	_all = weakref.WeakSet()
+
+	def __init__(self):
+		self.reset()
+		self._all.add(self)
+
+	def reset(self):
+		self._lock = threading.Lock()
+
+	def locked(self):
+		return self._lock.locked()
+
+	def __enter__(self):
+		self._lock.acquire()
+
+	def __exit__(self, *exception):
+		self._lock.release()
+
+
+if hasattr(os, 'register_at_fork'):
+	os.register_at_fork(after_in_child=lambda: [lock.reset() for lock in
+		list(_ForkLock._all)])
 
 
 class BigWigReader:
@@ -166,7 +195,10 @@ class BigWigReader:
 		self.chrom_sizes = {name: length for name, (_, length) in
 			self._chroms.items()}
 		self._index = None
-		self._index_lock = threading.Lock()
+		self._index_lock = _ForkLock()
+		# A later chdir must not change which file a read opens.
+		if not os.path.isabs(self.path):
+			self.path = os.path.join(os.getcwd(), self.path)
 
 	def __repr__(self):
 		return "BigWigReader('{}', {} chromosomes)".format(self.path,
@@ -195,7 +227,7 @@ class BigWigReader:
 
 	def __setstate__(self, state):
 		self.__dict__.update(state)
-		self._index_lock = threading.Lock()
+		self._index_lock = _ForkLock()
 
 	def _read_chrom_tree(self, handle, offset):
 		"""The chromosome B+ tree, as {name: (chromosome id, length)}.
@@ -962,7 +994,7 @@ def _decoder(engine):
 
 
 _POOL = None
-_POOL_LOCK = threading.Lock()
+_POOL_LOCK = _ForkLock()
 
 
 def _shared_pool(n_threads):

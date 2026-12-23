@@ -58,6 +58,12 @@ def _device_of(device):
 		.format(device))
 
 
+def _on(device):
+	"""A context in which arrays are made on the GPU that `device` names."""
+
+	return _cupy().cuda.Device(_device_of(device))
+
+
 @contextlib.contextmanager
 def _pinned(reader, shape, dtype):
 	"""A pinned host array of `shape` and `dtype`, this read's alone until
@@ -158,6 +164,9 @@ def _read_on_device(reader, device, chroms, starts, width, tracks, out, dtype,
 		# The dense shape and dtype, as the CPU read would give them.
 		ids, single = reader._select(tracks)
 		summing = labels is not None or bins is not None
+		if isinstance(bins, (int, numpy.integer)) and stops is None:
+			from .figwig import _check_bins
+			_check_bins(bins, width)
 		out_dtype = reader._dtype(ids, dtype, summing, cast)
 		n = len(numpy.atleast_1d(starts))
 		if labels is not None:
