@@ -15,6 +15,7 @@ import subprocess
 from pathlib import Path
 
 import tempfile
+import zlib
 
 import numpy
 import pytest
@@ -1990,15 +1991,16 @@ def test_stream_is_the_whole_file_reader(tmp_path, stream_sizes, monkeypatch,
 @pytest.mark.parametrize("cores", ["1", "3"])
 def test_chromosomes_out_of_the_order_of_the_sizes(tmp_path, stream_sizes,
 		monkeypatch, spy, order, cores):
-	"""A file whose chromosomes come in another order than the sizes' is
-	read again with each kept until its file ends, and the file is the one
-	of the whole-file reader, which writes them in the order of the sizes."""
+	"""The chromosomes of a file in another order than the sizes' are read in
+	the order of the sizes, once, and the file is the one of the whole-file
+	reader."""
 
 	path = str(write_intervals(tmp_path / "rows.tsv", stream_rows(11,
 		order=order)))
 	streamed = bam2fw(tmp_path / "stream", [path], stream_sizes, "-f", "-p",
 		cores)
-	assert [chrom for chrom, _ in spy["emitted"]][-len(order):] == list(order)
+	assert [chrom for chrom, _ in spy["emitted"]] == [chrom for chrom, _ in
+		STREAM_SIZES if chrom in order]
 	assert_same_values(streamed, whole_file_path(tmp_path, [path],
 		stream_sizes, monkeypatch, "-f", "-p", cores))
 	with open(streamed, "rb") as a, open(str(tmp_path / "whole" / "out.fw"),
@@ -2295,3 +2297,78 @@ def test_barcode_keys_on_disk(tmp_path, stream_sizes, monkeypatch, capsys,
 		assert a.read() == b.read()
 	assert [name for name in os.listdir(tempfile.gettempdir()) if name.startswith(
 		"figwig-cells-")] == []
+
+
+@pytest.mark.parametrize("cores", ["1", "3"])
+def test_plain_gzip_out_of_order_is_read_again(tmp_path, stream_sizes,
+		monkeypatch, spy, cores):
+	"""A gzip file that is not BGZF cannot be read from the middle, so each
+	chromosome is kept until the file ends."""
+
+	order = ("chrD", "chrA", "chrB")
+	path = str(write_intervals(tmp_path / "rows.tsv.gz", stream_rows(12,
+		order=order)))
+	streamed = bam2fw(tmp_path / "stream", [path], stream_sizes, "-f", "-p",
+		cores)
+	assert [chrom for chrom, _ in spy["emitted"]][-len(order):] == list(order)
+	whole = whole_file_path(tmp_path, [path], stream_sizes, monkeypatch, "-f",
+		"-p", cores)
+	with open(streamed, "rb") as a, open(whole, "rb") as b:
+		assert a.read() == b.read()
+
+
+@pytest.mark.parametrize("end", [True, False])
+@pytest.mark.parametrize("compressed", [True, False])
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_segments_in_the_order_of_the_sizes(tmp_path, end, compressed, seed):
+	"""Files of many BGZF blocks, with chromosomes of one line and of many:
+	the segments hold every line once, a chromosome at a time."""
+
+	import pysam
+	from figwig._order import plan
+	from figwig._order import units
+
+	rng = numpy.random.default_rng(seed)
+	chroms = ["chr{}".format(k) for k in range(1, 13)]
+	present = sorted(rng.choice(chroms, 9, replace=False).tolist()) + ["un1",
+		"un2"]
+	lines = ["# a header\n"]
+	for chrom in present:
+		n = int(rng.choice([1, 2, 3000, 40000]))
+		lines += ["{}\t{}\t{}\tAAAC-1\t1\n".format(chrom, k, k + 7) for k in
+			range(n)]
+	text = "".join(lines)
+	if not end:
+		text = text[:-1]
+	path = tmp_path / "rows.tsv"
+	path.write_text(text)
+	if compressed:
+		packed = str(tmp_path / "rows.tsv.gz")
+		pysam.tabix_compress(str(path), packed)
+		path = packed
+
+	segments = plan(str(path), compressed, chroms)
+	assert segments is not None
+	got = bytearray()
+	with open(path, "rb") as handle:
+		for unit in units(handle, compressed, segments):
+			if isinstance(unit, tuple):
+				data, spans = unit
+				for at, size in spans:
+					got += zlib.decompress(bytes(data[at:at + size]), 31)
+			else:
+				got += unit
+
+	expected = [line for chrom in chroms + ["un1", "un2"] for line in
+		text.splitlines() if line.split("\t")[0] == chrom]
+	assert [line for line in got.decode().splitlines() if line and line[0]
+		!= "#"] == expected
+
+
+def test_no_segments_for_files_in_order_or_not_grouped(tmp_path):
+	from figwig._order import plan
+
+	for k, order in enumerate((["chrA", "chrB"], ["chrB", "chrA", "chrB"])):
+		path = tmp_path / "{}.tsv".format(k)
+		path.write_text("".join("{}\t1\t5\n".format(chrom) for chrom in order))
+		assert plan(str(path), False, ["chrA", "chrB"]) is None

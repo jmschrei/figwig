@@ -1950,20 +1950,21 @@ def _text_units(handle):
 
 
 def _iter_units(filename, compressed, scan, table, mode, args, bar, threads,
-	missing):
+	missing, reorder=None):
 	"""The keys of a tsv/bed file's units in file order, one array per unit
 	and one for each line cut by the end of a unit, scanned by `threads`
 	threads and handed over as each is done; the names not in the sizes are
 	added to the list `missing`, with repeats, in the order encountered.
 	Leaves `table` unchanged. Raises _UnsupportedIntervals, or
-	_NotBlockGzip when the file has to be read as a stream instead."""
+	_NotBlockGzip when the file has to be read as a stream instead. `reorder`,
+	given the open file, yields the units to scan instead of the file's."""
 
 	from concurrent.futures import ThreadPoolExecutor
 
 	local = threading.local()
 
 	def work(unit, first):
-		text = _inflate_unit(*unit) if compressed else unit
+		text = _inflate_unit(*unit) if isinstance(unit, tuple) else unit
 
 		# The text before the first newline ends the line the unit before
 		# began; a unit without one lies inside a single line.
@@ -2015,7 +2016,10 @@ def _iter_units(filename, compressed, scan, table, mode, args, bar, threads,
 	pool = ThreadPoolExecutor(threads)
 	try:
 		with open(filename, "rb", buffering=0) as handle:
-			units = _bgzf_units(handle) if compressed else _text_units(handle)
+			if reorder is not None:
+				units = reorder(handle)
+			else:
+				units = _bgzf_units(handle) if compressed else _text_units(handle)
 
 			pending = collections.deque()
 			for k, unit in enumerate(units):

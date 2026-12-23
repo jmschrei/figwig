@@ -25,7 +25,8 @@ change. An event outside the chromosome goes to its nearer end.
 
 It needs the lines of each chromosome to come together, in any order of
 position within them: a file sorted by chromosome and start is one such
-file. The figwig writer does not always give back a file whose group was
+file. The chromosomes of a BGZF or uncompressed file are read in the order of
+the sizes, whatever the file's (see `_order`). The figwig writer does not always give back a file whose group was
 written with its chromosomes out of the order of the sizes (chrB, chrA, chrC
 under sizes of chrA, chrB, chrC is one that does not), so each chromosome
 goes to it directly only while the file's come in the order of the sizes.
@@ -54,6 +55,8 @@ from .bam2bw import _iter_units
 from .bam2bw import _jit
 from .bam2bw import _plan
 from .bam2bw import _tqdm
+from ._order import plan
+from ._order import units as _reordered_units
 
 _FRAGMENT_EXTENSIONS = ('.tsv', '.tsv.gz', '.bed', '.bed.gz')
 
@@ -265,12 +268,19 @@ def _sorted_entries(keys, base, scale):
 	return positions, values
 
 
-def _iter_keys(filename, scan, table, mode, args, bar, threads, missing):
+def _iter_keys(filename, scan, table, mode, args, bar, threads, missing,
+		chroms):
 	"""The key arrays of a tsv/bed file in file order, as `_read_intervals`
 	scans them: on `threads` threads where the file is BGZF, and on this one
 	otherwise."""
 
 	compressed = filename[-4:] not in ('.tsv', '.bed')
+	segments = plan(filename, compressed, chroms)
+	if segments is not None:
+		yield from _iter_units(filename, compressed, scan, table, mode, args, bar,
+			threads, missing, lambda handle: _reordered_units(handle, compressed, segments))
+		return
+
 	if threads > 1:
 		units = _iter_units(filename, compressed, scan, table, mode, args, bar,
 			threads, missing)
@@ -328,7 +338,7 @@ def count_chromosomes(filename, args, chroms, sizes, idx, name, threads, emit):
 
 	try:
 		for keys in _iter_keys(filename, scan, table, mode, args, bar, threads,
-				missing):
+				missing, chroms):
 			i = 0
 			while i < len(keys):
 				here = int(keys[i]) >> _IV_KEY_SHIFT
