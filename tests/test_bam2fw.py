@@ -2400,3 +2400,30 @@ def test_discarded_entries_are_listed_in_the_order_of_the_sizes(tmp_path,
 		("chrB", -5, 20)]))
 	bam2fw(tmp_path / "stream", [path], stream_sizes, "-p", cores)
 	assert "(chrB: 1, chrA: 1)" in capsys.readouterr().out
+
+
+def test_sizes_with_many_sequences_are_read_as_a_whole(tmp_path, stream_sizes,
+		monkeypatch, spy):
+	monkeypatch.setattr(figwig._stream, "_MOST_CHROMS", len(STREAM_SIZES) - 1)
+	path = str(write_intervals(tmp_path / "rows.tsv", stream_rows(13)))
+	bam2fw(tmp_path / "stream", [path], stream_sizes)
+	assert spy["emitted"] == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a file size limit")
+def test_barcode_keys_that_do_not_fit_on_disk_raise(monkeypatch):
+	"""A key file cut short by a full disk is an error, not fewer counts."""
+
+	import resource
+	from figwig._cells import _Held
+	from figwig._cells import _Keys
+
+	monkeypatch.setattr(figwig._cells, "_HELD_KEYS", 1)
+	keys = _Keys(_Held(), 40, True)
+	soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+	resource.setrlimit(resource.RLIMIT_FSIZE, (1000, hard))
+	try:
+		with pytest.raises(OSError, match="figwig-cells-"):
+			keys.add(numpy.arange(200, dtype=numpy.int64))
+	finally:
+		resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))

@@ -6,7 +6,7 @@
 The whole-file reader in bam2bw.py keeps a key per recorded position of
 every file until it ends, 8 bytes each, and sorts them, so that its memory
 grows with the number of fragments: about 47 bytes per fragment at the peak
-for fragments with both ends counted. Here the keys of each block are added
+on 8 threads for fragments with both ends counted. Here the keys of each block are added
 to the chromosome they are on. A chromosome with few of them keeps the keys
 and sorts them when the file leaves it, as the whole-file reader does; one
 with more than a key per `_SPARSE_BASES` bases turns them into a dense array
@@ -15,7 +15,8 @@ chromosome, its counts are written to the figwig file and dropped, on a thread
 of their own when there is more than one core, while the next chromosome is
 read. The memory is a block of keys per thread and, for each of the two largest
 chromosomes, at most one array of counts or a key per `_SPARSE_BASES` bases,
-whatever the number of fragments.
+whatever the number of fragments; while a chromosome is written, its slices
+waiting on the threads, or with --coverage its runs, are held too.
 
 With --coverage the keys are the events where a fragment starts and ends, and
 the dense array holds, for each base and the one past the last, twice the
@@ -77,6 +78,9 @@ _SPARSE_BASES = 8
 _LIMIT = (1 << 32) - 1
 # And of coverage events, each of which changes an entry by 2.
 _EVENT_LIMIT = (1 << 30) - 1
+# Sizes with more sequences than this are read as a whole: writing tens of
+# thousands of scaffolds one at a time takes up to twice as long.
+_MOST_CHROMS = 5000
 
 
 class _NotSorted(Exception):
@@ -586,9 +590,12 @@ def _write_file(args, chrom_sizes, cores, tracks, groups, spill):
 						if kept is not None:
 							write(chrom, *kept)
 							del kept
-							for name in os.listdir(directory):
-								if name.startswith("{}.{}.".format(k, index[chrom])):
-									os.remove(os.path.join(directory, name))
+							for suffix in ("dense", "keys"):
+								try:
+									os.remove(os.path.join(directory, "{}.{}.{}.npy"
+										.format(k, index[chrom], suffix)))
+								except OSError:
+									pass
 
 				# In the order of the sizes, which the message lists them in.
 				for chrom in chroms:
@@ -617,7 +624,7 @@ def bam2fw_counts(args, chrom_sizes, cores, tracks, groups):
 		return False
 
 	chroms = [chrom for chrom, _ in chrom_sizes]
-	if len(set(chroms)) != len(chroms):
+	if len(set(chroms)) != len(chroms) or len(chroms) > _MOST_CHROMS:
 		return False
 
 	result = None

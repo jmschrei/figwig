@@ -577,8 +577,13 @@ class _Keys:
 			self._append(int(slots[a]), keys[a:b])
 
 	def _append(self, slot, keys):
-		with open(os.path.join(self.directory, str(slot)), "ab") as handle:
-			keys.tofile(handle)
+		path = os.path.join(self.directory, str(slot))
+		try:
+			# Not tofile, which loses a failed last flush without an error.
+			with open(path, "ab") as handle:
+				handle.write(numpy.ascontiguousarray(keys))
+		except OSError as e:
+			raise OSError(e.errno, e.strerror, path)
 		self.sizes[slot] += len(keys)
 
 
