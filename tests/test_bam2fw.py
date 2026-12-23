@@ -900,6 +900,7 @@ def test_coverage_mixes_runs_and_windows(tmp_path, sizes, monkeypatch):
 	in as runs, each stretch in one call, and the others as windows; the
 	file is the one a single thread writes as intervals, byte for byte."""
 
+	monkeypatch.setattr(figwig._window, "bam2fw_window", lambda *args: None)
 	reads = []
 	for piece in range(15):
 		if piece % 4 == 2:
@@ -2299,6 +2300,7 @@ def test_crams_are_shared_among_processes(tmp_path):
 ## Fragments counted a chromosome at a time (`figwig._stream`)
 
 import figwig._stream  # noqa: E402
+import figwig._window  # noqa: E402
 
 STREAM_SIZES = [("chrB", 1000), ("chrA", 700), ("chrC", 90), ("chrD", 5000)]
 
@@ -2344,6 +2346,8 @@ def spy(monkeypatch):
 
 	record = {"calls": 0, "emitted": []}
 	original = figwig._stream.count_chromosomes
+	# The sliding window takes sorted files before this path does.
+	monkeypatch.setattr(figwig._window, "bam2fw_window", lambda *args: None)
 
 	def wrapper(filename, args, chroms, sizes, idx, name, threads, emit):
 		record["calls"] += 1
@@ -2370,6 +2374,7 @@ def whole_file_path(tmp_path, filenames, sizes, monkeypatch, *flags):
 	"""The file the whole-file reader writes."""
 
 	with monkeypatch.context() as patch:
+		patch.setattr(figwig._window, "bam2fw_window", lambda *args: None)
 		patch.setattr(figwig._stream, "bam2fw_counts", lambda *args: False)
 		return bam2fw(tmp_path / "whole", filenames, sizes, *flags)
 
@@ -2463,6 +2468,7 @@ def test_chromosomes_written_in_slices(tmp_path, stream_sizes, monkeypatch,
 
 
 def test_dense_counts_turn_into_64_bit(tmp_path, stream_sizes, monkeypatch):
+	monkeypatch.setattr(figwig._window, "bam2fw_window", lambda *args: None)
 	monkeypatch.setattr(figwig._stream, "_SPARSE_BASES", 10**9)
 	monkeypatch.setattr(figwig._stream, "_LIMIT", 50)
 	path = str(write_intervals(tmp_path / "rows.tsv", stream_rows(2)))
@@ -3019,3 +3025,71 @@ def test_the_metadata_dtype_column_sets_each_files_dtype(tmp_path, flags):
 		'uint16'] * per_file
 	assert all('dtype' not in track or track['dtype'] in ('float32', 'uint16')
 		for track in tracks)
+
+
+def window_reads(rng, sorted_reads):
+	"""Reads on STREAM_SIZES's chromosomes, a few of them spliced far ahead."""
+
+	rows = []
+	for tid, (_, size) in enumerate(STREAM_SIZES):
+		for _ in range(int(rng.choice([0, 3, 200]))):
+			start = int(rng.integers(size))
+			length = int(rng.integers(2, 40))
+			reverse = bool(rng.random() < 0.5)
+			cigar = [(0, length)]
+			if rng.random() < 0.2:
+				cigar = [(0, 1), (3, int(rng.integers(1, 3000))), (0, length - 1)]
+			rows.append((tid, start, length, reverse, cigar))
+
+	if sorted_reads:
+		rows.sort(key=lambda row: row[:2])
+	else:
+		rng.shuffle(rows)
+	return [(STREAM_SIZES[tid][0], start, length, reverse, cigar) for tid, start,
+		length, reverse, cigar in rows]
+
+
+@pytest.mark.parametrize("flags", [(), ("-u",), ("-c",), ("-c", "-u", "-sf",
+	"2.5"), ("-ps", "-12", "-ns", "11"), ("-c", "-ps", "18", "-ns", "-12")])
+@pytest.mark.parametrize("kind", ["bam", "bed"])
+@pytest.mark.parametrize("sorted_reads", [True, False])
+def test_sliding_window_matches_the_whole_file_reader(tmp_path, stream_sizes,
+		monkeypatch, flags, kind, sorted_reads):
+	"""With slices and a window far smaller than a chromosome, so that keys
+	wait ahead of the window and runs cross slices, the values are the
+	whole-file reader's, whether or not the file is sorted."""
+
+	monkeypatch.setattr(figwig._window, "_SLICE", 64)
+	monkeypatch.setattr(figwig._window, "_WINDOW", 256)
+	monkeypatch.setattr(figwig._window, "_MARGIN", 200)
+	monkeypatch.setattr(figwig._window, "_STEP", 64)
+
+	used = []
+	original = figwig._window.bam2fw_window
+
+	def spy_window(*args):
+		lines = original(*args)
+		used.append(lines is not None)
+		return lines
+
+	for seed in range(5):
+		rng = numpy.random.default_rng(seed)
+		reads = window_reads(rng, sorted_reads)
+		if kind == "bam":
+			path = str(write_bam(tmp_path / "r{}.bam".format(seed), STREAM_SIZES,
+				reads))
+		else:
+			path = str(write_intervals(tmp_path / "r{}.bed".format(seed), [(chrom,
+				start, start + length) for chrom, start, length, _, _ in reads]))
+
+		args = flags + ("-t", "64", "-p", "3")
+		monkeypatch.setattr(figwig._window, "bam2fw_window", spy_window)
+		window = bam2fw(tmp_path / "window{}".format(seed), [path], stream_sizes,
+			*args)
+		monkeypatch.setattr(figwig._window, "bam2fw_window", original)
+		whole = whole_file_path(tmp_path / str(seed), [path], stream_sizes,
+			monkeypatch, *args)
+		assert_same_values(window, whole)
+
+	if sorted_reads:
+		assert used == [True] * 5

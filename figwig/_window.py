@@ -16,6 +16,7 @@ files the other way, with nothing written: the result never depends on the
 file having been sorted.
 """
 
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy
@@ -39,7 +40,7 @@ class _NotSorted(Exception):
 
 
 def _add_keys(keys, i, ring, bits, far, n_far, lo, size, slot, shift, bias,
-		stranded, margin, step):
+		stranded, margin, step, slice_size):
 	"""Count keys[i:] into ring, a (strands, window) array holding the bases
 	from `lo` of chromosome `slot`, marking each base counted in the bitmap
 	`bits`, until the keys end, the next key is of
@@ -74,7 +75,7 @@ def _add_keys(keys, i, ring, bits, far, n_far, lo, size, slot, shift, bias,
 			break
 
 		limit = min(least, size) - margin
-		if limit >= lo + _SLICE:
+		if limit >= lo + slice_size:
 			return i, n_far, lost, False, high, limit
 
 		while i < end:
@@ -139,14 +140,111 @@ def _gather(ring, bits, a, b, base, tile, scale, tracks, place, positions,
 	return n
 
 
+def _add_events(keys, i, ring, bits, far, n_far, lo, size, slot, shift, bias,
+		stranded, margin, step, slice_size):
+	"""`_add_keys` for coverage events, 4 * position, plus 2 where a block
+	ends: each entry of `ring` holds twice the change in depth at its base,
+	plus 1 when any event is there, as `_stream._count_events` keeps them. An
+	event outside the chromosome goes to its nearer end, and `lost` is the
+	bases of coverage that fall outside."""
+
+	width = ring.shape[1]
+	mask = width - 1
+	low = (1 << shift) - 1
+	n = len(keys)
+	lost = 0
+	high = -1
+	while i < n:
+		end = min(i + step, n)
+		least = size + margin
+		for j in range(i, end):
+			key = keys[j]
+			if ((key >> shift) >> stranded) != slot:
+				end = j
+				break
+			least = min(least, ((key & low) - bias) >> 2)
+		if end == i:
+			break
+
+		limit = min(least, size) - margin
+		if limit >= lo + slice_size:
+			return i, n_far, lost, False, high, limit
+
+		while i < end:
+			key = keys[i]
+			event = (key & low) - bias
+			position = event >> 2
+			inside = min(max(position, 0), size)
+			if inside < lo:
+				return i, n_far, lost, True, high, -1
+			elif inside < lo + width:
+				strand = (key >> shift) & stranded
+				at = inside & mask
+				if event & 2:
+					ring[strand, at] = (ring[strand, at] - 2) | 1
+					lost += position - inside
+				else:
+					ring[strand, at] = (ring[strand, at] + 2) | 1
+					lost -= position - inside
+				bits[strand, at >> 6] |= numpy.uint64(1) << numpy.uint64(at & 63)
+				high = max(high, inside)
+			elif n_far < len(far):
+				far[n_far] = key
+				n_far += 1
+			else:
+				return i, n_far, lost, False, high, -1
+			i += 1
+
+	return i, n_far, lost, False, high, -1
+
+
+def _gather_runs(ring, bits, a, b, base, place, depth, last, starts, ends,
+		values):
+	"""The runs of nonzero depth of one strand's ring[a:b], cut at every
+	event and at the slice's end, into `starts`, `ends` and `values`, and
+	empties it. `depth` and `last` are the strand's depth and the start of its
+	run coming in. Returns (n, depth, last)."""
+
+	n = 0
+	for k in range(a >> 6, b >> 6):
+		word = bits[k]
+		if word == 0:
+			continue
+		bits[k] = 0
+		while word != 0:
+			low = word & (~word + numpy.uint64(1))
+			at = (k << 6) + place[(low * numpy.uint64(_DEBRUIJN)) >>
+				numpy.uint64(58)]
+			position = base + at
+			if depth != 0 and position > last:
+				starts[n] = last
+				ends[n] = position
+				values[n] = depth
+				n += 1
+			depth += ring[at] >> 1
+			ring[at] = 0
+			last = position
+			word ^= low
+
+	if depth != 0 and base + b > last:
+		starts[n] = last
+		ends[n] = base + b
+		values[n] = depth
+		n += 1
+		last = base + b
+
+	return n, depth, last
+
+
 _compiled = []
 
 
 def _kernels():
-	"""_add_keys and _gather compiled with numba."""
+	"""_add_keys, _gather, _add_events and _gather_runs compiled with numba."""
 
 	if not _compiled:
-		_compiled.extend([_jit(_add_keys), _jit(_gather)])
+		_compiled.extend([_jit(func) for func in (_add_keys, _gather,
+			_add_events, _gather_runs)])
 
 	return _compiled
 
@@ -164,7 +262,7 @@ class _Window:
 		self.sizes = [size for _, size in chrom_sizes]
 		self.shift, self.bias, self.stranded = shift, bias, int(stranded)
 		self.scale = scale
-		self.add, self.gather = _kernels()
+		self.add, self.gather = _kernels()[:2]
 		strands = 2 if stranded else 1
 		self.ring = numpy.zeros((strands, _WINDOW), dtype=numpy.uint32)
 		self.bits = numpy.zeros((strands, _WINDOW >> 6), dtype=numpy.uint64)
@@ -213,7 +311,7 @@ class _Window:
 
 		i, self.n_far, lost, behind, high, ready = self.add(keys, i, self.ring, self.bits,
 			self.far, self.n_far, self.lo, self.sizes[self.slot], self.slot,
-			self.shift, self.bias, self.stranded, margin, _STEP)
+			self.shift, self.bias, self.stranded, margin, _STEP, _SLICE)
 		if behind:
 			raise _NotSorted(self.chroms[self.slot])
 		self.lost[self.chroms[self.slot]] += lost
@@ -225,14 +323,13 @@ class _Window:
 
 		target = max(position, 0) // _SLICE * _SLICE
 		while self.lo < target:
-			if self.lo > self.high:
+			if self.lo > self.high and not self._open():
 				# The ring is empty: step to the target, or to the first key
 				# waiting beyond it.
 				lo = target
 				if self.n_far > 0:
-					first = int((self.far[:self.n_far] & ((1 << self.shift) - 1))
-						.min()) - self.bias
-					lo = min(lo, first // _SLICE * _SLICE)
+					lo = min(lo, self._positions(self.far[:self.n_far]).min() //
+						_SLICE * _SLICE)
 				self.lo = max(lo, self.lo)
 				self._take_far()
 				if self.lo > self.high:
@@ -248,7 +345,7 @@ class _Window:
 		if self.n_far == 0:
 			return
 		keys = self.far[:self.n_far].copy()
-		near = (keys & ((1 << self.shift) - 1)) - self.bias < self.lo + _WINDOW
+		near = self._positions(keys) < self.lo + _WINDOW
 		if not near.any():
 			return
 		kept = keys[~near]
@@ -258,6 +355,16 @@ class _Window:
 		# With a margin past the chromosome's end, no slice is done: these
 		# are all inside the ring.
 		self._add(keys, 0, 1 << 62)
+
+	def _positions(self, keys):
+		"""The bases the keys name."""
+
+		return (keys & ((1 << self.shift) - 1)) - self.bias
+
+	def _open(self):
+		"""Whether something goes on past what has been written."""
+
+		return False
 
 	def _slice(self):
 		"""Gather the entries of the ring's lowest slice and empty it."""
@@ -280,16 +387,20 @@ class _Window:
 		positions, tracks, values = (numpy.concatenate(parts) for parts in zip(
 			*self.entries))
 		self.entries, self.n_entries = [], 0
-		chrom = self.chroms[self.slot]
+		self._submit(self.writer.write_sparse, self.chroms[self.slot], positions,
+			tracks, values)
+
+	def _submit(self, function, *args, **kwargs):
+		"""Call the writer, on the writing thread where there is one."""
+
 		if self.back is None:
-			self.writer.write_sparse(chrom, positions, tracks, values)
+			function(*args, **kwargs)
 			return
 
-		# One batch waits at most.
+		# One call waits at most.
 		while len(self.writing) > 1:
 			self.writing.pop(0).result()
-		self.writing.append(self.back.submit(self.writer.write_sparse, chrom,
-			positions, tracks, values))
+		self.writing.append(self.back.submit(function, *args, **kwargs))
 
 	def _leave(self):
 		"""Write what is left of the current chromosome."""
@@ -297,10 +408,9 @@ class _Window:
 		if self.slot < 0:
 			return
 		while self.lo <= self.high or self.n_far > 0:
-			if self.lo > self.high:
-				first = int((self.far[:self.n_far] & ((1 << self.shift) - 1))
-					.min()) - self.bias
-				self.lo = max(self.lo, first // _SLICE * _SLICE)
+			if self.lo > self.high and not self._open():
+				self.lo = max(self.lo, self._positions(self.far[:self.n_far]).min()
+					// _SLICE * _SLICE)
 				self._take_far()
 				continue
 			self._slice()
@@ -317,6 +427,68 @@ class _Window:
 	def close(self):
 		if self.back is not None:
 			self.back.shutdown()
+
+
+class _CoverageWindow(_Window):
+	"""A `_Window` of --coverage: the keys are the events where blocks start
+	and end, and each strand is written to its own track of `names` as runs of
+	depth, a slice at a time."""
+
+	def __init__(self, writer, names, chrom_sizes, shift, bias, stranded,
+			scale, cores):
+		super().__init__(writer, writer._select(names)[0], chrom_sizes, shift,
+			bias, stranded, scale, cores)
+		self.add, self.gather = _kernels()[2:]
+		self.names = names
+		self.ring = self.ring.astype(numpy.int32)
+		self.depth = [0] * len(self.ring)
+		self.last = [0] * len(self.ring)
+		# A run per event of a slice and one more at most.
+		self.room = tuple(numpy.empty(_SLICE + 1, dtype=numpy.int64) for _ in
+			range(3))
+
+	def _positions(self, keys):
+		return super()._positions(keys) >> 2
+
+	def _open(self):
+		return any(self.depth)
+
+	def _slice(self):
+		a = self.lo & (_WINDOW - 1)
+		for strand in range(len(self.ring)):
+			n, self.depth[strand], self.last[strand] = self.gather(
+				self.ring[strand], self.bits[strand], a, a + _SLICE, self.lo - a,
+				_BIT, self.depth[strand], self.last[strand], *self.room)
+			if n > 0:
+				self._runs(strand, *(part[:n].copy() for part in self.room))
+
+		self.lo += _SLICE
+
+	def _runs(self, strand, starts, ends, values):
+		"""Write one slice's runs of a strand, as `_write_runs` chooses: a
+		dense window on threads where they are many, else intervals."""
+
+		from .bam2fw import _RUN_SPACING
+		from .bam2fw import _dense_runs
+
+		# The event one past the chromosome's end opens no run inside it.
+		values = values.astype(numpy.float64) * self.scale
+		name, chrom = [self.names[strand]], self.chroms[self.slot]
+		if self.writer.n_jobs == 1 or len(starts) * _RUN_SPACING < _SLICE:
+			self._submit(self.writer.write, chrom, starts, values[:, None],
+				ends=ends, tracks=name)
+			return
+
+		a = self.lo
+		self._submit(self.writer.write, chrom, [a], _dense_runs(starts - a,
+			ends - a, values, int(ends[-1]) - a)[None, None], tracks=name)
+
+	def _write(self):
+		pass
+
+	def _leave(self):
+		super()._leave()
+		self.depth = [0] * len(self.ring)
 
 
 class _BamKeys:
@@ -369,7 +541,8 @@ def _count_bam(filename, args, chrom_sizes, window, cores, bar):
 	missing_counts = numpy.zeros(len(tid_bucket), dtype=numpy.int64)
 	missing_order = numpy.zeros(len(tid_bucket), dtype=numpy.int64)
 	options = numpy.array([args.pos_shift, args.neg_shift, args.three_prime,
-		args.fragments, args.unstranded, len(references), 0], dtype=numpy.int64)
+		args.fragments, args.unstranded, len(references), args.coverage],
+		dtype=numpy.int64)
 	state = numpy.zeros(8, dtype=numpy.int64)
 	state[4] = -1
 	arrays = (tid_bucket, missing_counts, missing_order, options, state,
@@ -431,7 +604,7 @@ def bam2fw_window(args, chrom_sizes, cores, tracks, groups):
 	from .figwig import FigWigWriter
 	from ._stream import _FRAGMENT_EXTENSIONS
 
-	if args.read_depth or args.mate_pairs or args.coverage:
+	if args.read_depth or args.mate_pairs:
 		return None
 	if not all(name.endswith(('.bam',) + _FRAGMENT_EXTENSIONS) for name in
 			args.filename):
@@ -443,7 +616,9 @@ def bam2fw_window(args, chrom_sizes, cores, tracks, groups):
 		return None
 
 	per_file = len(groups) // len(args.filename)
-	lines, lost = [], {}
+	# With --coverage the message lists every chromosome, as the other readers
+	# give it.
+	lines, lost = [], dict.fromkeys(chroms, 0) if args.coverage else {}
 	try:
 		with FigWigWriter(args.name + '.fw', chrom_sizes, tracks,
 				genome=args.genome, tile=args.tile, groups=groups, level=args.level,
@@ -453,19 +628,23 @@ def bam2fw_window(args, chrom_sizes, cores, tracks, groups):
 			for k, filename in enumerate(args.filename):
 				names = [name for names in groups[k * per_file:(k + 1) * per_file]
 					for name in names]
-				track = writer._select(names)[0]
-				# Entries come tile by tile and strand by strand, the writer's
-				# own order, unless a tile is under a bitmap word, and finite
-				# unless the scale factor is not.
-				writer._sorted_entries = args.tile >= 64 and bool(numpy.isfinite(
-					args.scale_factor))
 				bam = filename.endswith('.bam')
-				if bam:
-					window = _Window(writer, track, chrom_sizes, _KEY_SHIFT,
-						_KEY_BIAS, not args.unstranded, args.scale_factor, cores)
+				shift, bias = (_KEY_SHIFT, _KEY_BIAS) if bam else (_IV_KEY_SHIFT,
+					_IV_KEY_OFFSET)
+				stranded = bam and not args.unstranded
+				if args.coverage:
+					# A fragments file has no strands: its events go to the
+					# first track.
+					window = _CoverageWindow(writer, names[:2 if stranded else 1],
+						chrom_sizes, shift, bias, stranded, args.scale_factor, cores)
 				else:
-					window = _Window(writer, track, chrom_sizes, _IV_KEY_SHIFT,
-						_IV_KEY_OFFSET, False, args.scale_factor, cores)
+					# Entries come tile by tile and strand by strand, the
+					# writer's own order, unless a tile is under a bitmap word,
+					# and finite unless the scale factor is not.
+					writer._sorted_entries = args.tile >= 64 and bool(
+						numpy.isfinite(args.scale_factor))
+					window = _Window(writer, writer._select(names)[0], chrom_sizes,
+						shift, bias, stranded, args.scale_factor, cores)
 
 				bar = _tqdm(args.verbose)(disable=not args.verbose, position=k,
 					desc=filename.split('/')[-1])
@@ -486,14 +665,15 @@ def bam2fw_window(args, chrom_sizes, cores, tracks, groups):
 				lines.append(counted)
 				for chrom in chroms:
 					n = window.lost.get(chrom, 0)
-					if n > 0:
+					if n != 0:
 						lost[chrom] = lost.get(chrom, 0) + n
 	except Exception as e:
 		# Whatever this raises that the other readers would raise too is raised
 		# again by them, with their message.
 		if args.verbose:
 			print("figwig bam2fw: the files cannot be counted as sorted ({}: {}); "
-				"counting them another way.".format(type(e).__name__, e))
+				"counting them another way.".format(type(e).__name__, e),
+				file=sys.stderr)
 		return None
 
 	if args.verbose:
@@ -502,7 +682,8 @@ def bam2fw_window(args, chrom_sizes, cores, tracks, groups):
 				print("{} encountered in input but not in FASTA/chrom sizes.".format(
 					chrom))
 		print("\n" * len(args.filename))
-	lost = {chrom: lost[chrom] for chrom in chroms if chrom in lost}
+	lost = {chrom: lost[chrom] for chrom in chroms if chrom in lost and (
+		lost[chrom] > 0 or args.coverage)}
 	if len(lost) > 0:
 		print("{} entries fell outside the provided chromosome sizes and were "
 			"discarded ({}).".format(sum(lost.values()), ", ".join(
