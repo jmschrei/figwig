@@ -139,6 +139,8 @@ from ._kernels import _zlib_uncompress
 from .bigwig import _check_n_jobs
 from .bigwig import _chrom_codes
 from .bigwig import _Windows
+from .writer import _FAILED
+from .writer import _all_or_nothing
 from .writer import _check_chrom_sizes
 from .writer import _check_engine
 from .writer import _compress_blocks
@@ -1072,6 +1074,8 @@ class FigWigWriter:
 		self._length = None
 		self._times = None
 		self._written = False
+		self._failed = False
+		self._mutating = False
 		self._adopted = set()
 		self._metadata = {}
 
@@ -1281,7 +1285,10 @@ class FigWigWriter:
 						self._times.st_mtime_ns))
 				except OSError:
 					pass
-			self._file.close()
+			try:
+				self._file.close()
+			except OSError:
+				pass
 			self._file = None
 		if self._partial is not None:
 			try:
@@ -1331,6 +1338,7 @@ class FigWigWriter:
 
 		return groups
 
+	@_all_or_nothing
 	def add_file(self, path: str | os.PathLike):
 		"""Add every track of another figwig file, by copying its chunks.
 
@@ -1377,6 +1385,7 @@ class FigWigWriter:
 		# are copied whole, and its runs and blocks keep their layout, moved
 		# to where the copy landed.
 		self._drain()
+		self._mutating = True
 		extents = None if first else self._copy_chunks(source)
 
 		n_groups, n_tracks = len(source._groups), len(source.tracks)
@@ -1573,6 +1582,7 @@ class FigWigWriter:
 					self._chrom_list[tid][0]))
 			last = (tid, int(ends[b - 1]))
 
+	@_all_or_nothing
 	def write(self, chroms: str | list[str] | numpy.ndarray, starts: list[int] |
 		numpy.ndarray, values, ends: list[int] | numpy.ndarray | None = None,
 		tracks: str | int | list | None = None):
@@ -1669,7 +1679,9 @@ class FigWigWriter:
 			width = values.shape[2]
 			if width < 1:
 				raise ValueError("windows must be at least one base wide.")
-			ends = starts + width
+			# Held at the int64 limit, so that a huge start is past the end of
+			# its chromosome rather than wrapping round to before it.
+			ends = starts + numpy.minimum(width, numpy.iinfo(numpy.int64).max - starts)
 		else:
 			ends = _positions(ends, 'ends')
 			if ends.shape != starts.shape:
@@ -1736,7 +1748,7 @@ class FigWigWriter:
 			self._check_declared(values, declared, ends - starts if values.ndim ==
 				3 and len(over) > 0 else None)
 
-		self._written = True
+		self._written = self._mutating = True
 		if self.order == 'tracks':
 			for g, members in groups.items():
 				(i, channel), = members.items()
@@ -1792,6 +1804,7 @@ class FigWigWriter:
 		# of its values in memory at once.
 		self._drain(0 if self._pool is None else 2 * self.n_jobs)
 
+	@_all_or_nothing
 	def write_sparse(self, chroms: str | list[str] | numpy.ndarray,
 		positions: list[int] | numpy.ndarray, tracks: str | int | list |
 		numpy.ndarray, values):
@@ -2070,7 +2083,7 @@ class FigWigWriter:
 						tile, self._chrom_list[tid][0], self.tracks[self._groups[g][0]][
 						'name']))
 
-		self._written = True
+		self._written = self._mutating = True
 		pieces = []
 		if self.order == 'tracks':
 			# Each track is its own group.
@@ -2218,7 +2231,10 @@ class FigWigWriter:
 			# are: the stable order is the entries' own, so nothing is sorted
 			# and the values are taken as they are, in parts on the pool.
 			merge = False
-			if values.dtype != numpy.float64:
+			# Track order and the pool keep the values after the call returns,
+			# when the caller may change its array.
+			if values.dtype != numpy.float64 or (self._copies and (self._pool is
+					not None or self.order == 'tracks')):
 				widened = numpy.empty(n, dtype=numpy.float64)
 				_each(self._pool, n_chunks, lambda c: numpy.copyto(widened[cuts[c]:cuts[
 					c + 1]], values[cuts[c]:cuts[c + 1]]))
@@ -3531,6 +3547,48 @@ class FigWigWriter:
 			self._spooled_bytes -= size
 			future.result()
 
+	def _record_runs(self, g, live, total, offset):
+		"""Record the runs of the chunks that `live` describes, ascending tiles
+		of group g on one chromosome written one after another from `offset`,
+		`total` bytes in all. A run holds every chunk of the tiles from its
+		first to its last, so one ends before each tile held from a file added
+		or appended to, and the next chunks join the group's last run only
+		where no tile between them can lie elsewhere."""
+
+		held, tiles = self._held[g], live['tile']
+		if held is None or len(held) == 0:
+			cuts, sizes = [0, len(tiles)], [total]
+		else:
+			below = numpy.searchsorted(held, tiles)
+			cuts = [0] + (numpy.flatnonzero(below[1:] != below[:-1]) + 1).tolist() + [
+				len(tiles)]
+			sizes = [int(live['size'][a:b].sum()) for a, b in zip(cuts[:-1], cuts[1:])]
+
+		runs = self._runs[g]
+		for a, b, size in zip(cuts[:-1], cuts[1:], sizes):
+			first, last = int(tiles[a]), int(tiles[b - 1])
+			if len(runs) > 0 and runs[-1][2] + runs[-1][3] == offset and \
+					runs[-1][3] + size < 2 ** 40 and self._joins(g, runs[-1][1], first):
+				runs[-1][1] = last
+				runs[-1][3] += size
+			else:
+				runs.append([first, last, offset, size])
+			offset += size
+
+	def _joins(self, g, last, first):
+		"""Whether a run of group g that ends at tile `last` can go on at tile
+		`first`: the two are on one chromosome, which is written in order, or
+		on adjacent ones, so that no tile between them is written later, and
+		none between them is held."""
+
+		if last >= first:
+			return False
+		chroms = numpy.searchsorted(self._tile_offsets, [last, first], side='right')
+		if chroms[1] - chroms[0] > 1:
+			return False
+		held = self._held[g]
+		return held is None or not ((held > last) & (held < first)).any()
+
 	def _write_pieces(self, result, groups):
 		"""Write a packed task's pieces, as `_write_result` writes each: its
 		chunks in one write, every piece's stats folded in piece order in one
@@ -3553,14 +3611,7 @@ class FigWigWriter:
 			if len(live) == 0:
 				continue
 			self._live[g].append(live)
-			first, last = int(live['tile'][0]), int(live['tile'][-1])
-			runs = self._runs[g]
-			if len(runs) > 0 and runs[-1][2] + runs[-1][3] == offset and \
-					runs[-1][1] < first and runs[-1][3] + total < 2 ** 40:
-				runs[-1][1] = last
-				runs[-1][3] += total
-			else:
-				runs.append([first, last, offset, total])
+			self._record_runs(g, live, total, offset)
 			offset += total
 
 	def _write_packed_blocks(self, result, tracks):
@@ -3619,19 +3670,16 @@ class FigWigWriter:
 		live['crc'] = crcs
 		self._live[g].append(live)
 
-		runs = self._runs[g]
-		if len(runs) > 0 and runs[-1][2] + runs[-1][3] == offset and \
-				runs[-1][1] < where[0] and runs[-1][3] + total < 2 ** 40:
-			runs[-1][1] = int(where[-1])
-			runs[-1][3] += total
-		else:
-			runs.append([int(where[0]), int(where[-1]), offset, total])
+		self._record_runs(g, live, total, offset)
 
 	def close(self):
 		"""Write the open tiles and pending blocks, the tables, the index and
 		the header, close the file and move it to its path. Calling it again
-		does nothing."""
+		does nothing, and after a write that failed, raises ValueError, as
+		nothing was saved."""
 
+		if self._failed:
+			raise ValueError(_FAILED)
 		if self._file is None:
 			return
 
