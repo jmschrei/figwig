@@ -16,6 +16,7 @@ files the other way, with nothing written: the result never depends on the
 file having been sorted.
 """
 
+import collections
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
@@ -279,9 +280,26 @@ class _Window:
 		self.entries, self.n_entries = [], 0
 		self.back = ThreadPoolExecutor(1) if cores > 1 else None
 		self.writing = []
+		# `_count_bam` also counts on a thread of its own, so that the reading
+		# thread only reads and walks the records. A fragments file's reading
+		# thread has nothing else to do.
+		self.front = None
+		self.counting = collections.deque()
 
 	def push(self, keys):
-		"""Count one block of keys, in the order the file gives them."""
+		"""Count one block of keys, in the order the file gives them. The
+		caller may use `keys` again once this returns."""
+
+		if self.front is None:
+			self._count(keys)
+			return
+
+		# Two blocks wait at most.
+		while len(self.counting) > 1:
+			self.counting.popleft().result()
+		self.counting.append(self.front.submit(self._count, keys.copy()))
+
+	def _count(self, keys):
 
 		i = 0
 		while i < len(keys):
@@ -421,11 +439,15 @@ class _Window:
 	def finish(self):
 		"""Write everything counted."""
 
+		while self.counting:
+			self.counting.popleft().result()
 		self._leave()
 		while self.writing:
 			self.writing.pop(0).result()
 
 	def close(self):
+		if self.front is not None:
+			self.front.shutdown(wait=True, cancel_futures=True)
 		if self.back is not None:
 			self.back.shutdown()
 
@@ -553,6 +575,8 @@ def _count_bam(filename, args, chrom_sizes, window, cores, bar):
 		numpy.zeros(len(chroms), dtype=numpy.uint8))
 
 	kernel = bam2bw._bam_kernel()
+	if cores > 1:
+		window.front = ThreadPoolExecutor(1)
 	counter = _BamKeys(window, state, cores)
 	try:
 		keys = bam2bw._read_bam_keys_threaded(filename, len(references), kernel,
