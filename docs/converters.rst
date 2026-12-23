@@ -436,8 +436,20 @@ view           ATAC-seq, without     ATAC-seq, with        RNA-seq, without     
 
 The index of the ATAC-seq fold-change track (ENCFF093IIW, 975 MB) takes 5.8 MB,
 0.6% of the file, and that of the RNA-seq track (38 MB) 0.75 MB, 2.0%. Of six
-files measured it was between 0.4% and 8.4%, the most for a sparse coverage track of
-21 MB. Writing it took 1.7 and 0.7 s on 8 threads, or 8.8 and 1.3 s on one, at a
+files measured it was between 0.4% and 8.4%, the most for sparse coverage tracks:
+
+======================  ==========  ==========  =====
+file                    size        index       share
+======================  ==========  ==========  =====
+ATAC-seq fold change    975 MB      5.8 MB      0.6%
+RNA-seq, 4 tracks       133 MB      2.1 MB      1.6%
+RNA-seq                 38 MB       0.75 MB     2.0%
+R-loop coverage         22 MB       1.9 MB      8.3%
+G4 coverage             21 MB       1.8 MB      8.4%
+Fiber-seq nucleosomes   7.4 MB      0.03 MB     0.4%
+======================  ==========  ==========  =====
+
+Writing it took 1.7 and 0.7 s on 8 threads, or 8.8 and 1.3 s on one, at a
 peak of 235 and 135 MB.
 
 The same draws in Chromium, with a reader in JavaScript, at the median of 7 regions
@@ -452,6 +464,14 @@ view           ATAC-seq, without     ATAC-seq, with        RNA-seq, without     
 5 Mb           3.5 s                 0.6 s                 1.8 s                 0.5 s
 50 Mb          3.5 s                 0.6 s                 1.8 s                 0.5 s
 =============  ====================  ====================  ====================  ====================
+
+40 copies of the ATAC-seq track drawn at once took 5.1 s with the index and 79 s
+without at 40 kb, and 2.4 s and 95 s at 1 Mb (one run each without). From the same
+machine, with nothing slowed, one track took 2 to 13 ms with the index and 4 to 28 ms
+without. A pan of the ATAC-seq track by one view took as long with the index as
+without at 40 and 250 kb, 0.3 and 0.8 s, and no request instead of 1.5 s at 1 Mb. At
+5 and 50 Mb it took 0.3 s, where a viewer without the index has read the sums of the
+whole genome by then and needs no request.
 
 A viewer gets the most from the index when it asks for the page on either side of
 a region along with the region's own, a few KB more in the same request, so that a
