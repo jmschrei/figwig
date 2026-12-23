@@ -15,6 +15,7 @@ import argparse
 import os
 import sys
 
+from .bam2bw import _cores
 from . import _summary_index
 from .figwig import _DEFAULT_GROUPS
 from .figwig import _DEFAULT_TILE
@@ -50,8 +51,9 @@ def _parser(prog):
 		"without inflating a whole level (--no-summary-index leaves it out). "
 		"Default is to write one when the input's header announces one.")
 	parser.add_argument('-p', '--parallel', default=1, type=int, help="The "
-		"number of threads. Default is 1.")
-	parser.add_argument('-f', '--force', action='store_true', help="Write "
+		"number of threads, or a negative number to count back from the number "
+		"of CPUs: -1 is all of them. Default is 1.")
+	parser.add_argument('--force', action='store_true', help="Write "
 		"over a figwig file at the output other than the input itself, which "
 		"is refused without it.")
 	parser.add_argument('-v', '--verbose', action='store_true')
@@ -114,9 +116,9 @@ def main(argv=None, prog='figwig reorder'):
 
 	try:
 		if not args.force:
-			_refuse_existing(args.output, '-f', besides=[args.figwig])
+			_refuse_existing(args.output, '--force', besides=[args.figwig])
 		_reorder(args.figwig, args.output, args.order, tile=args.tile,
-			groups=args.groups, level=args.level, n_jobs=args.parallel,
+			groups=args.groups, level=args.level, n_jobs=_cores(args.parallel),
 			verbose=args.verbose, summary_index=args.summary_index)
 	except (ValueError, TypeError, OSError) as e:
 		raise _exit(prog, e)

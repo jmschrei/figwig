@@ -1304,7 +1304,7 @@ def test_reorder_keeps_exact_values_in_every_class(tmp_path):
 	want = FigWigReader(path).read('chr1', [0], 300, dtype='float64')
 	for order in ('tracks', 'positions', 'tracks'):
 		out = str(tmp_path / (order + '.fw'))
-		main(['reorder', path, out, '--order', order, '-f'])
+		main(['reorder', path, out, '--order', order, '--force'])
 		got = FigWigReader(out, verify=True)
 		assert got.order == order
 		assert_identical(got.read('chr1', [0], 300, dtype='float64'), want)

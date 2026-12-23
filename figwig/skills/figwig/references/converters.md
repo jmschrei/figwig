@@ -15,8 +15,8 @@ figwig info k562.fw [-b]                                                        
 
 ## Common to every command
 
-- An existing output is refused unless `-f` (`--force` for `bam2fw`, whose
-  `-f` means fragments); `--append` adds to one instead. Outputs are
+- An existing output is refused unless `--force` (`-f` means `--fragments`,
+  in `bam2bw` and `bam2fw`); `--append` adds to one instead. Outputs are
   written beside their path and moved into place when complete, so a
   killed conversion leaves no half-written file. `-p` (1 by default) is
   threads; `merge` takes none. `-v` prints a line per group and a summary
