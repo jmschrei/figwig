@@ -216,8 +216,8 @@ def test_bins_are_wider_where_the_bases_take_few_bytes(tmp_path):
 		main(['view-index', str(path), '-f'])
 		return View(Ranges(beside(path)), Ranges(path)).bin
 
-	assert [bin_of(1), bin_of(0.0001), bin_of(0.0001, 64), bin_of(0.0001, 32)] == [
-		1024, 4096, 4096, 2048]
+	assert [bin_of(1), bin_of(0.0001), bin_of(0.0001, 64), bin_of(0.0001, 32),
+		bin_of(0.0001, 16)] == [1024, 4096, 4096, 2048, 1024]
 
 
 def test_a_viewer_reads_a_region_in_three_requests(pair):
@@ -461,6 +461,8 @@ def test_many_files_are_indexed_at_once(tmp_path, capfd):
 
 	with pytest.raises(SystemExit, match='0.fw.fwi exists; -f writes over it'):
 		main(['view-index', *paths])
+	with pytest.raises(SystemExit, match='0.fw.fwi exists; -f writes over it'):
+		main(['view-index', paths[0], paths[0] + '.fwi'])
 	with pytest.raises(SystemExit, match='-o writes the copy of one figwig file'):
 		main(['view-index', *paths, '-o', str(tmp_path / 'out.fw')])
 	for path in paths:
@@ -474,6 +476,25 @@ def test_many_files_are_indexed_at_once(tmp_path, capfd):
 			str(failure.value)
 		assert sorted(name for name in os.listdir(tmp_path) if name.endswith('.fwi')
 			) == ['0.fw.fwi', '2.fw.fwi', '3.fw.fwi', '4.fw.fwi']
+
+
+def _killed(path, n_jobs, verbose):
+	"""Stands in for `_write_beside` in a process that the system kills."""
+
+	os._exit(9)
+
+
+def test_a_killed_process_ends_the_command(tmp_path, monkeypatch):
+	"""It does not wait for an index that nothing writes any more."""
+
+	paths = [str(write(tmp_path / '{}.fw'.format(k))) for k in range(2)]
+	monkeypatch.setattr('figwig.view_index._write_beside', _killed)
+	with pytest.raises(SystemExit) as failure:
+		main(['view-index', *paths, '-p', '8'])
+	for path in paths:
+		assert path + ' has no new index: a process was killed' in str(
+			failure.value)
+	assert '2 of 2 files have no new index.' in str(failure.value)
 
 
 KINDS = {'dense': 1, 'sparse': 2, 'matrix': 3, 'runs': 4}
@@ -512,7 +533,8 @@ def test_sums_of_every_kind_and_type(tmp_path, kind, dtype):
 	for tile in (16384, 256):
 		path = tmp_path / '{}.fw'.format(tile)
 		with FigWigWriter(path, {'chr1': n}, [{'name': name, 'dtype': dtype} for
-				name in names], groups=tracks, tile=tile, level=0 if kind == 'matrix' else 6) as writer:
+				name in names], groups=tracks, tile=tile, level=0 if kind == 'matrix'
+				else 6) as writer:
 			writer.write('chr1', [0], values[None])
 		reader = FigWigReader(path)
 		if tile == 16384:

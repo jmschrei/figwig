@@ -18,11 +18,12 @@ index" of docs/format.rst.
 """
 
 import argparse
-import multiprocessing
 import os
 import sys
 import zlib
+from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from struct import Struct
 
 import numpy
@@ -153,8 +154,8 @@ def _fine_pages(reader, fd, n_tracks, chunks, tiles, cuts, n_tiles, n_bins,
 
 def _group_pages(reader, fd, g, size, begin, pool):
 	"""Group g's pages for bins of `size` bases, from the coarsest level to the
-	finest and by chromosome within a level, with b'' for a page over no live tile. Chunk
-	offsets count from `begin`."""
+	finest and by chromosome within a level, with b'' for a page over no live
+	tile. Chunk offsets count from `begin`."""
 
 	index = reader._group_index(g)
 	n_tracks = len(reader._groups[g])
@@ -390,7 +391,7 @@ def _write_view_index(path, output=None, n_jobs=1, verbose=False):
 	if verbose:
 		n_bytes = os.path.getsize(target) if output is None else _index_bytes(
 			FigWigReader(target))
-		print("{}: a view index of {:.2f} MB, for {} tracks in bins of {:,} bases."
+		print("{}: a view index of {:.2f} MB, for {} track(s) in bins of {:,} bases."
 			.format(target, n_bytes / 1e6, len(reader.tracks), size),
 			file=sys.stderr)
 
@@ -405,6 +406,17 @@ def _write_beside(path, n_jobs, verbose):
 		return str(e)
 
 
+def _message(path, task):
+	"""What `_write_beside` returns in another process, or a message where the
+	system killed one, which stops the files not yet written."""
+
+	try:
+		return task.result()
+	except BrokenProcessPool:
+		return ("{} has no new index: a process was killed, as when memory runs "
+			"out; a smaller -p takes less.".format(path))
+
+
 def _write_all(paths, n_jobs, verbose):
 	"""Write the index of each file beside it, several files at a time on
 	processes of their own; the messages of those that failed."""
@@ -416,12 +428,10 @@ def _write_all(paths, n_jobs, verbose):
 	if processes == 1:
 		found = [_write_beside(path, n_jobs, verbose) for path in paths]
 	else:
-		tasks = [(path, n_jobs // processes + (k < n_jobs % processes), verbose) for
-			k, path in enumerate(paths)]
-		with multiprocessing.Pool(processes) as pool:
-			found = pool.starmap(_write_beside, tasks, chunksize=1)
-			pool.close()
-			pool.join()
+		with ProcessPoolExecutor(processes) as pool:
+			tasks = [pool.submit(_write_beside, path, n_jobs // processes + (k <
+				n_jobs % processes), verbose) for k, path in enumerate(paths)]
+			found = [_message(path, task) for path, task in zip(paths, tasks)]
 	return [message for message in found if message is not None]
 
 
@@ -460,7 +470,8 @@ def main(argv=None, prog='figwig view-index'):
 		if not args.force:
 			for target in [args.output] if args.output is not None else [path +
 					SUFFIX for path in args.figwig]:
-				_refuse_existing(target, '-f', besides=args.figwig)
+				_refuse_existing(target, '-f', besides=() if args.output is None else
+					args.figwig)
 		if args.output is not None:
 			_write_view_index(args.figwig[0], args.output, n_jobs=args.parallel,
 				verbose=args.verbose)

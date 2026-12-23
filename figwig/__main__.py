@@ -12,8 +12,8 @@ between bigWigs and figwig files (see `figwig.bw2fw` and `figwig.fw2bw`),
 `figwig reorder` writes a figwig file in the other order (see
 `figwig.reorder`), `figwig merge` writes the tracks of several figwig files
 into one (see `figwig.merge`), `figwig info` prints what a figwig file holds
-(see `figwig.info`), `figwig view-index` writes the index that viewers
-read one by (see `figwig.view_index`), and `figwig install-skill` installs figwig's Claude
+(see `figwig.info`), `figwig view-index` writes an index with which
+viewers read one region (see `figwig.view_index`), and `figwig install-skill` installs figwig's Claude
 Code skill (see `figwig.install_skill`).
 """
 

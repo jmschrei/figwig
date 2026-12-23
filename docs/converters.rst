@@ -478,7 +478,8 @@ About 0.4 s of each is starting the command, so many files are best given to one
 40 files of 7 to 39 MB took 2.7 s and 223 MB on 8 cores, and 1.1 s and 665 MB on 32,
 where a command for each took 23 s. With 8 cores or more it reads several files at a
 time, on a process for every 4 cores. A file that cannot have an index is named at
-the end, and the others get theirs.
+the end, and the others get theirs, unless a process is killed for want of memory,
+which stops those not yet written and names them.
 
 A viewer gets the most from the index when it asks for the page on either side of
 a region along with the region's own, a few KB more in the same request, so that a

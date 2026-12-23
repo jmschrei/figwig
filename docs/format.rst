@@ -745,7 +745,7 @@ unless said otherwise.
      - u8, the offset in the figwig file from which the pages count where chunks lie
    * - 40
      - ``bin``
-     - u4, the bases per bin of level 0, 1,024 or 4,096
+     - u4, the bases per bin of level 0: 1,024, 2,048 or 4,096
    * - 44
      - ``page_bins``
      - u4, the bins per page, 1,024
@@ -774,7 +774,7 @@ measured, of up to 455 sequences, all of this and the group's directory.
 **Levels and pages.** A bin of level *k* is ``bin * factor ** k`` bases: 1,024,
 16,384 and 262,144, or four times as many in a sparse file. Bins are numbered from 0 on each
 chromosome, the last one ending with the chromosome. A page of a level covers
-``page_bins`` of its bins, so 2**20 or 2**22 bases of level 0, and pages do not
+``page_bins`` of its bins, so 2**20 to 2**22 bases of level 0, and pages do not
 cross chromosomes: a chromosome of *L* bases has
 ``ceil(L / (bin * factor ** k * page_bins))`` pages in level *k*. A group's
 pages are numbered from the coarsest level to level 0, within a level in the
@@ -783,10 +783,11 @@ head brings some of the coarsest pages with it.
 
 **A group's directory** is a zlib stream of ``n_pages`` u4, the bytes of each
 page, with their bytes set apart: the lowest byte of every one, then the next
-byte of each, and so on, which deflates best. The pages lie back to back from ``pages_offset`` in that order, so a page
-starts at ``pages_offset`` plus the lengths before its own, and neighboring
-pages are read by one request. A page over no live tile has length 0, takes no
-bytes, and stands for no chunks and sums of 0.
+byte of each, and so on, which deflates best. The pages lie back to back from
+``pages_offset`` in that order, so a page starts at ``pages_offset`` plus the
+lengths before its own, and neighboring pages are read by one request. A page
+over no live tile has length 0, takes no bytes, and stands for no chunks and
+sums of 0.
 
 **A page** is a zlib stream and then the CRC-32 (u4) of its bytes, both counted
 in the page's length. The stream inflates to these fields, each at a multiple of
@@ -813,7 +814,7 @@ its element's size:
    * - ``sums``
      - u2, ``n_bins`` for each of the group's ``n_tracks`` tracks in slot order, a track's bins together: the sum over the bin's bases that are not NaN, as the upper 16 bits of an f4 whose lower 16 are 0
    * - ``kinds``
-     - ``n_tiles`` u1, the kind byte of each tile's chunk, 0 for a tile without one; as many are not 0 as ``n_chunks``
+     - ``n_tiles`` u1, the kind byte of each tile's chunk, 0 for a tile without one; ``n_chunks`` of them are not 0
    * - ``sizes``
      - ``n_chunks`` u4, the bytes of each chunk in the file, in the order of the tiles, with their bytes set apart as the directory's are
 
@@ -823,15 +824,16 @@ mantissa, and is within 1/256 of the sum of the bases, less than half a pixel of
 a track 100 pixels high; it is for drawing, and the tile sums and the bases
 remain the exact ones. A sum beyond the range of an f4 is the largest it holds.
 
-**Checks.** A reader checks the magic and the version, and that the header in the
-index is the file's, and otherwise ignores the index, which is of another state
-of the file. A viewer that has not read the file's header can compare its
-``length`` with the file's size, which HTTP gives in the ``Content-Range`` of any
-range it answers; that finds an append, not a file written again at the same
-size. Then it checks each CRC-32 before it uses the bytes under it, and that each
-stream inflates to the length its counts give. A page holds neither the chunks'
-decoded sizes, which their zlib streams end by themselves, nor their CRC-32: a compressed chunk is covered by its zlib stream's own checksum, and that
-of a chunk stored as it is lies in the group's record, which remains the
+**Checks.** A reader checks the magic and the version, and that the header in
+the index is the file's, and otherwise ignores the index, which is of another
+state of the file. A viewer that has not read the file's header can compare its
+``length`` with the file's size, which HTTP gives in the ``Content-Range`` of
+any range it answers; that finds an append, not a file written again at the same
+size. Then it checks each CRC-32 before it uses the bytes under it, and that
+each stream inflates to the length its counts give. A page holds neither the
+chunks' decoded sizes, which their zlib streams end by themselves, nor their
+CRC-32: a compressed chunk is covered by its zlib stream's own checksum, and
+that of a chunk stored as it is lies in the group's record, which remains the
 authority on the chunks.
 
 **Reading a view.** One request opens the index, one brings the pages of level 0
@@ -845,8 +847,8 @@ the file, which it only reads, or in a copy of it, where the index follows the
 header, the rest of the data region follows the index, and every offset of the
 tables and the index moves by the same number of bytes. ``bin`` is 1,024 where the
 file's chunks take 32 bytes or more per track and 1,024 bases, and 4,096 in a
-sparser file, whose bases take a viewer few bytes themselves, or less where a
-page would span more than 65,536 tiles. Groups of more
+sparser file, whose bases take a viewer few bytes themselves, unless a page would
+then span more than 65,536 tiles: it is 2,048 at a tile of 32 and 1,024 at 16. Groups of more
 than 64 tracks are refused, since a page holds the sums of every track of its
 group. The copy has no regional summary index, whose offsets are those of the
 file it was written in: it clears bit 1 and keeps the metadata key, as an append
@@ -1069,7 +1071,7 @@ Limits
    * - regional summary index
      - 16 MiB of structures; windows of at most 2,048 bins and 32 KiB decoded; 102 descriptors per page
    * - view index
-     - groups of at most 64 tracks, by the writer; 3 levels; pages of 1,024 bins of 1,024 or 4,096 bases
+     - groups of at most 64 tracks, by the writer; 3 levels; pages of 1,024 bins, of 1,024 to 4,096 bases in level 0
    * - run bytes
      - the writer starts a new run past 2**40 bytes
 

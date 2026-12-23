@@ -395,7 +395,7 @@ types:
         doc: Offset in the figwig file that the pages' chunk offsets count from.
       - id: bin
         type: u4
-        doc: Bases per bin of level 0, 1024 or 4096.
+        doc: Bases per bin of level 0, 1024, 2048 or 4096.
       - id: page_bins
         type: u4
         doc: Bins per page, 1024.
