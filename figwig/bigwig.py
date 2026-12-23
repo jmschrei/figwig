@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import sys
 import errno
+import math
 import zlib
 import struct
 import warnings
@@ -30,10 +31,12 @@ from ._kernels import _read_windows
 from ._kernels import _zlib_uncompress
 
 
-# The number of data blocks each task decompresses at once. A block holds at
-# most uncompressBufSize bytes, 32 KB in ENCODE's bigWigs, so n_jobs tasks
-# hold at most n_jobs * 256 * 32 KB of decompressed data.
+# The most and the fewest data blocks one task decompresses at once. A read
+# too small to give each thread a task of the most takes smaller ones. A block holds at most uncompressBufSize bytes, 32 KB in
+# ENCODE's bigWigs, so n_jobs tasks hold at most n_jobs * 256 * 32 KB of
+# decompressed data.
 _BATCH_BLOCKS = 256
+_MIN_BATCH_BLOCKS = 32
 
 # A task inflates its blocks into a buffer of uncompressBufSize bytes per
 # block, or of this many when uncompressBufSize is larger. A block that does
@@ -675,6 +678,9 @@ class _Read:
 
 	The windows are sorted by position and matched to the data blocks of the
 	file that they overlap, and split into batches by their first block.
+	`jobs` is this file's share of the read's threads, which may be a
+	fraction.
+
 	`run(k)` reads batch k into channel `signal` of the windows' rows of
 	`out`, of shape (n, channels, width), from the file opened by `open`.
 	`finish` raises if any window could not be read.
@@ -685,7 +691,7 @@ class _Read:
 	"""
 
 	def __init__(self, bigwig, windows, out, signal, missing, decoder,
-		keep_nan=False, oob=numpy.float32(numpy.nan), conversion=None):
+		keep_nan=False, oob=numpy.float32(numpy.nan), conversion=None, jobs=1):
 		self.bigwig, self.windows = bigwig, windows
 		self.signal, self.keep_nan = signal, keep_nan
 		if conversion is None:
@@ -729,7 +735,8 @@ class _Read:
 		needed = numpy.flatnonzero(cover[:n_blocks] > 0)
 		lo, hi = numpy.searchsorted(needed, lo), numpy.searchsorted(needed, hi)
 
-		batch = lo // _BATCH_BLOCKS
+		batch = lo // min(_BATCH_BLOCKS, max(_MIN_BATCH_BLOCKS, math.ceil(len(needed) /
+			jobs)))
 		self.index, self.needed, self.order = index, needed, order
 		self.rows = numpy.stack([lo, hi, starts[order], sizes[order], order],
 			axis=1)
@@ -901,10 +908,10 @@ def _read(bigwigs, single, chroms, starts, width, out, n_jobs, missing,
 				"windows run past the end of their chromosome; pass oob=0.0 or "
 				"another number.".format(dtype))
 		reads = [_Read(bigwig, windows, out3, i, missing, decoder, keep_nan,
-			numpy.float32(0), conversion) for i, bigwig in enumerate(bigwigs)]
+			numpy.float32(0), conversion, n_jobs / len(bigwigs)) for i, bigwig in enumerate(bigwigs)]
 	else:
 		reads = [_Read(bigwig, windows, out3, i, missing, decoder, keep_nan,
-			oob, conversion) for i, bigwig in enumerate(bigwigs)]
+			oob, conversion, n_jobs / len(bigwigs)) for i, bigwig in enumerate(bigwigs)]
 
 	_run(reads, n_jobs)
 
