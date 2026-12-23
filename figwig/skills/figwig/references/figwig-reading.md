@@ -44,7 +44,7 @@ totals = fw.sums(chroms, starts, starts + [900, 2114, 410], tracks=tracks)  # pe
 |---|---|
 | `read(chroms, starts, width)` | dense `(n, tracks, width)`; raises past 8 GiB unless `out=` is given |
 | `tracks=` a list of names or indices | channel `i` is `tracks[i]`; one name gives `(n, width)` |
-| `sparse=True` | `SparseWindows(rows, channels, offsets, values, shape)`, sorted by row, channel, offset; `scipy.sparse.coo_array((values, (rows * width + offsets, channels)), shape=(n * width, channels))` takes it as is |
+| `sparse=True` | `SparseWindows(rows, channels, offsets, values, shape)`, sorted by row, channel, offset; `.to_scipy()` gives a CSR matrix `(n, tracks * width)`, a row per window, base `b` of track `c` in column `c * width + b` (needs scipy). For positions by tracks, `scipy.sparse.coo_array((values, (rows * width + offsets, channels)), shape=(n * width, channels))` |
 | `labels=` one int per track read, -1 skips | `(n, labels, width)` sums: pseudobulks in the read |
 | `bins=` a divisor of `width` | `(n, tracks, width // bins)` sums; `bins=width` is each window's total |
 | `sums(chroms, starts, ends)` | `(n, tracks)` totals over intervals of any lengths |

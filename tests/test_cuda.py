@@ -96,6 +96,8 @@ def test_sums_labels_bins_and_sparse_on_the_device(fw):
 	assert a.shape == b.shape and isinstance(a.values, cupy.ndarray)
 	for field in ('rows', 'channels', 'offsets', 'values'):
 		assert_same(getattr(a, field), getattr(b, field))
+	with pytest.raises(TypeError, match="read without device="):
+		a.to_scipy()
 
 
 def test_out_on_the_device(fw, route):
