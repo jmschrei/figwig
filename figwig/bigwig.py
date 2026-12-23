@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import sys
 import errno
+import math
 import zlib
 import struct
 import warnings
@@ -30,10 +31,12 @@ from ._kernels import _read_windows
 from ._kernels import _zlib_uncompress
 
 
-# The number of data blocks each task decompresses at once. A block holds at
-# most uncompressBufSize bytes, 32 KB in ENCODE's bigWigs, so n_jobs tasks
-# hold at most n_jobs * 256 * 32 KB of decompressed data.
+# The most and the fewest data blocks one task decompresses at once. A read
+# too small to give each thread a task of the most takes smaller ones. A block holds at most uncompressBufSize bytes, 32 KB in
+# ENCODE's bigWigs, so n_jobs tasks hold at most n_jobs * 256 * 32 KB of
+# decompressed data.
 _BATCH_BLOCKS = 256
+_MIN_BATCH_BLOCKS = 32
 
 # A task inflates its blocks into a buffer of uncompressBufSize bytes per
 # block, or of this many when uncompressBufSize is larger. A block that does
@@ -47,6 +50,15 @@ _INDEX_MAGIC = 0x2468ACE0
 
 _LEAF_TYPE = numpy.dtype([('start_chrom', '<u4'), ('start', '<u4'),
 	('end_chrom', '<u4'), ('end', '<u4'), ('offset', '<u8'), ('size', '<u8')])
+
+
+def _file_identity(fd):
+	"""What tells the file open as `fd` from another at its path, or from
+	itself rewritten: its inode and header, and its size and modification
+	time."""
+
+	stat = os.fstat(fd)
+	return (stat.st_ino, _pread(fd, 64, 0)), stat.st_size, stat.st_mtime_ns
 
 
 class BigWigReader:
@@ -125,6 +137,10 @@ class BigWigReader:
 
 		with open(self.path, 'rb') as handle:
 			header = handle.read(64)
+			# After the handle's read, since where there is no pread, finding
+			# the identity moves the file's position.
+			self._identity = _file_identity(handle.fileno())
+			handle.seek(64)
 			if len(header) < 64:
 				raise ValueError("{} is not a bigWig file.".format(self.path))
 
@@ -156,12 +172,25 @@ class BigWigReader:
 		return "BigWigReader('{}', {} chromosomes)".format(self.path,
 			len(self.chrom_sizes))
 
+	def _check_same(self, fd):
+		"""Raise if the file open as `fd` is not the one whose chromosome tree
+		and index the reader holds, which would place its windows wrongly."""
+
+		# A file only cut short is left to the read, which fails on the blocks
+		# it no longer holds.
+		same, size, mtime = _file_identity(fd)
+		if same != self._identity[0] or (size >= self._identity[1] and (size,
+				mtime) != self._identity[1:]):
+			raise ValueError("{} has been replaced or rewritten since this reader "
+				"opened it; open it again.".format(self.path))
+
 	def __getstate__(self):
 		# The lock cannot be pickled, and a copy needs its own. The index, if
 		# it has been read, goes with the copy, so that a DataLoader worker
 		# that receives one does not read it again.
 		state = self.__dict__.copy()
 		del state['_index_lock']
+		state.pop('_pinned', None)
 		return state
 
 	def __setstate__(self, state):
@@ -253,6 +282,7 @@ class BigWigReader:
 		try:
 			with open(self.path, 'rb') as handle:
 				fd = handle.fileno()
+				self._check_same(fd)
 				file_size = os.fstat(fd).st_size
 				magic = struct.unpack('<I', _pread(fd, 4, self._data_index))[0]
 				if magic != _INDEX_MAGIC:
@@ -329,8 +359,8 @@ class BigWigReader:
 		numpy.ndarray, width: int, out: numpy.ndarray | None = None,
 		n_jobs: int = 8, missing: float = 0.0, keep_nan: bool = False, *,
 		oob: float = numpy.nan, engine: str = 'auto', dtype=None,
-		cast: str = 'raise', return_counts: bool = False
-		) -> numpy.ndarray | tuple:
+		cast: str = 'raise', return_counts: bool = False,
+		device: str | int | None = None) -> numpy.ndarray | tuple:
 		"""Read the per-base values of many windows of one width.
 
 		Window j covers [starts[j], starts[j] + width) on chroms[j], and its
@@ -418,6 +448,15 @@ class BigWigReader:
 			the number whose value was rounded, with the output. Default is
 			False.
 
+		device: str, int or None, optional
+			'cuda', 'cuda:N' or a device index to land the output in that GPU's
+			memory as a `cupy.ndarray`, which PyTorch takes through
+			`torch.from_dlpack`; needs CuPy, the `cuda` extra. The file is read
+			on the CPU into a pinned host buffer, kept on the reader for the
+			next read of the same shape, and copied, and the device's stream is
+			synchronized before the array is returned. `out` must then be a
+			cupy array. Default is None, a numpy array in host memory.
+
 
 		Returns
 		-------
@@ -436,7 +475,7 @@ class BigWigReader:
 		"""
 
 		return _read([self], True, chroms, starts, width, out, n_jobs, missing,
-			keep_nan, engine, oob, dtype, cast, return_counts)
+			keep_nan, engine, oob, dtype, cast, return_counts, device)
 
 	def _warn_absent(self, windows, missing, stacklevel):
 		"""Warn about windows on chromosomes the file does not have.
@@ -639,6 +678,9 @@ class _Read:
 
 	The windows are sorted by position and matched to the data blocks of the
 	file that they overlap, and split into batches by their first block.
+	`jobs` is this file's share of the read's threads, which may be a
+	fraction.
+
 	`run(k)` reads batch k into channel `signal` of the windows' rows of
 	`out`, of shape (n, channels, width), from the file opened by `open`.
 	`finish` raises if any window could not be read.
@@ -649,7 +691,7 @@ class _Read:
 	"""
 
 	def __init__(self, bigwig, windows, out, signal, missing, decoder,
-		keep_nan=False, oob=numpy.float32(numpy.nan), conversion=None):
+		keep_nan=False, oob=numpy.float32(numpy.nan), conversion=None, jobs=1):
 		self.bigwig, self.windows = bigwig, windows
 		self.signal, self.keep_nan = signal, keep_nan
 		if conversion is None:
@@ -693,7 +735,8 @@ class _Read:
 		needed = numpy.flatnonzero(cover[:n_blocks] > 0)
 		lo, hi = numpy.searchsorted(needed, lo), numpy.searchsorted(needed, hi)
 
-		batch = lo // _BATCH_BLOCKS
+		batch = lo // min(_BATCH_BLOCKS, max(_MIN_BATCH_BLOCKS, math.ceil(len(needed) /
+			jobs)))
 		self.index, self.needed, self.order = index, needed, order
 		self.rows = numpy.stack([lo, hi, starts[order], sizes[order], order],
 			axis=1)
@@ -730,6 +773,12 @@ class _Read:
 						"process or the system is at its limit of open files (raise "
 						"it with `ulimit -n`, or use fewer threads or files at a "
 						"time)".format(self.bigwig.path)) from error
+				try:
+					self.bigwig._check_same(self.fd)
+				except ValueError:
+					os.close(self.fd)
+					self.fd = None
+					raise
 			return self.fd
 
 	def _done(self):
@@ -790,7 +839,7 @@ def _past_end(bigwig, windows):
 
 def _read(bigwigs, single, chroms, starts, width, out, n_jobs, missing,
 	keep_nan=False, engine='auto', oob=numpy.nan, dtype=None, cast='raise',
-	return_counts=False):
+	return_counts=False, device=None, stacklevel=3):
 	"""Read windows from one or more open bigWigs into one array.
 
 	With `single`, `bigwigs` holds one BigWigReader and the output has shape
@@ -811,6 +860,14 @@ def _read(bigwigs, single, chroms, starts, width, out, n_jobs, missing,
 	n, width = windows.n, windows.width
 
 	shape = (n, width) if single else (n, len(bigwigs), width)
+	if device is not None:
+		from ._cuda import _read_bigwig_on_device
+		# The same read into a pinned host array, four frames further from the
+		# caller that its warnings name.
+		return _read_bigwig_on_device(bigwigs[0], device, shape, dtype, out,
+			lambda host: _read(bigwigs, single, chroms, starts, width, host,
+				n_jobs, missing, keep_nan, engine, oob, dtype, cast, return_counts,
+				stacklevel=stacklevel + 4))
 	if out is None:
 		out = numpy.empty(shape, dtype=dtype)
 	elif not isinstance(out, numpy.ndarray):
@@ -840,7 +897,7 @@ def _read(bigwigs, single, chroms, starts, width, out, n_jobs, missing,
 
 	windows.check_range()
 	for bigwig in bigwigs:
-		bigwig._warn_absent(windows, missing, stacklevel=3)
+		bigwig._warn_absent(windows, missing, stacklevel=stacklevel)
 
 	out3 = out.reshape(n, 1, width) if single else out
 	if conversion.mode == _INTEGER and numpy.isnan(oob):
@@ -851,10 +908,10 @@ def _read(bigwigs, single, chroms, starts, width, out, n_jobs, missing,
 				"windows run past the end of their chromosome; pass oob=0.0 or "
 				"another number.".format(dtype))
 		reads = [_Read(bigwig, windows, out3, i, missing, decoder, keep_nan,
-			numpy.float32(0), conversion) for i, bigwig in enumerate(bigwigs)]
+			numpy.float32(0), conversion, n_jobs / len(bigwigs)) for i, bigwig in enumerate(bigwigs)]
 	else:
 		reads = [_Read(bigwig, windows, out3, i, missing, decoder, keep_nan,
-			oob, conversion) for i, bigwig in enumerate(bigwigs)]
+			oob, conversion, n_jobs / len(bigwigs)) for i, bigwig in enumerate(bigwigs)]
 
 	_run(reads, n_jobs)
 
@@ -1001,7 +1058,8 @@ def read_bigwig(bigwigs: str | os.PathLike | BigWigReader | list | tuple,
 	width: int, out: numpy.ndarray | None = None, n_jobs: int = 8,
 	missing: float = 0.0, keep_nan: bool = False, *, oob: float = numpy.nan,
 	engine: str = 'auto', dtype=None, cast: str = 'raise',
-	return_counts: bool = False) -> numpy.ndarray | tuple:
+	return_counts: bool = False, device: str | int | None = None
+	) -> numpy.ndarray | tuple:
 	"""Read the per-base values of many windows of one width from bigWigs.
 
 	Given one bigWig, this reads the windows as `BigWigReader.read` does, into
@@ -1075,6 +1133,11 @@ def read_bigwig(bigwigs: str | os.PathLike | BigWigReader | list | tuple,
 	return_counts: bool, optional
 		Whether to return the bases capped and the bases rounded, summed over
 		every file; see `BigWigReader.read`. Default is False.
+	device: str, int or None, optional
+		A GPU to land the output on, as a `cupy.ndarray`; see
+		`BigWigReader.read`. The pinned buffer is kept on the first file's
+		reader, so pass readers rather than paths to read in a loop. Default
+		is None.
 
 
 	Returns
@@ -1103,4 +1166,4 @@ def read_bigwig(bigwigs: str | os.PathLike | BigWigReader | list | tuple,
 	files = [bigwig if isinstance(bigwig, BigWigReader) else BigWigReader(
 		bigwig) for bigwig in files]
 	return _read(files, single, chroms, starts, width, out, n_jobs, missing,
-		keep_nan, engine, oob, dtype, cast, return_counts)
+		keep_nan, engine, oob, dtype, cast, return_counts, device)

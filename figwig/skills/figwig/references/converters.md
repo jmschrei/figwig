@@ -48,6 +48,8 @@ figwig info k562.fw [-b]                                                        
   `-t`, `-l`; a chromosome the file lacks is dropped with a warning.
 - Values equal `read_bigwig(..., missing=0.0, keep_nan=True)` on the
   bigWig: uncovered bases 0, NaN intervals NaN (the track is then float32).
+- A file records one `--missing`: `--append` uses it and refuses another, and
+  `merge` refuses files that record different ones.
 - `--missing nan` makes uncovered bases NaN too, for tracks whose zeros are
   measurements (methylation, conservation) or whose explicit 0.0 intervals
   must survive (fold change, p-value): `bw2fw` then `fw2bw` with `--missing

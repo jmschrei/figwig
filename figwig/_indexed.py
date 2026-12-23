@@ -952,7 +952,7 @@ def _bam2fw_coverage(args, chrom_sizes, cores, tracks, groups):
 	def writer_for(n_jobs=cores):
 		return FigWigWriter(args.name + '.fw', chrom_sizes, tracks,
 			genome=args.genome, tile=args.tile, groups=groups, level=args.level,
-			n_jobs=n_jobs, zooms=args.zooms)
+			n_jobs=n_jobs, zooms=args.zooms, summary_index=args.summary_index)
 
 	if args.read_depth:
 		try:

@@ -19,6 +19,10 @@ import figwig
 import figwig._kernels
 import figwig.writer
 
+from figwig import BigWigReader
+from figwig import BigWigWriter
+from figwig import write_bigwig
+
 # pyBigWig, the writer's byte-for-byte oracle, does not build on Windows, so
 # the tests that compare against it run everywhere else.
 if sys.platform != 'win32':
@@ -1543,3 +1547,48 @@ def test_zoom_pending_records_own_their_memory():
 	assert zoom.pending_ints.base is None
 	assert zoom.pending_floats.base is None
 	assert len(zoom.pending_ints) < figwig.writer._ZOOM_BLOCK_RECORDS
+
+
+##
+# Writes that must not leave wrong or broken files
+
+
+@pytest.mark.parametrize('other', ['d.bw', './d.bw'])
+def test_write_bigwig_refuses_one_path_twice(tmp_path, monkeypatch, other):
+	monkeypatch.chdir(tmp_path)
+	values = numpy.ones((1, 2, 10), dtype=numpy.float32)
+	with pytest.raises(ValueError, match='different files'):
+		write_bigwig(['d.bw', other], {'chr1': 100}, ['chr1'], [0], values)
+	assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize('n_jobs', [1, 8])
+def test_a_failed_write_cannot_be_closed_into_a_file(tmp_path, monkeypatch,
+	n_jobs):
+	def full(self):
+		raise OSError(28, 'No space left on device')
+
+	writer = BigWigWriter(tmp_path / 'a.bw', {'chr1': 100_000}, n_jobs=n_jobs)
+	monkeypatch.setattr(BigWigWriter, '_flush_if_full', full)
+	with pytest.raises(OSError):
+		writer.write('chr1', [0], numpy.ones((1, 1000), dtype=numpy.float32))
+	with pytest.raises(ValueError, match='nothing was saved'):
+		writer.write('chr1', [5000], numpy.ones((1, 10), dtype=numpy.float32))
+	with pytest.raises(ValueError, match='nothing was saved'):
+		writer.close()
+
+
+def test_scattered_zeros_do_not_cut_windows_into_small_blocks(tmp_path):
+	"""A block every few dozen bases made a larger file that was many times
+	slower to write and read."""
+
+	rng = numpy.random.default_rng(0)
+	values = rng.gamma(2, 1, (1, 200_000)).astype(numpy.float32)
+	values[rng.random(values.shape) < 0.05] = 0
+	path = str(tmp_path / 'a.bw')
+	write_bigwig(path, {'chr1': 200_000}, ['chr1'], [0], values)
+
+	reader = BigWigReader(path)
+	assert len(reader._get_index()['starts']) < 200
+	numpy.testing.assert_array_equal(reader.read(['chr1'], [0], 200_000),
+		values)

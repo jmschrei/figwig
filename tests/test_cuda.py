@@ -6,13 +6,18 @@
 
 import pickle
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy
 import pytest
 
 import figwig._cuda
+from figwig import BigWigReader
 from figwig import FigWigReader
 from figwig import FigWigWriter
+from figwig import read_bigwig
 from figwig import read_figwig
+from figwig import write_bigwig
 from figwig import write_figwig
 
 from .test_figwig import reference_tracks
@@ -226,3 +231,81 @@ def test_dtypes_and_counts_on_the_device(fw, route):
 	with pytest.raises(ValueError, match="NaN, which uint8 does not hold"):
 		reader.read('chr1', [700], 100, tracks='signal', dtype='uint8',
 			cast='round', device='cuda')
+
+
+##
+# bigWig reads, and reads on several threads
+
+
+@pytest.fixture(scope='module')
+def bigwigs(tmp_path_factory):
+	directory = tmp_path_factory.mktemp('cuda_bw')
+	rng = numpy.random.default_rng(0)
+	paths = [str(directory / name) for name in ('a.bw', 'b.bw')]
+	for path in paths:
+		values = rng.integers(0, 5, (1, 8000)).astype(numpy.float32)
+		write_bigwig(path, {'chr1': 10_000, 'chr2': 10_000}, ['chr1'], [0],
+			values)
+	return paths
+
+
+def test_bigwig_reads_match_the_cpu(bigwigs):
+	reader = BigWigReader(bigwigs[0])
+	chroms, starts = ['chr1', 'chr1', 'chr2'], [0, 9990, 5]
+	for kwargs in ({}, {'dtype': 'float16'}, {'dtype': 'uint8', 'cast': 'round',
+			'oob': 0.0}, {'keep_nan': True, 'n_jobs': 1}):
+		assert_same(reader.read(chroms, starts, 64, device='cuda', **kwargs),
+			reader.read(chroms, starts, 64, **kwargs))
+		assert_same(read_bigwig(bigwigs, chroms, starts, 64, device=0, **kwargs),
+			read_bigwig(bigwigs, chroms, starts, 64, **kwargs))
+	assert reader.read([], [], 64, device='cuda').shape == (0, 64)
+
+
+def test_bigwig_out_and_counts_on_the_device(bigwigs):
+	reader = BigWigReader(bigwigs[0])
+	out = cupy.zeros((2, 64), cupy.uint8)
+	got, capped, rounded = reader.read(['chr1'] * 2, [0, 100], 64, out=out,
+		dtype='uint8', cast='round', return_counts=True, device='cuda')
+	assert got is out and (capped, rounded) == (0, 0)
+	assert_same(got, reader.read(['chr1'] * 2, [0, 100], 64, dtype='uint8',
+		cast='round'))
+	for bad in (numpy.zeros((2, 64), numpy.float32), cupy.zeros((2, 32),
+			cupy.float32)):
+		with pytest.raises(ValueError, match='out must be a C-contiguous cupy'):
+			reader.read(['chr1'] * 2, [0, 100], 64, out=bad, device='cuda')
+	copy = pickle.loads(pickle.dumps(reader))
+	assert '_pinned' not in copy.__dict__
+
+
+def test_bigwig_device_warnings_name_the_caller(bigwigs):
+	with pytest.warns(UserWarning) as caught:
+		BigWigReader(bigwigs[0]).read(['chrX'], [0], 8, device='cuda')
+	assert caught[0].filename == __file__
+
+
+@pytest.mark.parametrize('kind', ['bigwig', 'dense', 'binned'])
+def test_threads_reading_onto_the_device_get_their_own_values(fw, bigwigs, kind,
+	monkeypatch):
+	"""Each read in flight needs a pinned buffer of its own."""
+
+	monkeypatch.setattr(figwig._cuda, '_SCATTER_DENSITY', 0.0)
+	rng = numpy.random.default_rng(1)
+	if kind == 'bigwig':
+		reader, chrom, kwargs = BigWigReader(bigwigs[0]), 'chr1', {}
+	else:
+		reader, chrom = FigWigReader(fw), 'chr1'
+		kwargs = {'dtype': 'float32'}
+		if kind == 'binned':
+			kwargs['bins'] = 8
+	starts = [rng.integers(0, 3000, 64) for _ in range(8)]
+	expected = [reader.read([chrom] * 64, s, 1024, n_jobs=1, **kwargs) for s in
+		starts]
+
+	def read(k):
+		i = k % len(starts)
+		got = reader.read([chrom] * 64, starts[i], 1024, n_jobs=1, device='cuda',
+			**kwargs)
+		return numpy.array_equal(cupy.asnumpy(got), expected[i], equal_nan=True)
+
+	with ThreadPoolExecutor(4) as pool:
+		assert all(pool.map(read, range(160)))

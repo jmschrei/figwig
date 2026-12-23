@@ -50,7 +50,8 @@ with FigWigWriter("k562.fw", chrom_sizes, tracks, genome="hg38") as writer:
   ones on a chromosome, and a group cannot return to a chromosome it left;
   in track order later calls also take chromosomes in `chrom_sizes` order.
   A window may run past its chromosome's end only where its values are NaN
-  or 0. A call that raises writes nothing.
+  or 0. A call refused by these rules writes nothing; a write that fails
+  partway closes the writer and saves nothing.
 - `write` with `ends=` (intervals) encodes on the pool as windows do; only
   a tile an earlier call left open, or that the call leaves open, is
   encoded on the calling thread.

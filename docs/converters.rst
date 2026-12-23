@@ -87,7 +87,9 @@ costs a compressed
 file little (0.4% on nine chr22 annotation tracks, nothing measurable on
 a genome-wide fold-change track) and doubles an uncompressed one. The
 convention is recorded as the file's ``missing`` attribute (``'0.0'``,
-``'nan'`` or the value given), which ``fw2bw`` follows by default. A value
+``'nan'`` or the value given), which ``fw2bw`` follows by default.
+``--append`` writes the new tracks by the file's value and refuses another.
+A value
 is equal as a number: -0.0 reads as 0. A bigWig holding an infinite value,
 as some ENCODE signal p-value tracks do, is refused with a message, since
 no figwig file holds one; clip it first. An empty cell of the table is no
@@ -353,7 +355,9 @@ merged tracks, not copied.
 The output may be one of the inputs, and no other existing file
 unless ``-f`` is given. ``-g`` records a reference genome; without it the
 merged file takes the genome the files name, and files that name different
-genomes are refused. The first file's attributes are kept.
+genomes are refused. The first file's attributes are kept. Files that record
+different ``missing`` values are refused, since ``fw2bw`` writes every track
+of a file by one.
 
 figwig info
 -----------

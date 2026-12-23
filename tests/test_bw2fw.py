@@ -476,3 +476,39 @@ def test_bigwigs_of_several_groups_cut_into_pieces(tmp_path, many_bigwigs,
 	main(['bw2fw', '-o', pieces, '-t', '1024', '-p', '4'] + paths)
 	with open(whole, 'rb') as a, open(pieces, 'rb') as b:
 		assert a.read() == b.read()
+
+
+def test_a_nonzero_missing_value_at_odd_chromosome_lengths(tmp_path):
+	sizes = {'chr1': 70_000, 'chr2': 65_537}
+	paths = [str(tmp_path / 'a.bw'), str(tmp_path / 'b.bw')]
+	values = numpy.ones((1, 10), dtype=numpy.float32)
+	write_bigwig(paths[0], sizes, ['chr1'], [0], values)
+	write_bigwig(paths[1], sizes, ['chr2'], [0], values)
+	out = str(tmp_path / 'm.fw')
+	main(['bw2fw', '-o', out, '--missing', '2.5'] + paths)
+
+	reader = FigWigReader(out)
+	for chrom, length in sizes.items():
+		y = reader.read([chrom], [0], length, dtype='float32')[0]
+		for k, path in enumerate(paths):
+			assert_identical(y[k], read_bigwig(path, chrom, [0], length,
+				missing=2.5)[0])
+
+
+def test_append_keeps_the_recorded_missing_value(tmp_path, bigwigs):
+	out = str(tmp_path / 'grow.fw')
+	main(['bw2fw', '-o', out, '--missing', 'nan', bigwigs[0]])
+	main(['bw2fw', '-o', out, '--append', bigwigs[1]])
+	reader = FigWigReader(out)
+	assert reader.attributes['missing'] == 'nan'
+	assert_identical(reader.read('chr1', [0], 5000, tracks=1, dtype='float32'),
+		read_bigwig(bigwigs[1], 'chr1', [0], 5000, missing=numpy.nan))
+	with pytest.raises(SystemExit, match='differs from the nan'):
+		main(['bw2fw', '-o', out, '--append', '--missing', '0', bigwigs[2]])
+
+
+def test_append_takes_a_negative_zero_as_the_recorded_zero(tmp_path, bigwigs):
+	out = str(tmp_path / 'grow.fw')
+	main(['bw2fw', '-o', out, bigwigs[0]])
+	main(['bw2fw', '-o', out, '--append', '--missing', '-0.0', bigwigs[1]])
+	assert FigWigReader(out).attributes['missing'] == '0.0'

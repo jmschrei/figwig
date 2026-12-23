@@ -16,6 +16,8 @@ import numpy
 import pytest
 import scipy.sparse
 
+from numpy.testing import assert_array_equal
+
 import figwig
 import figwig.figwig
 import figwig._cast
@@ -5883,3 +5885,171 @@ def test_bigwig_and_figwig_refuse_alike(alike, dtype):
 		alike[0].read('chr1', [0], 200, dtype=dtype)
 	with pytest.raises(ValueError, match="cast='round'"):
 		alike[1].read('chr1', [0], 200, tracks='v', dtype=dtype)
+
+
+##
+# Writes that must not leave wrong or unreadable files
+
+
+@pytest.mark.parametrize('order', ['positions', 'tracks'])
+@pytest.mark.parametrize('n_jobs', [1, 8])
+def test_write_sparse_keeps_no_reference_to_values(tmp_path, order, n_jobs):
+	n = 100_000
+	values = numpy.ones(n, dtype=numpy.float64)
+	path = tmp_path / 'a.fw'
+	with FigWigWriter(path, {'chr1': n}, ['t0'], order=order,
+			n_jobs=n_jobs) as writer:
+		writer.write_sparse('chr1', numpy.arange(n), 't0', values)
+		values[:] = 7
+
+	y = FigWigReader(path).read(['chr1'], [0], n, tracks='t0')
+	assert_array_equal(y, numpy.ones((1, n)))
+
+
+@pytest.mark.parametrize('chroms', ['ACB', 'BAC'])
+@pytest.mark.parametrize('method', ['write', 'write_sparse'])
+@pytest.mark.parametrize('n_jobs', [1, 8])
+def test_chromosomes_written_out_of_order_read_back(tmp_path, chroms, method,
+	n_jobs):
+	path = tmp_path / 'a.fw'
+	sizes = {'A': 100_000, 'B': 100_000, 'C': 100_000}
+	with FigWigWriter(path, sizes, ['t0'], n_jobs=n_jobs) as writer:
+		for chrom in chroms:
+			value = 1 + 'ABC'.index(chrom)
+			if method == 'write':
+				writer.write(chrom, [0], numpy.full((1, 1, 10), value,
+					dtype=numpy.float32))
+			else:
+				writer.write_sparse(chrom, numpy.arange(10), 't0',
+					numpy.full(10, value))
+
+	y = FigWigReader(path).read(['A', 'B', 'C'], [0, 0, 0], 10, tracks='t0')
+	assert_array_equal(y, numpy.repeat([[1], [2], [3]], 10, axis=1))
+
+
+def test_entries_on_both_sides_of_a_held_tile_read_back(tmp_path):
+	path = tmp_path / 'a.fw'
+	with FigWigWriter(path, {'chr1': 1000}, ['t0'], tile=16) as writer:
+		writer.write_sparse('chr1', [20], 't0', [2])
+	with FigWigWriter(path, {'chr1': 1000}, None, tile=16, append=True) as writer:
+		writer.write_sparse('chr1', [0, 40], 't0', [1, 3])
+
+	y = FigWigReader(path).read(['chr1'], [0], 48, tracks='t0')[0]
+	assert_array_equal(numpy.flatnonzero(y), [0, 20, 40])
+	assert_array_equal(y[[0, 20, 40]], [1, 2, 3])
+
+
+@pytest.mark.parametrize('how', ['add_file', 'append'])
+def test_entries_in_an_empty_tile_of_an_adopted_run_read_back(tmp_path, how):
+	"""A run holds empty tiles too, and entries written to one later must not
+	lie in a run of their own inside it."""
+
+	source = tmp_path / 'source.fw'
+	with FigWigWriter(source, {'chr1': 1000, 'chr2': 1000}, ['t0'],
+			tile=16) as writer:
+		writer.write_sparse('chr1', [0, 80, 960], 't0', [1, 4, 5])
+		writer.write_sparse('chr2', [40], 't0', [6])
+
+	path = source if how == 'append' else tmp_path / 'a.fw'
+	with FigWigWriter(path, {'chr1': 1000, 'chr2': 1000},
+			None if how == 'append' else [], tile=16,
+			append=how == 'append') as writer:
+		if how == 'add_file':
+			writer.add_file(source)
+		writer.write_sparse('chr1', [32], 't0', [2])
+		writer.write_sparse('chr1', [48, 992], 't0', [3, 7])
+		writer.write_sparse('chr2', [0], 't0', [8])
+
+	reader = FigWigReader(path)
+	y = reader.read(['chr1', 'chr2'], [0, 0], 1000, tracks='t0')
+	expected = numpy.zeros((2, 1000))
+	expected[0, [0, 32, 48, 80, 960, 992]] = [1, 2, 3, 4, 5, 7]
+	expected[1, [0, 40]] = [8, 6]
+	assert_array_equal(y, expected)
+
+
+def test_a_write_that_fails_while_add_file_drains_saves_nothing(tmp_path,
+		monkeypatch):
+	source = tmp_path / 'source.fw'
+	write_figwig(source, {'chr1': 100}, ['s'], 'chr1', [0], numpy.ones((1, 1, 10)))
+
+	def full(self):
+		raise OSError(28, 'No space left on device')
+
+	writer = FigWigWriter(tmp_path / 'a.fw', {'chr1': 100}, ['t0'])
+	monkeypatch.setattr(FigWigWriter, '_drain', full)
+	with pytest.raises(OSError):
+		writer.add_file(source)
+	with pytest.raises(ValueError, match='nothing was saved'):
+		writer.close()
+	assert os.listdir(tmp_path) == ['source.fw']
+
+
+def test_a_damaged_file_refused_by_add_file_leaves_the_writer_usable(tmp_path,
+		monkeypatch):
+	source = tmp_path / 'source.fw'
+	write_figwig(source, {'chr1': 100}, ['s'], 'chr1', [0], numpy.ones((1, 1, 10)))
+
+	def damaged(self, g):
+		raise ValueError('damaged')
+
+	path = tmp_path / 'a.fw'
+	with FigWigWriter(path, {'chr1': 100}, ['t0']) as writer:
+		writer.write_sparse('chr1', [5], 't0', [1])
+		with monkeypatch.context() as patch:
+			patch.setattr(FigWigReader, '_group_index', damaged)
+			with pytest.raises(ValueError, match='damaged'):
+				writer.add_file(source)
+
+	assert FigWigReader(path).read(['chr1'], [0], 10, tracks='t0').sum() == 1
+
+
+def test_a_failed_write_saves_nothing(tmp_path, monkeypatch):
+	def full(self, data):
+		raise OSError(28, 'No space left on device')
+
+	path = tmp_path / 'a.fw'
+	writer = FigWigWriter(path, {'chr1': 100_000}, ['t0'], n_jobs=1)
+	monkeypatch.setattr(FigWigWriter, '_put', full)
+	values = numpy.ones((1, 1, 50_000), dtype=numpy.float32)
+	with pytest.raises(OSError):
+		writer.write('chr1', [0], values)
+	with pytest.raises(ValueError, match='nothing was saved'):
+		writer.write('chr1', [50_000], values)
+	with pytest.raises(ValueError, match='nothing was saved'):
+		writer.close()
+	assert os.listdir(tmp_path) == []
+
+
+def test_a_refused_write_leaves_the_writer_usable(tmp_path):
+	path = tmp_path / 'a.fw'
+	with FigWigWriter(path, {'chr1': 100}, ['t0']) as writer:
+		with pytest.raises(ValueError):
+			writer.write_sparse('chr1', [200], 't0', [1])
+		writer.write_sparse('chr1', [5], 't0', [1])
+
+	assert FigWigReader(path).read(['chr1'], [0], 10, tracks='t0').sum() == 1
+
+
+def test_the_partial_file_is_removed_when_closing_it_fails(tmp_path):
+	class Full:
+		def __init__(self, file):
+			self.file = file
+
+		def close(self):
+			self.file.close()
+			raise OSError(28, 'No space left on device')
+
+	writer = FigWigWriter(tmp_path / 'a.fw', {'chr1': 100}, ['t0'], n_jobs=1)
+	writer._file = Full(writer._file)
+	writer._abandon()
+	assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize('order', ['positions', 'tracks'])
+def test_a_start_near_the_int64_limit_is_refused(tmp_path, order):
+	with FigWigWriter(tmp_path / 'a.fw', {'chr1': 100}, ['t0'],
+			order=order) as writer:
+		with pytest.raises(ValueError):
+			writer.write('chr1', [2 ** 63 - 5], numpy.ones((1, 1, 10)))
+		writer.write_sparse('chr1', [5], 't0', [1])

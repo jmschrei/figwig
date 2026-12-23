@@ -88,8 +88,9 @@ Reading the same files repeatedly
 A path given to ``read_bigwig`` is opened, and its data index read, on every
 call. To read the same files repeatedly, pass ``BigWigReader`` objects
 instead, which keep their indexes. Both functions take ``out=``, a writeable,
-C-contiguous float32 array of the result's shape to fill rather than
-allocate a new one each time:
+C-contiguous array of the result's shape and ``dtype``, float32 by default, to
+fill rather than allocate a new one each time. A reader refuses a file that has
+been replaced or rewritten at its path since it was opened:
 
 .. code-block:: python
 
@@ -206,6 +207,30 @@ window runs past the end of its chromosome: pass ``oob=0.0``. The
 ``missing`` and ``oob`` values are stored and counted as a value read is.
 figwig files take the same ``dtype``, ``cast`` and ``return_counts``; see
 :doc:`figwig`.
+
+Reading onto a GPU
+------------------
+
+``device="cuda"`` (or ``"cuda:1"``, or a device index) on ``BigWigReader.read``
+or ``read_bigwig`` gives the output as a ``cupy.ndarray`` in that GPU's memory,
+and needs the ``cuda`` extra (:doc:`figwig` says which CuPy to install):
+
+.. code-block:: python
+
+    import torch
+    from figwig import BigWigReader
+
+    reader = BigWigReader("ENCFF830RWF.bigWig")
+    y = reader.read(["chr1"] * 4, [1000000, 1001000, 1002000, 1003000], 1000,
+        device="cuda")
+    y = torch.from_dlpack(y)      # no copy
+
+The file is read and decoded on the CPU into a pinned host buffer, copied to the
+device, and the device's stream is synchronized before the array is returned.
+The buffer is kept on the reader for the next read of the same shape, so in a
+loop pass ``BigWigReader`` objects rather than paths; ``read_bigwig`` keeps it
+on the first one. ``out=`` takes a cupy array of the output's shape and
+``dtype``. Reads on several threads each use a buffer of their own.
 
 Binned values
 -------------

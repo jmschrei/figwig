@@ -88,9 +88,16 @@ call (`numpy.char.add("chr", chroms)`) rather than renaming your tables.
 A path given to `read_bigwig` opens the file and reads its index on every
 call; a `BigWigReader` reads the index on its first `read` and keeps it, so
 in a loop open the readers once and pass them. `out=` must be a writeable,
-C-contiguous float32 array of the result's shape; a read that raises on an
+C-contiguous array of the result's shape and `dtype`; a read that raises on an
 unreadable block may already have written other rows into it. One reader
 can be read from several threads and holds no open file between reads.
+
+## GPU
+
+`device="cuda"` on `read` or `read_bigwig` returns a `cupy.ndarray` (needs
+`figwig[cuda]`); `torch.from_dlpack(y)` takes it without a copy. The pinned
+buffer is kept on the (first) reader, so pass readers, not paths, in a loop.
+`out=` is then a cupy array.
 
 ## PyTorch
 

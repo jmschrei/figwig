@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import sys
 import zlib
@@ -75,6 +76,12 @@ _SEGMENT_BASES = 1 << 16
 # about 8 of zlib's own.
 _BLOCK_BYTES = 64
 
+# What starting a run of fixedStep bases is charged, more than the block's
+# bytes: windows with a few percent of their bases missing would otherwise be
+# cut into a block every few dozen bases, each one planned, compressed and
+# inflated on its own, for no smaller a file.
+_RUN_BYTES = 3 * _BLOCK_BYTES
+
 # The data blocks read back in one task to build the zoom levels, the most
 # of these chunks read past the one the slowest level is on, and the zoom
 # blocks compressed in one task.
@@ -94,7 +101,7 @@ _DBL_MIN = sys.float_info.min
 # bedGraph stretch. An item's share of its block's bytes is included.
 _COSTS = numpy.array([
 	4 * _ITEM_WORDS[_FIXEDSTEP] + _BLOCK_BYTES / _BLOCK_ITEMS[_FIXEDSTEP],
-	_BLOCK_BYTES,
+	_RUN_BYTES,
 	4 * _ITEM_WORDS[_VARSTEP] + _BLOCK_BYTES / _BLOCK_ITEMS[_VARSTEP],
 	4 * _ITEM_WORDS[_BEDGRAPH] + _BLOCK_BYTES / _BLOCK_ITEMS[_BEDGRAPH]])
 
@@ -463,6 +470,33 @@ def _joined(arrays):
 	return arrays[0] if len(arrays) == 1 else numpy.concatenate(arrays)
 
 
+def _all_or_nothing(method):
+	"""Give up the file when a method of BigWigWriter or FigWigWriter raises
+	after it began to change it: what it has written may be part of the call,
+	or lie where the index does not say, so the writer is closed without
+	finishing the file, and close raises. A call refused by its checks leaves
+	the writer usable."""
+
+	@functools.wraps(method)
+	def wrapped(self, *args, **kwargs):
+		if self._failed:
+			raise ValueError(_FAILED)
+		self._mutating = False
+		try:
+			return method(self, *args, **kwargs)
+		except BaseException:
+			if self._mutating:
+				self._failed = True
+				self._abandon()
+			raise
+
+	return wrapped
+
+
+_FAILED = ("an earlier write failed, so the writer is closed and nothing was "
+	"saved.")
+
+
 class BigWigWriter:
 	"""Write a bigWig file, a batch of windows or intervals at a time, on
 	several threads.
@@ -551,6 +585,8 @@ class BigWigWriter:
 	def __init__(self, path: str | os.PathLike, chrom_sizes: dict | list,
 		zooms: int = 10, level: int = 6, engine: str = 'auto', n_jobs: int = 8):
 		self._file = None
+		self._failed = False
+		self._mutating = False
 		self._pool = None
 		self._planner = None
 		self._summarizer = None
@@ -632,9 +668,13 @@ class BigWigWriter:
 		self._pending.clear()
 		self._run = None
 		if self._file is not None:
-			self._file.close()
+			try:
+				self._file.close()
+			except OSError:
+				pass
 			self._file = None
 
+	@_all_or_nothing
 	def write(self, chroms: str | list[str] | numpy.ndarray, starts: list[int] |
 		numpy.ndarray, values, ends: list[int] | numpy.ndarray | None = None,
 		missing: float = 0.0):
@@ -668,7 +708,8 @@ class BigWigWriter:
 		varStep for scattered bases; or bedGraph for stretches of one value.
 		Intervals are written as bedGraph sections, as they are given.
 
-		A call that raises writes nothing.
+		A call refused for its arguments writes nothing. A write that fails
+		partway closes the writer and saves nothing.
 
 
 		Parameters
@@ -829,6 +870,7 @@ class BigWigWriter:
 					"must not overlap.".format(describe(j), starts[k], item, i,
 					stops[k - 1]))
 
+		self._mutating = True
 		if ends is None:
 			self._write_windows(tids, starts, values, order, missing)
 		else:
@@ -1085,6 +1127,8 @@ class BigWigWriter:
 		"""Write what is left, the index, the zoom levels and the header, and
 		close the file. Calling it again does nothing."""
 
+		if self._failed:
+			raise ValueError(_FAILED)
 		if self._file is None:
 			return
 
@@ -1654,6 +1698,10 @@ def write_bigwig(paths: str | os.PathLike | list | tuple,
 			raise ValueError("values must have one channel per path, of shape "
 				"(n, {}{}), not {}.".format(len(files), '' if ends is not None else
 				', width', values.shape))
+
+	if len({os.path.realpath(path) for path in files}) < len(files):
+		raise ValueError("paths must be different files; a channel written to "
+			"another's path would replace it.")
 
 	for i, path in enumerate(files):
 		with BigWigWriter(path, chrom_sizes, zooms=zooms, level=level,

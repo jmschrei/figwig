@@ -115,7 +115,9 @@ windows of 2,048 bases over 48 tracks are 3.2 GB as float32, which a copy
 from ordinary memory moves at 5 to 10 GB/s while the read itself takes
 under 0.1 s on 8 threads. A read into pinned memory skips the copy into
 a staging buffer, the transfer then runs at the bus's rate (20 to 25 GB/s
-on PCIe 4 or 5) and overlaps with the next read, and reading as ``uint8``
+on PCIe 4 or 5) and overlaps with the next read; a loop then needs a second
+buffer, or waits for the copy (``torch.cuda.synchronize()``), before it reads
+into the first again, and reading as ``uint8``
 or ``uint16`` where the tracks allow it moves a quarter or half the
 bytes, cast to float on the device. A ``DataLoader`` with
 ``pin_memory=True`` makes one more copy from the worker's array; passing
@@ -124,7 +126,8 @@ the pinned buffer as ``out`` is the shorter path.
 A ``FigWigReader`` reads the file's tables and metadata when it is opened,
 and each group's index on the first read that touches it, after which the
 index is kept, 21 bytes per tile of the genome per group. A read uses one
-thread per 64 chunks it touches, up to ``n_jobs``, and no more than its
+thread per 64 chunks it touches, or per 128 KB of them before compression,
+up to ``n_jobs``, and no more than its
 bytes keep busy (:doc:`threads`), and keeps its threads between reads, so
 a read of 64 windows runs on the calling thread and a read of 8,192 on 8.
 A reader checks on every read that the file at its
@@ -487,8 +490,9 @@ time. Items may come in any order within a call but must not overlap, and
 within each group a call's items come after earlier calls' on the same
 chromosome; a group may move to another chromosome in any order but cannot
 return to one it has left. A window may run past the end of its chromosome
-only where its values are NaN or 0. A base that is not written is 0, and a
-call that raises writes nothing.
+only where its values are NaN or 0. A base that is not written is 0. A call
+refused by these rules writes nothing; a write that fails partway closes
+the writer and saves nothing.
 
 ``tracks`` are names, or dicts with a ``name``, an optional ``dtype`` and
 any JSON-serializable attributes; NaN is not JSON and is refused, and
