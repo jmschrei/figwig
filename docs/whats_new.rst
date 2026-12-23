@@ -24,6 +24,11 @@ Reading
 
 	- A read of distinct tracks from a file in position order no longer builds a dict of them, which took about half of a small read of 100,000 tracks.
 
+Writing
+-------
+
+	- ``figwig bam2fw`` counts BED/tsv files of fragments whose lines are grouped by chromosome a chromosome at a time, with or without ``-c``, and ``--barcode-column`` keeps a large file's keys in ``TMPDIR``, where it held every fragment until the file ended, about 47 bytes each at the peak at ``-p 8``. On 200 million fragments at ``-p 8``, peak memory is 1.7 GB instead of 9.2 GB and the run takes 5.1 s instead of 7.3 s; with ``-c``, 2.3 GB instead of 9.8 GB in about the same time; with ``--barcode-column``, 4.2 GB instead of 14.7 GB, where memory still grows with the fragments. The file is the same bytes. Without ``--barcode-column``, a ``-s`` of more than 5,000 sequences is read as before, as are other inputs.
+
 Platforms
 ---------
 

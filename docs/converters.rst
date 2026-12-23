@@ -158,6 +158,24 @@ where entries would cost one per base; ``-c`` is not taken with
 ``--barcode-column``. Sorted, indexed BAM files of 128 MiB and 50,000
 mapped reads or more are read a region at a time on every core when ``-p``
 is 8 or more, as :doc:`bam2bw` describes, into tracks of the same values.
+BED/tsv files of fragments whose lines are grouped by chromosome, as a file
+sorted by chromosome and start is, are counted a chromosome at a time, with or
+without ``-c``, so that no fragment is held once its chromosome is written: a
+chromosome is held as its keys, or once they are many as a dense array of
+4 bytes per base, and no more than two chromosomes are held at once; with
+``-c`` the runs of the one being written are held too. Holding every fragment
+takes about 47 bytes each at the peak with ``-p 8``. The chromosomes of a BGZF or
+uncompressed file are read in the order of ``-s``, whatever their order in the
+file. In a gzip file that is not BGZF, chromosomes out of that order mean the
+file is read twice, the second time keeping each chromosome in a temporary file
+until the file ends. A file is read as a whole if it returns to a chromosome it
+has left or has a line that only the per-line loop reads, is given with ``-mp``,
+with ``-r`` (other than with ``--barcode-column``) or beside a BAM, is a gzip
+file that is not BGZF beside other files at ``-p 2`` or more, or, without
+``--barcode-column``, has a ``-s`` of more than 5,000 sequences.
+With ``--barcode-column``, past 67 million recorded positions the keys are kept
+in a file per chromosome in ``TMPDIR``, 8 bytes each, so ``TMPDIR`` needs that
+much room.
 
 ``--barcode-column N`` writes a fragments file as one track per cell
 instead: column ``N`` (from 1; 4 in a Cell Ranger fragments file) holds
