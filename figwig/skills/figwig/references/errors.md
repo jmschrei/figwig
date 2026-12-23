@@ -1,7 +1,8 @@
 # Errors and warnings
 
-Messages are quoted up to the first value they fill in. A call that raises
-writes nothing; writers stay usable.
+Messages are quoted up to the first value they fill in. A call a writer's
+checks refuse writes nothing, and the writer stays usable; a write that fails
+partway, as on a full disk, closes it and saves nothing.
 
 ## Any call
 
@@ -22,12 +23,16 @@ writes nothing; writers stay usable.
 | `chroms must have one name per start, or be a single name.` | |
 | `out must be a writeable, C-contiguous float32 array of shape (n, width).` | a list of files needs `(n, len(files), width)` |
 | `FileNotFoundError` on an `https://` path | → download first |
+| `has been replaced or rewritten since this reader opened it` | the file at the path changed → open the reader again |
 | `UserWarning: N windows are on chromosomes not in X, and are 0.0 throughout: …` | no data there, or `1` against `chr1` → `set(chroms) - set(reader.chrom_sizes)` |
 
 ## Writing bigWigs
 
 | Message | Cause → fix |
 |---|---|
+| `an earlier write failed, so the writer is closed and nothing was saved` | fix the first error and write the file again |
+| `paths must be different files` | `write_bigwig` was given one path twice |
+| `records missing … and … records` (`merge`), `--missing … differs from` (`bw2fw --append`) | a file records one `missing` → convert with the same `--missing` |
 | `chromosome 'chr10' is written after 'chr9', but comes before it in chrom_sizes.` | calls not in `chrom_sizes` order (ENCODE's is name order) → loop over `writer.chrom_sizes`, or build `chrom_sizes` in writing order |
 | `window 0 on 'chr1' starts at 50, before the end of what was written on it before, 101.` | → sort batches by position |
 | `window 1 on 'chr1', at 5, starts before window 0 ends, at 10; they must not overlap.` | the full width counts even where values are `missing` or NaN → average overlaps, write single bases (`(n, 1)` values) or intervals |

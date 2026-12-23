@@ -16,7 +16,7 @@ Reading
 ``n_jobs`` is the most threads a read uses, 8 by default, and -1 gives one per
 CPU the process may run on. A read sorts its windows, finds the data blocks
 that they overlap in the file's index, and splits those blocks into batches of
-256. Each batch is read, decompressed and decoded on one thread, straight into
+256, or fewer, down to 32, where that would not give each thread one. Each batch is read, decompressed and decoded on one thread, straight into
 the windows' rows of the output, and a block that several windows of a batch
 share is decompressed once. A read therefore uses more threads only when its
 windows span more batches, and the result does not depend on ``n_jobs``.
@@ -50,9 +50,9 @@ but Windows, a batch is read, checked and inflated in one compiled call that
 holds no GIL. A read of fewer than one in 16 of a group's tracks, as one
 cell's of a file of thousands, checks only those tracks' offsets and passes
 over the chunks in which none of them has a base. A read uses one thread per
-64 chunks it touches, up to ``n_jobs``, since a read of a few dozen windows
-is done in under a millisecond and gains nothing from waking threads, and no
-more than one per 256 KiB of the chunks it decodes and per 2 MiB of a dense
+64 chunks it touches, or per 128 KB of them before compression where that
+gives more, up to ``n_jobs``, since a small read gains nothing from waking
+threads, and no more than one per 256 KiB of the chunks it decodes and per 2 MiB of a dense
 output it fills, but at least 4 where it asks for that many, since a read of
 a few hundred KB of chunks took longer on 16 or 32 threads than on 2 to 8,
 while a read summed per bin over fewer windows than threads keeps them all,

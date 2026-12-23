@@ -9,10 +9,16 @@ Release History
 Unreleased
 ==========
 
-These changes read bigWigs and figwig files into any integer type, float16, float32 or float64, storing each value in that type as it is decoded. They are back-compatible: a read without the new arguments gives the same values as in 0.3.2.
+These changes read bigWigs and figwig files into any integer type, float16, float32 or float64, storing each value in that type as it is decoded, read bigWigs onto a GPU, and fix cases that wrote or read wrong data without an error. A read without the new arguments gives the same values as in 0.3.2. Some calls that succeeded in 0.3.2 now raise; each is listed under Fixes.
 
 Reading
 -------
+
+	- ``BigWigReader.read`` and ``read_bigwig`` take ``device=``, which gives the output as a ``cupy.ndarray`` on that GPU, as figwig reads do. See :doc:`reading`.
+
+	- Figwig reads of a few large chunks use more threads: one per 128 KB of chunks before compression where that is more than one per 64 chunks. On 8 threads, 64 windows of 2,114 bp over 48 tracks in one group take 3.8 ms instead of 18.9 ms, and 16 windows over groups of 8 take 1.7 ms instead of 5.6 ms.
+
+	- BigWig reads of a few hundred windows are cut into enough tasks for their threads. On 8 threads, 128 windows of 2,114 bp take 2.5 ms instead of 5.4 ms from an ENCODE ATAC bigWig and 3.0 ms instead of 6.6 ms from a phyloP one. Some reads of a few dozen windows from files of small blocks, or from many files on many threads, take up to a few ms longer.
 
 	- ``BigWigReader.read``, ``read_bigwig``, ``FigWigReader.read`` and ``read_figwig`` take ``dtype``, ``cast`` and ``return_counts``, with the same rules for both kinds of file. Each value is stored in the output's type as it is decoded, so a uint8 or float16 read takes no more memory than its output, with no float32 or float64 copy on the way. An integer type that does not hold every value raises unless ``cast="round"``, which caps each value to the type's range and rounds it to the nearest integer, ties to even; a bigWig holds float32 values, so an integer read of one needs ``cast="round"``. float16 rounds each value to the nearest float16 and raises for one beyond +-65504 unless ``cast="round"`` caps it. ``return_counts=True`` also returns the number of bases capped and the number rounded. See :doc:`reading` and :doc:`figwig`.
 
@@ -26,6 +32,8 @@ Reading
 
 Writing
 -------
+
+	- ``BigWigWriter`` no longer cuts windows with a few percent of their bases missing into a block every few dozen bases. Writing 30 million bases of which 5% are 0 takes 0.56 s on 8 threads instead of 16.5 s, and the file is 209 MB instead of 252 MB; at 3% it takes 0.55 s instead of 10.3 s. Windows with 0.5% to 2% of their bases missing are written as before, and are still slow to write.
 
 	- ``figwig bam2fw`` counts BED/tsv files of fragments whose lines are grouped by chromosome a chromosome at a time, with or without ``-c``, and ``--barcode-column`` keeps a large file's keys in ``TMPDIR``, where it held every fragment until the file ended, about 47 bytes each at the peak at ``-p 8``. On 200 million fragments at ``-p 8``, peak memory is 1.7 GB instead of 9.2 GB and the run takes 5.1 s instead of 7.3 s; with ``-c``, 2.3 GB instead of 9.8 GB in about the same time; with ``--barcode-column``, 4.2 GB instead of 14.7 GB, where memory still grows with the fragments. The file is the same bytes. Without ``--barcode-column``, a ``-s`` of more than 5,000 sequences is read as before, as are other inputs.
 
@@ -52,6 +60,30 @@ Tests
 	- The tests of ``bam2bw`` are tables of flags and the counts they give, checked on every chromosome and strand, and tests that repeated a stricter one are gone. Damaged headers are now tested past their own checksum, each for the message that refuses it, and so is a file cut short while it is being read.
 
 	- The writer's comparison with pyBigWig's fixedStep files passes with pyBigWig 0.3.29 and later, which no longer put the end of each call's last block 6 bases past its last item. figwig never did, so there the whole files are now compared, and are the same bytes. ``uv.lock`` moves to pyBigWig 0.3.30, and CI's job with the lowest dependencies stays on 0.3.26.
+
+Fixes
+-----
+
+	- Figwig reads with ``device=`` from several threads on one reader shared a pinned buffer, and returned other threads' values.
+
+	- ``FigWigWriter.write_sparse`` kept a float64 array of sorted entries after returning, so that changing the array changed what was written.
+
+	- A figwig file in position order whose chromosomes were written out of order, such as ``chr1``, ``chr3``, ``chr2``, or that had entries written on both sides of a tile it already held, was saved and could not be opened.
+
+	- A ``BigWigReader`` whose file had been replaced or rewritten returned values from the wrong places. It now raises.
+
+	- A write that failed partway, as on a full disk, left the writer usable, and ``close`` then saved a broken or partial file. The writer now closes, ``close`` raises, and nothing is saved; a ``BigWigWriter`` leaves an unfinished file at its path, as for any exception in its ``with`` block.
+
+	- ``write_bigwig`` given one path twice kept only the last channel. It now raises.
+
+	- ``figwig merge`` kept the first file's ``missing`` attribute, by which ``fw2bw`` then wrote every track. It now refuses files that record different values, and ``bw2fw --append`` writes the new tracks by the file's value and refuses another.
+
+	- ``figwig fw2bw`` could give two tracks one file name, and ``figwig bw2fw --missing`` with a nonzero number failed where a chromosome a bigWig lacks is not a multiple of 65,536 bases long.
+
+	- ``figwig bam2fw -c --summary-index`` wrote no index for large BAMs.
+
+	- A window starting near 2**63 was accepted by a track-order writer, which saved an unreadable file.
+
 
 Version 0.3.2
 =============

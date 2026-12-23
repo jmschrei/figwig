@@ -6,11 +6,12 @@ stable, and the last section measures the numbers where they matter.
 ## Reading
 
 - bigWigs: a read sorts its windows, finds the data blocks they touch and
-  splits them into batches of 256, one per thread, up to `n_jobs`. A read
-  of a few hundred windows gets one or two threads whatever `n_jobs` is;
+  splits them into batches of 256, or as few as 32 to give each of `n_jobs`
+  threads one. A read of a few dozen windows gets one or two threads;
   reading every window in one call gains up to 8 to 32 threads. A reused
   reader beats a path, which re-reads the index on every call.
-- figwig files: one thread per 64 chunks touched, up to `n_jobs`, but no
+- figwig files: one thread per 64 chunks touched or per 128 KB of them
+  before compression, up to `n_jobs`, but no
   more than one per 256 KiB of chunks decoded and per 2 MiB of dense output
   (at least 4 where asked for; a read summed per bin over fewer windows
   than threads keeps them all), with the pool kept between reads, and
