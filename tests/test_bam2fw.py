@@ -2983,3 +2983,21 @@ def test_lines_left_out_with_barcode_keys_on_disk(tmp_path, stream_sizes,
 		assert "warning: 300 of the {:,} lines of {} (".format(kept + 300, path) in \
 			capsys.readouterr().err
 	assert outputs[0] == outputs[1]
+
+
+def test_a_chromosome_named_twice_in_the_sizes_is_refused(tmp_path):
+	(tmp_path / 's.tsv').write_text('chr1\t100\nchr1\t200\n')
+	(tmp_path / 'f.tsv').write_text('chr1\t1\t20\n')
+	with pytest.raises(SystemExit, match='named twice'):
+		main(['bam2fw', str(tmp_path / 'f.tsv'), '-s', str(tmp_path / 's.tsv'),
+			'-n', str(tmp_path / 'a'), '-u', '-f'])
+
+
+@pytest.mark.parametrize('command', ['bam2fw', 'bam2bw'])
+def test_a_cut_short_gzip_file_is_a_message(tmp_path, command):
+	data = gzip.compress(b'chr1\t1\t20\n' * 10_000)
+	(tmp_path / 'f.tsv.gz').write_bytes(data[:len(data) // 2])
+	(tmp_path / 's.tsv').write_text('chr1\t100\n')
+	with pytest.raises(SystemExit, match='end-of-stream'):
+		main([command, str(tmp_path / 'f.tsv.gz'), '-s', str(tmp_path / 's.tsv'),
+			'-n', str(tmp_path / 'a'), '-u', '-f'])

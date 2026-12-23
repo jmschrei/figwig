@@ -352,7 +352,7 @@ ISA-L decompression
 
 Data blocks are inflated by ISA-L, Intel's inflate, when the ``isal`` package
 is installed (``pip install figwig[isal]``, which needs python-isal 1.8 or
-later; the ``bam2bw`` extra installs ``isal`` too, from version 1.0), and by
+later, which the ``bam2bw`` extra installs too), and by
 zlib otherwise. ``engine='zlib'`` or ``engine='isal'`` on ``read`` and
 ``read_bigwig`` chooses one. Both give the same values, and ISA-L reads 1.3 to
 1.6 times faster on 1 to 8 threads (:doc:`benchmarks`).

@@ -84,6 +84,20 @@ Fixes
 
 	- A window starting near 2**63 was accepted by a track-order writer, which saved an unreadable file.
 
+	- Figwig ``paired=True`` sums, and reads with ``absent="zero"`` of windows on chromosomes the file lacks, returned arrays on the current GPU whatever ``device=`` named.
+
+	- A process forked while another thread was reading a ``BigWigReader``'s or ``FigWigReader``'s index, or starting the shared thread pool, hung at its next read.
+
+	- A ``BigWigReader`` opened by a relative path failed after a ``chdir``, and a ``FigWigWriter`` opened by one wrote its file in the directory it was closed from.
+
+	- ``figwig bam2bw`` takes ``-ps -3``, and ``-ns`` likewise, where only ``-ps=-3`` worked.
+
+	- A chromosome named twice in the sizes given to ``figwig bam2fw``, and a gzip file cut short given to it or to ``bam2bw``, are messages rather than tracebacks.
+
+	- A ``dtype`` in the other byte order to a read, such as ``">f4"`` on x86, and ``bins`` that do not divide the width on a read with ``device=``, raise a ``ValueError`` that says so.
+
+	- The tests of the README's table run from the source distribution.
+
 
 Version 0.3.2
 =============

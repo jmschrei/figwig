@@ -8,6 +8,7 @@ import copy
 import zlib
 import pickle
 import shutil
+import signal
 import struct
 import types
 import pathlib
@@ -1825,3 +1826,34 @@ def test_a_reader_refuses_a_replaced_file(tmp_path, indexed):
 	os.replace(other, path)
 	with pytest.raises(ValueError, match='replaced or rewritten'):
 		reader.read(['chr2'], [0], 4)
+
+
+def test_a_relative_path_is_read_after_chdir(tmp_path, monkeypatch):
+	monkeypatch.chdir(tmp_path)
+	figwig.write_bigwig('a.bw', {'chr1': 100}, ['chr1'], [0], numpy.ones((1, 10)))
+	reader = BigWigReader('a.bw')
+	monkeypatch.chdir(os.path.dirname(str(tmp_path)))
+	assert reader.read(['chr1'], [0], 10).sum() == 10
+
+
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason='needs fork')
+@pytest.mark.filterwarnings('ignore::DeprecationWarning')
+def test_a_child_forked_while_the_index_is_read_does_not_hang(tmp_path):
+	path = str(tmp_path / 'a.bw')
+	figwig.write_bigwig(path, {'chr1': 100}, ['chr1'], [0], numpy.ones((1, 10)))
+	reader = BigWigReader(path)
+	with reader._index_lock:
+		pid = os.fork()
+		if pid == 0:
+			signal.alarm(20)
+			with reader._index_lock:
+				os._exit(0)
+	assert os.waitpid(pid, 0)[1] == 0
+
+
+@pytest.mark.parametrize('dtype', ['>f4', '>i4'])
+def test_a_dtype_in_the_other_byte_order_is_refused(tmp_path, dtype):
+	path = str(tmp_path / 'a.bw')
+	figwig.write_bigwig(path, {'chr1': 100}, ['chr1'], [0], numpy.ones((1, 10)))
+	with pytest.raises(ValueError, match='byte order'):
+		BigWigReader(path).read(['chr1'], [0], 10, dtype=dtype, cast='round')

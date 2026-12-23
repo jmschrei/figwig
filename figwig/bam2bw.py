@@ -122,10 +122,20 @@ def _input_arguments(parser):
 		help="""Whether to divide through by total (pre-scaled) read depth.""")
 
 
+class _Parser(argparse.ArgumentParser):
+	"""A parser that reads "-3" as a value, so that "-ps -3" shifts by -3,
+	where argparse takes it for -3p cut short."""
+
+	def _parse_optional(self, arg_string):
+		if arg_string[:1] == '-' and arg_string[1:].isdigit():
+			return None
+		return super()._parse_optional(arg_string)
+
+
 def _parser(prog):
 	"""bam2bw's command line, as `prog`."""
 
-	parser = argparse.ArgumentParser(
+	parser = _Parser(
 		prog=prog,
 		description='This tool will convert BAM files to bigwig files without an intermediate.')
 	_input_arguments(parser)

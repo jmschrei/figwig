@@ -6053,3 +6053,14 @@ def test_a_start_near_the_int64_limit_is_refused(tmp_path, order):
 		with pytest.raises(ValueError):
 			writer.write('chr1', [2 ** 63 - 5], numpy.ones((1, 1, 10)))
 		writer.write_sparse('chr1', [5], 't0', [1])
+
+
+def test_a_writer_opened_by_a_relative_path_keeps_it_after_chdir(tmp_path,
+		monkeypatch):
+	(tmp_path / 'sub').mkdir()
+	monkeypatch.chdir(tmp_path)
+	writer = FigWigWriter('a.fw', {'chr1': 100}, ['t0'])
+	monkeypatch.chdir(tmp_path / 'sub')
+	writer.close()
+	assert os.path.exists(tmp_path / 'a.fw')
+	assert os.listdir(tmp_path / 'sub') == []

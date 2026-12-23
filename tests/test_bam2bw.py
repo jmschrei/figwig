@@ -1641,3 +1641,11 @@ def test_mate_pairs_on_a_single_end_bam_is_reported(run, bam, sizes, tmp_path):
 		or "pair" in (process.stdout + process.stderr).lower())
 
 	assert reported
+
+
+@pytest.mark.parametrize('flag', ['-ps', '--pos_shift', '-ns', '--neg_shift'])
+def test_a_negative_shift_can_follow_its_flag_after_a_space(flag):
+	args = figwig.bam2bw._parser('figwig bam2bw').parse_args(['a.tsv', '-s', 's.tsv',
+		'-n', 'x', '-3p', flag, '-3'])
+	assert args.three_prime
+	assert -3 in (args.pos_shift, args.neg_shift)
