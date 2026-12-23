@@ -1,0 +1,511 @@
+# _window.py
+# Contact: Jacob Schreiber <jmschreiber91@gmail.com>
+
+"""`figwig bam2fw` of position-sorted files, counted in a window that slides
+along each chromosome, so that the memory held does not grow with the reads or
+with a chromosome's length.
+
+The keys of the BAM reader and of the fragments scanner are counted as they
+come into a ring of `_WINDOW` bases per strand. Positions in a sorted file
+never fall far behind the ones just read, so the ring's lowest slice is
+written to the figwig file once every key of a block is `_MARGIN` bases past
+it. Keys ahead of the ring, such as the far end of a spliced read, wait in a
+list until it reaches them. A key behind what has been written, or a
+chromosome that comes back, raises `_NotSorted`, and the caller counts the
+files the other way, with nothing written: the result never depends on the
+file having been sorted.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy
+
+from .bam2bw import _jit
+
+# Bases written at a time: a multiple of every tile, so that no call ends
+# inside one.
+_SLICE = 1 << 20
+_WINDOW = 1 << 22
+_MARGIN = 1 << 20
+# Keys added between checks of how far the file has got.
+_STEP = 256
+# Entries gathered before a call to the writer.
+_BATCH = 1 << 20
+_LIMIT = (1 << 32) - 1
+
+
+class _NotSorted(Exception):
+	"""A position came after its part of the file had been written."""
+
+
+def _add_keys(keys, i, ring, bits, far, n_far, lo, size, slot, shift, bias,
+		stranded, margin, step):
+	"""Count keys[i:] into ring, a (strands, window) array holding the bases
+	from `lo` of chromosome `slot`, marking each base counted in the bitmap
+	`bits`, until the keys end, the next key is of
+	another chromosome, `far` is full, or the ring's lowest slice can be
+	written. A key at or past the window's end is appended to `far`.
+
+	The keys are taken `step` at a time. Nothing still to come lies far below
+	the least position of the keys at hand, in a sorted file, so a slice that
+	ends `margin` bases below it is done: the loop stops before counting them
+	with that limit in `ready`, which is -1 otherwise.
+
+	Returns (i, n_far, lost, behind, high, ready): the next key, the keys in
+	`far`, those outside the chromosome, whether one fell before `lo`, the
+	highest base counted into the ring, and the limit."""
+
+	width = ring.shape[1]
+	mask = width - 1
+	low = (1 << shift) - 1
+	n = len(keys)
+	lost = 0
+	high = -1
+	while i < n:
+		end = min(i + step, n)
+		least = size + margin
+		for j in range(i, end):
+			key = keys[j]
+			if ((key >> shift) >> stranded) != slot:
+				end = j
+				break
+			least = min(least, (key & low) - bias)
+		if end == i:
+			break
+
+		limit = min(least, size) - margin
+		if limit >= lo + _SLICE:
+			return i, n_far, lost, False, high, limit
+
+		while i < end:
+			key = keys[i]
+			position = (key & low) - bias
+			if position < 0 or position >= size:
+				lost += 1
+			elif position < lo:
+				return i, n_far, lost, True, high, -1
+			elif position < lo + width:
+				strand = (key >> shift) & stranded
+				at = position & mask
+				ring[strand, at] += 1
+				bits[strand, at >> 6] |= numpy.uint64(1) << numpy.uint64(at & 63)
+				high = max(high, position)
+			elif n_far < len(far):
+				far[n_far] = key
+				n_far += 1
+			else:
+				return i, n_far, lost, False, high, -1
+			i += 1
+
+	return i, n_far, lost, False, high, -1
+
+
+# The place of the lowest set bit of a word w: the top six bits of
+# (w & -w) * _DEBRUIJN index this table.
+_DEBRUIJN = 0x03f79d71b4cb0a89
+_BIT = numpy.zeros(64, dtype=numpy.int64)
+for _i in range(64):
+	_BIT[((_DEBRUIJN << _i) & 0xFFFFFFFFFFFFFFFF) >> 58] = _i
+
+
+def _gather(ring, bits, a, b, base, tile, scale, tracks, place, positions,
+		kept, values):
+	"""The entries of ring[:, a:b], found by the set bits, into `positions`,
+	`kept` (each strand's track number in `tracks`) and `values`, and empties
+	them. They come in the writer's own order: tile by tile, and strand by
+	strand within one. `tile` is in bases, a multiple of 64. Returns how many
+	there are."""
+
+	n = 0
+	words = tile >> 6
+	for first in range(a >> 6, b >> 6, words):
+		for strand in range(ring.shape[0]):
+			for k in range(first, min(first + words, b >> 6)):
+				word = bits[strand, k]
+				if word == 0:
+					continue
+				bits[strand, k] = 0
+				while word != 0:
+					low = word & (~word + numpy.uint64(1))
+					at = (k << 6) + place[(low * numpy.uint64(_DEBRUIJN)) >>
+						numpy.uint64(58)]
+					positions[n] = base + at
+					kept[n] = tracks[strand]
+					values[n] = ring[strand, at] * scale
+					ring[strand, at] = 0
+					word ^= low
+					n += 1
+
+	return n
+
+
+_compiled = []
+
+
+def _kernels():
+	"""_add_keys and _gather compiled with numba."""
+
+	if not _compiled:
+		_compiled.extend([_jit(_add_keys), _jit(_gather)])
+
+	return _compiled
+
+
+class _Window:
+	"""Counts keys of the form (chromosome * strands + strand) << shift |
+	position + bias into one track per strand of `writer`, whose numbers are
+	`tracks`, scaled by `scale`. Writing is on a thread of its own with more
+	than one core."""
+
+	def __init__(self, writer, tracks, chrom_sizes, shift, bias, stranded,
+			scale, cores):
+		self.writer = writer
+		self.chroms = [chrom for chrom, _ in chrom_sizes]
+		self.sizes = [size for _, size in chrom_sizes]
+		self.shift, self.bias, self.stranded = shift, bias, int(stranded)
+		self.scale = scale
+		self.add, self.gather = _kernels()
+		strands = 2 if stranded else 1
+		self.ring = numpy.zeros((strands, _WINDOW), dtype=numpy.uint32)
+		self.bits = numpy.zeros((strands, _WINDOW >> 6), dtype=numpy.uint64)
+		self.tracks = numpy.asarray(tracks, dtype=numpy.int64)
+		self.room = (numpy.empty(strands * _SLICE, dtype=numpy.int64),
+			numpy.empty(strands * _SLICE, dtype=numpy.int64),
+			numpy.empty(strands * _SLICE, dtype=numpy.float64))
+		self.far = numpy.empty(1 << 16, dtype=numpy.int64)
+		self.n_far = 0
+		self.slot, self.lo, self.high, self.total = -1, 0, -1, 0
+		self.done = set()
+		self.lost = {}
+		self.entries, self.n_entries = [], 0
+		self.back = ThreadPoolExecutor(1) if cores > 1 else None
+		self.writing = []
+
+	def push(self, keys):
+		"""Count one block of keys, in the order the file gives them."""
+
+		i = 0
+		while i < len(keys):
+			slot = (int(keys[i]) >> self.shift) >> self.stranded
+			if slot != self.slot:
+				self._leave()
+				if slot in self.done:
+					raise _NotSorted(self.chroms[slot])
+				self.done.add(slot)
+				self.slot = slot
+				self.lost[self.chroms[slot]] = 0
+				self.lo, self.high, self.total = 0, -1, 0
+
+			j, ready = self._add(keys, i, _MARGIN)
+			self.total += j - i
+			if self.total > _LIMIT:
+				raise _NotSorted("more keys than a count holds")
+			i = j
+			if ready >= 0:
+				self._advance(ready)
+			elif self.n_far == len(self.far):
+				grown = numpy.empty(2 * len(self.far), dtype=numpy.int64)
+				grown[:self.n_far] = self.far
+				self.far = grown
+
+	def _add(self, keys, i, margin):
+		"""`_add_keys` of this window; returns (i, ready)."""
+
+		i, self.n_far, lost, behind, high, ready = self.add(keys, i, self.ring, self.bits,
+			self.far, self.n_far, self.lo, self.sizes[self.slot], self.slot,
+			self.shift, self.bias, self.stranded, margin, _STEP)
+		if behind:
+			raise _NotSorted(self.chroms[self.slot])
+		self.lost[self.chroms[self.slot]] += lost
+		self.high = max(self.high, high)
+		return i, ready
+
+	def _advance(self, position):
+		"""Write and drop every slice that ends at or before `position`."""
+
+		target = max(position, 0) // _SLICE * _SLICE
+		while self.lo < target:
+			if self.lo > self.high:
+				# The ring is empty: step to the target, or to the first key
+				# waiting beyond it.
+				lo = target
+				if self.n_far > 0:
+					first = int((self.far[:self.n_far] & ((1 << self.shift) - 1))
+						.min()) - self.bias
+					lo = min(lo, first // _SLICE * _SLICE)
+				self.lo = max(lo, self.lo)
+				self._take_far()
+				if self.lo > self.high:
+					break
+				continue
+
+			self._slice()
+			self._take_far()
+
+	def _take_far(self):
+		"""Count the keys waiting that the ring now reaches."""
+
+		if self.n_far == 0:
+			return
+		keys = self.far[:self.n_far].copy()
+		near = (keys & ((1 << self.shift) - 1)) - self.bias < self.lo + _WINDOW
+		if not near.any():
+			return
+		kept = keys[~near]
+		self.far[:len(kept)] = kept
+		self.n_far = len(kept)
+		keys = keys[near]
+		# With a margin past the chromosome's end, no slice is done: these
+		# are all inside the ring.
+		self._add(keys, 0, 1 << 62)
+
+	def _slice(self):
+		"""Gather the entries of the ring's lowest slice and empty it."""
+
+		a = self.lo & (_WINDOW - 1)
+		tile = max(self.writer.tile, 64)
+		n = self.gather(self.ring, self.bits, a, a + _SLICE, self.lo - a, tile,
+			self.scale, self.tracks, _BIT, *self.room)
+		if n > 0:
+			self.entries.append(tuple(part[:n].copy() for part in self.room))
+			self.n_entries += n
+
+		self.lo += _SLICE
+		if self.n_entries >= _BATCH:
+			self._write()
+
+	def _write(self):
+		if self.n_entries == 0:
+			return
+		positions, tracks, values = (numpy.concatenate(parts) for parts in zip(
+			*self.entries))
+		self.entries, self.n_entries = [], 0
+		chrom = self.chroms[self.slot]
+		if self.back is None:
+			self.writer.write_sparse(chrom, positions, tracks, values)
+			return
+
+		# One batch waits at most.
+		while len(self.writing) > 1:
+			self.writing.pop(0).result()
+		self.writing.append(self.back.submit(self.writer.write_sparse, chrom,
+			positions, tracks, values))
+
+	def _leave(self):
+		"""Write what is left of the current chromosome."""
+
+		if self.slot < 0:
+			return
+		while self.lo <= self.high or self.n_far > 0:
+			if self.lo > self.high:
+				first = int((self.far[:self.n_far] & ((1 << self.shift) - 1))
+					.min()) - self.bias
+				self.lo = max(self.lo, first // _SLICE * _SLICE)
+				self._take_far()
+				continue
+			self._slice()
+			self._take_far()
+		self._write()
+
+	def finish(self):
+		"""Write everything counted."""
+
+		self._leave()
+		while self.writing:
+			self.writing.pop(0).result()
+
+	def close(self):
+		if self.back is not None:
+			self.back.shutdown()
+
+
+class _BamKeys:
+	"""The counter `bam2bw._read_bam_keys_threaded` hands its keys to, which
+	counts them in a `_Window` after each call of the kernel and empties the
+	keys array, so that it does not grow."""
+
+	def __init__(self, window, state, threads):
+		self.window = window
+		self.state = state
+		self.pool = ThreadPoolExecutor(threads) if threads > 1 else None
+
+	def advance(self, keys):
+		self.window.push(keys[:self.state[0]])
+		self.state[0] = 0
+		# The kernel's log of runs, which nothing reads here.
+		self.state[5] = 0
+
+	def compact(self, keys):
+		return 0
+
+	def wait(self):
+		pass
+
+	def close(self):
+		if self.pool is not None:
+			self.pool.shutdown(wait=True, cancel_futures=True)
+			self.pool = None
+
+
+def _count_bam(filename, args, chrom_sizes, window, cores, bar):
+	"""Count a BAM file's reads in `window`. Returns (total, missing) as
+	bam2bw.count_bam_reads does, or None for a file that needs the pysam
+	loop."""
+
+	import pysam
+
+	from . import bam2bw
+
+	with pysam.AlignmentFile(filename, check_sq=False) as bam:
+		references = [bam.get_reference_name(tid) for tid in range(bam.nreferences)]
+
+	chroms = window.chroms
+	if 2 * len(chroms) >= 1 << (63 - bam2bw._KEY_SHIFT):
+		return None
+
+	bucket_of = {chrom: i for i, chrom in enumerate(chroms)}
+	tid_bucket = numpy.array([-1] + [bucket_of.get(chrom, -1) for chrom in
+		references], dtype=numpy.int64)
+	missing_counts = numpy.zeros(len(tid_bucket), dtype=numpy.int64)
+	missing_order = numpy.zeros(len(tid_bucket), dtype=numpy.int64)
+	options = numpy.array([args.pos_shift, args.neg_shift, args.three_prime,
+		args.fragments, args.unstranded, len(references), 0], dtype=numpy.int64)
+	state = numpy.zeros(8, dtype=numpy.int64)
+	state[4] = -1
+	arrays = (tid_bucket, missing_counts, missing_order, options, state,
+		numpy.zeros(len(chroms) + 1, dtype=numpy.int64),
+		numpy.zeros(len(chroms) + 1, dtype=numpy.int64),
+		numpy.zeros(len(chroms), dtype=numpy.uint8))
+
+	kernel = bam2bw._bam_kernel()
+	counter = _BamKeys(window, state, cores)
+	try:
+		keys = bam2bw._read_bam_keys_threaded(filename, len(references), kernel,
+			arrays, bar, cores, counter)
+	except (bam2bw._NotBGZF, bam2bw._BadBGZFBlock, OSError):
+		keys = None
+	finally:
+		counter.close()
+
+	if keys is None:
+		return None
+
+	missing = {}
+	for tid in missing_order[:state[1]]:
+		name = None if tid < 0 else references[tid]
+		missing[name] = missing.get(name, 0) + int(missing_counts[tid + 1])
+
+	return int(state[7]), missing
+
+
+def _count_fragments(filename, args, chrom_sizes, window, cores, bar):
+	"""Count a BED/tsv file's fragments in `window`. Returns (lines, missing)
+	as bam2bw._tally gives them."""
+
+	from .bam2bw import _interval_setup
+	from .bam2bw import _tally
+	from ._stream import _iter_keys
+
+	chroms = window.chroms
+	scan, table, mode = _interval_setup(args, chroms)
+	missing, tables = [], []
+	for keys in _iter_keys(filename, scan, table, mode, args, bar, cores,
+			missing, tables, chroms):
+		window.push(keys)
+
+	return _tally(tables)
+
+
+def bam2fw_window(args, chrom_sizes, cores, tracks, groups):
+	"""`figwig bam2fw` of sorted BAM and BED/tsv files through `_Window`.
+	Returns for each file its lines or mapped reads and those on chromosomes
+	not in the sizes, once the figwig file is written, or None, with nothing
+	written, when the files are not ones it takes or one is not sorted."""
+
+	from .bam2bw import _IV_KEY_OFFSET
+	from .bam2bw import _IV_KEY_SHIFT
+	from .bam2bw import _KEY_BIAS
+	from .bam2bw import _KEY_SHIFT
+	from .bam2bw import _left_out
+	from .bam2bw import _tqdm
+	from .figwig import FigWigWriter
+	from ._stream import _FRAGMENT_EXTENSIONS
+
+	if args.read_depth or args.mate_pairs or args.coverage:
+		return None
+	if not all(name.endswith(('.bam',) + _FRAGMENT_EXTENSIONS) for name in
+			args.filename):
+		return None
+	if max(abs(args.pos_shift), abs(args.neg_shift)) >= _MARGIN // 4:
+		return None
+	chroms = [chrom for chrom, _ in chrom_sizes]
+	if len(set(chroms)) != len(chroms):
+		return None
+
+	per_file = len(groups) // len(args.filename)
+	lines, lost = [], {}
+	try:
+		with FigWigWriter(args.name + '.fw', chrom_sizes, tracks,
+				genome=args.genome, tile=args.tile, groups=groups, level=args.level,
+				n_jobs=cores, zooms=args.zooms,
+				summary_index=args.summary_index) as writer:
+			writer._copies = False
+			for k, filename in enumerate(args.filename):
+				names = [name for names in groups[k * per_file:(k + 1) * per_file]
+					for name in names]
+				track = writer._select(names)[0]
+				# Entries come tile by tile and strand by strand, the writer's
+				# own order, unless a tile is under a bitmap word, and finite
+				# unless the scale factor is not.
+				writer._sorted_entries = args.tile >= 64 and bool(numpy.isfinite(
+					args.scale_factor))
+				bam = filename.endswith('.bam')
+				if bam:
+					window = _Window(writer, track, chrom_sizes, _KEY_SHIFT,
+						_KEY_BIAS, not args.unstranded, args.scale_factor, cores)
+				else:
+					window = _Window(writer, track, chrom_sizes, _IV_KEY_SHIFT,
+						_IV_KEY_OFFSET, False, args.scale_factor, cores)
+
+				bar = _tqdm(args.verbose)(disable=not args.verbose, position=k,
+					desc=filename.split('/')[-1])
+				try:
+					count = _count_bam if bam else _count_fragments
+					counted = count(filename, args, chrom_sizes, window, cores, bar)
+					if counted is None:
+						raise _NotSorted(filename)
+					window.finish()
+				finally:
+					window.close()
+					bar.close()
+
+				message, refuse = _left_out(filename, args.sizes, chrom_sizes,
+					counted)
+				if refuse:
+					raise ValueError(message)
+				lines.append(counted)
+				for chrom in chroms:
+					n = window.lost.get(chrom, 0)
+					if n > 0:
+						lost[chrom] = lost.get(chrom, 0) + n
+	except Exception as e:
+		# Whatever this raises that the other readers would raise too is raised
+		# again by them, with their message.
+		if args.verbose:
+			print("figwig bam2fw: the files cannot be counted as sorted ({}: {}); "
+				"counting them another way.".format(type(e).__name__, e))
+		return None
+
+	if args.verbose:
+		for _, missing in lines:
+			for chrom in missing:
+				print("{} encountered in input but not in FASTA/chrom sizes.".format(
+					chrom))
+		print("\n" * len(args.filename))
+	lost = {chrom: lost[chrom] for chrom in chroms if chrom in lost}
+	if len(lost) > 0:
+		print("{} entries fell outside the provided chromosome sizes and were "
+			"discarded ({}).".format(sum(lost.values()), ", ".join(
+			"{}: {}".format(chrom, count) for chrom, count in lost.items())))
+
+	return lines
