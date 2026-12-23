@@ -17,6 +17,7 @@ import figwig.fw2bw
 
 from figwig import BigWigReader
 from figwig import FigWigReader
+from figwig import FigWigWriter
 from figwig import read_bigwig
 
 from figwig.__main__ import main
@@ -303,3 +304,19 @@ def test_bigwigs_of_a_group_of_as_many_tracks_as_threads_run_ahead(tmp_path,
 	monkeypatch.setattr(figwig.fw2bw, 'BigWigWriter', Watched)
 	main(['fw2bw', path, '-o', str(tmp_path / 'bw'), '-p', '5'])
 	assert max(leads) == 2
+
+
+def test_every_track_gets_its_own_file(tmp_path):
+	"""The name a repeated one is given can itself be another track's."""
+
+	path = str(tmp_path / 'c.fw')
+	names = ['x_y.2', 'x/y', 'x_y']
+	with FigWigWriter(path, {'chr1': 1000}, names) as writer:
+		writer.write('chr1', [0], numpy.stack([numpy.full(10, k + 1) for k in
+			range(3)])[None])
+
+	main(['fw2bw', path, '-o', str(tmp_path / 'out')])
+	written = sorted(str(p) for p in (tmp_path / 'out').glob('*.bw'))
+	assert len(written) == 3
+	assert sorted(read_bigwig(p, 'chr1', [0], 1)[0, 0] for p in written) == [1,
+		2, 3]

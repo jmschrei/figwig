@@ -99,8 +99,10 @@ def _bigwig_name(track, taken=None):
 	if os.altsep is not None:
 		name = name.replace(os.altsep, '_')
 	if taken is not None:
-		if name in taken:
-			name = '{}.{}'.format(name, track.get('index', len(taken)))
+		base, number = name, track.get('index', len(taken))
+		while name in taken:
+			name = '{}.{}'.format(base, number)
+			number += 1
 		taken.add(name)
 	return name + '.bw'
 

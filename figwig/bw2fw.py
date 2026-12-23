@@ -87,11 +87,12 @@ def _parser(prog):
 		"tile sums of one chromosome or interval without inflating a whole "
 		"level. It adds a few percent to the file and takes effect on levels "
 		"of more than 64 KiB. Not with --append. Default is off.")
-	parser.add_argument('--missing', default=0.0, type=float, help="The value "
+	parser.add_argument('--missing', default=None, type=float, help="The value "
 		"of a base that no interval of a bigWig covers: 0, or nan to keep it "
 		"apart from a measured 0, as for methylation or conservation, at the "
 		"cost of a float32 track. An interval whose value is NaN is NaN either "
-		"way. Default is 0.")
+		"way. Default is 0, or with --append the value the file records, which "
+		"a given value must match.")
 	parser.add_argument('-p', '--parallel', default=1, type=int, help="The "
 		"number of threads to read and compress on. Default is 1.")
 	parser.add_argument('-v', '--verbose', action='store_true')
@@ -179,6 +180,15 @@ def _shared_chrom_sizes(readers, sizes=None):
 	return list(chrom_sizes.items())
 
 
+def _recorded_missing(attributes):
+	"""The value that a figwig file's attributes record for the bases no
+	bigWig interval covered, as `bw2fw` writes it: 'nan', or a float's repr,
+	and '0.0' where the file records none."""
+
+	noted = attributes.get('missing')
+	return repr(float(noted)) if isinstance(noted, str) else '0.0'
+
+
 def _convert(filenames, output, tracks, chrom_sizes, genome=None, tile=_DEFAULT_TILE,
 	groups=_DEFAULT_GROUPS, level=6, n_jobs=1, verbose=False, missing=0.0,
 	append=False, zooms=0, summary_index=False):
@@ -206,12 +216,20 @@ def _convert(filenames, output, tracks, chrom_sizes, genome=None, tile=_DEFAULT_
 					starts = numpy.arange(a, min(length, a + piece), width)
 					yield g, group, names, chrom, starts, width
 
+	lengths = dict(chrom_sizes)
+
 	def read_piece(piece):
 		g, group, names, chrom, starts, width = piece
 		with warnings.catch_warnings():
 			warnings.simplefilter('ignore')
-			return read_bigwig(group, [chrom] * len(starts), starts, width,
+			values = read_bigwig(group, [chrom] * len(starts), starts, width,
 				n_jobs=n_jobs, missing=missing, keep_nan=True)
+		# The writer takes only NaN or 0 past a chromosome's end, and a bigWig
+		# without the chromosome gives `missing` there.
+		end = lengths[chrom] - int(starts[-1])
+		if end < width:
+			values[-1, :, end:] = numpy.nan
+		return values
 
 	# Each piece is read while the one before it is written: the writer
 	# encodes and compresses on its own threads, and the arrays read here
@@ -266,9 +284,17 @@ def main(argv=None, prog='figwig bw2fw'):
 			if not os.path.isfile(args.output):
 				raise ValueError("{} does not exist, and --append adds to a figwig "
 					"file.".format(args.output))
-			chrom_sizes = _shared_chrom_sizes(readers, FigWigReader(args.output)
-				.chrom_sizes)
+			existing = FigWigReader(args.output)
+			chrom_sizes = _shared_chrom_sizes(readers, existing.chrom_sizes)
+			recorded = _recorded_missing(existing.attributes)
+			if args.missing is None:
+				args.missing = float(recorded)
+			elif repr(args.missing) != recorded:
+				raise ValueError("--missing {} differs from the {} that {} records "
+					"for its tracks.".format(args.missing, recorded, args.output))
 		else:
+			if args.missing is None:
+				args.missing = 0.0
 			if not args.force:
 				_refuse_existing(args.output, "--append adds tracks to it, and -f")
 			chrom_sizes = _shared_chrom_sizes(readers, args.sizes)

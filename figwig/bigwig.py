@@ -49,6 +49,15 @@ _LEAF_TYPE = numpy.dtype([('start_chrom', '<u4'), ('start', '<u4'),
 	('end_chrom', '<u4'), ('end', '<u4'), ('offset', '<u8'), ('size', '<u8')])
 
 
+def _file_identity(fd):
+	"""What tells the file open as `fd` from another at its path, or from
+	itself rewritten: its inode and header, and its size and modification
+	time."""
+
+	stat = os.fstat(fd)
+	return (stat.st_ino, _pread(fd, 64, 0)), stat.st_size, stat.st_mtime_ns
+
+
 class BigWigReader:
 	"""A bigWig file, read many windows at a time on several threads.
 
@@ -125,6 +134,10 @@ class BigWigReader:
 
 		with open(self.path, 'rb') as handle:
 			header = handle.read(64)
+			# After the handle's read, since where there is no pread, finding
+			# the identity moves the file's position.
+			self._identity = _file_identity(handle.fileno())
+			handle.seek(64)
 			if len(header) < 64:
 				raise ValueError("{} is not a bigWig file.".format(self.path))
 
@@ -155,6 +168,18 @@ class BigWigReader:
 	def __repr__(self):
 		return "BigWigReader('{}', {} chromosomes)".format(self.path,
 			len(self.chrom_sizes))
+
+	def _check_same(self, fd):
+		"""Raise if the file open as `fd` is not the one whose chromosome tree
+		and index the reader holds, which would place its windows wrongly."""
+
+		# A file only cut short is left to the read, which fails on the blocks
+		# it no longer holds.
+		same, size, mtime = _file_identity(fd)
+		if same != self._identity[0] or (size >= self._identity[1] and (size,
+				mtime) != self._identity[1:]):
+			raise ValueError("{} has been replaced or rewritten since this reader "
+				"opened it; open it again.".format(self.path))
 
 	def __getstate__(self):
 		# The lock cannot be pickled, and a copy needs its own. The index, if
@@ -253,6 +278,7 @@ class BigWigReader:
 		try:
 			with open(self.path, 'rb') as handle:
 				fd = handle.fileno()
+				self._check_same(fd)
 				file_size = os.fstat(fd).st_size
 				magic = struct.unpack('<I', _pread(fd, 4, self._data_index))[0]
 				if magic != _INDEX_MAGIC:
@@ -730,6 +756,12 @@ class _Read:
 						"process or the system is at its limit of open files (raise "
 						"it with `ulimit -n`, or use fewer threads or files at a "
 						"time)".format(self.bigwig.path)) from error
+				try:
+					self.bigwig._check_same(self.fd)
+				except ValueError:
+					os.close(self.fd)
+					self.fd = None
+					raise
 			return self.fd
 
 	def _done(self):

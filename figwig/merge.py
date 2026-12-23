@@ -18,6 +18,7 @@ import sys
 from . import _summary_index
 from ._tables import _exit
 from ._tables import _refuse_existing
+from .bw2fw import _recorded_missing
 from .figwig import FigWigReader
 from .figwig import FigWigWriter
 
@@ -51,6 +52,13 @@ def _merge(paths, output, genome=None, verbose=False, summary_index=None):
 	file's header announces one."""
 
 	first = FigWigReader(paths[0])
+	missing = _recorded_missing(first.attributes)
+	for path in paths[1:]:
+		other = _recorded_missing(FigWigReader(path).attributes)
+		if other != missing:
+			raise ValueError("{} records missing {} and {} records {}; a file "
+				"records one for all of its tracks, so convert the bigWigs with "
+				"one bw2fw --missing.".format(paths[0], missing, path, other))
 	if genome is None:
 		# The files that name a genome must agree; one that names none
 		# takes the others'.

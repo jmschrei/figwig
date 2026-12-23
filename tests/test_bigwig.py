@@ -1804,3 +1804,24 @@ def test_half_from_double_matches_numpy():
 	numpy.testing.assert_array_equal(rounded, finite & ~expected_capped & (
 		expected.astype(numpy.float32) != values))
 	assert expected_capped.any() and rounded.any()
+
+
+@pytest.mark.parametrize('indexed', [False, True])
+def test_a_reader_refuses_a_replaced_file(tmp_path, indexed):
+	"""The chromosome tree and index a reader holds would place its windows
+	wrongly in another file at its path."""
+
+	path = str(tmp_path / 'a.bw')
+	values = numpy.ones((1, 100), dtype=numpy.float32)
+	figwig.write_bigwig(path, {'chr1': 1000, 'chr2': 1000}, ['chr2'], [0],
+		values)
+	reader = BigWigReader(path)
+	if indexed:
+		assert reader.read(['chr2'], [0], 4).sum() == 4
+
+	other = str(tmp_path / 'b.bw')
+	figwig.write_bigwig(other, {'chrX': 1000, 'chrY': 1000}, ['chrY'], [0],
+		8 * values)
+	os.replace(other, path)
+	with pytest.raises(ValueError, match='replaced or rewritten'):
+		reader.read(['chr2'], [0], 4)

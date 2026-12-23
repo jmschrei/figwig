@@ -167,3 +167,19 @@ def test_merge_writes_an_index_as_asked_or_as_its_first_file_has_one(tmp_path,
 	# where the merged file has one.
 	regions, used = read_regions(out, watched, tracks=['c0', 'c1', 'c2', 'c3'])
 	assert used == has_one and regions == read_regions(first, watched)[0]
+
+
+def test_merge_refuses_files_that_record_other_missing_values(tmp_path):
+	"""fw2bw writes every track of a file by the one value it records."""
+
+	paths = []
+	for name, attributes in (('zero', {'missing': '0.0'}), ('plain', {}),
+			('nan', {'missing': 'nan'})):
+		paths.append(str(tmp_path / (name + '.fw')))
+		write_figwig(paths[-1], CHROM_SIZES, [name], 'chr2', [100], numpy.ones((1,
+			1, 50)), attributes=attributes)
+
+	main(['merge', '-o', str(tmp_path / 'same.fw')] + paths[:2])
+	with pytest.raises(SystemExit, match='records missing'):
+		main(['merge', '-o', str(tmp_path / 'other.fw'), paths[0], paths[2]])
+	assert not os.path.exists(tmp_path / 'other.fw')

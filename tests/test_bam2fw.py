@@ -1169,6 +1169,15 @@ def indexed_at_any_size(monkeypatch):
 	monkeypatch.setattr(figwig._indexed, "_MIN_FILE_MAPPED", 0)
 
 
+def test_indexed_coverage_writes_the_summary_index(tmp_path, indexed_bams,
+		sizes, small_windows):
+	import figwig._summary_index
+
+	_, indexed = indexed_bams
+	out = bam2fw(tmp_path, [indexed], sizes, "-c", "-p", "4", "--summary-index")
+	assert FigWigReader(out)._optional & figwig._summary_index.OPTIONAL_BIT
+
+
 def test_indexed_coverage_only_from_its_sizes(tmp_path, indexed_bams, sizes,
 		monkeypatch, capsys):
 	"""-c reads through the indexed reader on `_MIN_CORES` cores or more:
