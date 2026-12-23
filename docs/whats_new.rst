@@ -24,6 +24,11 @@ Reading
 
 	- A read of distinct tracks from a file in position order no longer builds a dict of them, which took about half of a small read of 100,000 tracks.
 
+Writing
+-------
+
+	- ``figwig bam2fw`` counts BED/tsv files of fragments whose lines are grouped by chromosome a chromosome at a time, with or without ``-c``, and ``--barcode-column`` keeps a large file's keys in ``TMPDIR``, so that memory no longer grows with the number of fragments, at 47 bytes each at the peak before: on 200 million fragments at ``-p 8``, 1.6 GB instead of 9.0 GB, in 4.9 s instead of 7.4 s. The file is the same bytes. Other inputs are read as before.
+
 Platforms
 ---------
 
@@ -46,11 +51,6 @@ Reading
 	- ``FigWigReader(path, tracks=...)`` opens a reader that holds some of a file's tracks, by name, index or a dict of attributes for ``select``. ``tracks``, ``stats`` and ``select`` list only those, every method's ``tracks=`` indexes them, and a read without ``tracks`` reads them all, so code that reads every track of the reader it is given no longer has to take the whole file.
 
 	- ``FigWigReader.read`` and ``read_figwig`` take ``absent="zero"``, which reads a window on a chromosome the file does not have as 0, or as no entries with ``sparse=True``, where it raised a ``ValueError``, as it still does by default.
-
-Writing
--------
-
-	- ``figwig bam2fw`` counts BED/tsv files of fragments whose lines are grouped by chromosome a chromosome at a time, with or without ``-c``, and ``--barcode-column`` keeps a large file's keys in ``TMPDIR``, so that memory no longer grows with the number of fragments, at 47 bytes each at the peak before: on 200 million fragments at ``-p 8``, 1.6 GB instead of 9.0 GB, in 4.9 s instead of 7.4 s. The file is the same bytes. Other inputs are read as before.
 
 Tests
 -----
