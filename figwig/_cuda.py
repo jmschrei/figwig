@@ -102,6 +102,9 @@ def _read_on_device(reader, device, chroms, starts, width, tracks, out, dtype,
 	cupy = _cupy()
 	with cupy.cuda.Device(_device_of(device)):
 		stream = cupy.cuda.get_current_stream()
+		if isinstance(sparse, str):
+			raise ValueError("sparse={!r} cannot be given with device=; read with "
+				"sparse=True.".format(sparse))
 		if sparse:
 			if out is not None:
 				raise ValueError("out= cannot be given with sparse=True.")

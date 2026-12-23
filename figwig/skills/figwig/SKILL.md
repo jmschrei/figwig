@@ -60,7 +60,7 @@ say.
 
 `pip install "figwig[fast]"` (libdeflate: faster writes, faster `.fw` reads);
 `"figwig[bam2bw]"` for `figwig bam2bw`/`bam2fw` (Linux and macOS);
-`"figwig[scipy]"` for `read(..., sparse=True).to_scipy()`;
+`"figwig[scipy]"` for `read(..., sparse="csr")`;
 `"figwig[cuda]"` for `device="cuda"` (cupy for CUDA 12; `cupy-cuda13x` or
 `cupy-cuda11x` otherwise). Python 3.10+.
 
