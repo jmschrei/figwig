@@ -517,7 +517,7 @@ def test_sums_of_every_kind_and_type(tmp_path, kind, dtype):
 		reader = FigWigReader(path)
 		if tile == 16384:
 			assert KINDS[kind] in (reader._group_index(0)[0] & 7).tolist()
-		fd = os.open(path, os.O_RDONLY)
+		fd = os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0))
 		try:
 			for size in (1024, 4096):
 				kinds, sizes, raws, offsets, crcs = (field.astype('i8') for field in
