@@ -6,19 +6,43 @@ Release History
 ===============
 
 
-Version 0.3.3 (unreleased)
-==========================
+Unreleased
+==========
 
-The files every command writes are the same to the byte as 0.3.2's. ``figwig bam2fw`` now refuses some BED/tsv inputs it used to convert almost empty, and every BED/tsv conversion reports on stderr the lines it leaves out.
+These changes read bigWigs and figwig files into any integer type, float16, float32 or float64, storing each value in that type as it is decoded. They are back-compatible: a read without the new arguments gives the same values as in 0.3.2.
+
+Reading
+-------
+
+	- ``BigWigReader.read``, ``read_bigwig``, ``FigWigReader.read`` and ``read_figwig`` take ``dtype``, ``cast`` and ``return_counts``, with the same rules for both kinds of file. Each value is stored in the output's type as it is decoded, so a uint8 or float16 read takes no more memory than its output, with no float32 or float64 copy on the way. An integer type that does not hold every value raises unless ``cast="round"``, which caps each value to the type's range and rounds it to the nearest integer, ties to even; a bigWig holds float32 values, so an integer read of one needs ``cast="round"``. float16 rounds each value to the nearest float16 and raises for one beyond +-65504 unless ``cast="round"`` caps it. ``return_counts=True`` also returns the number of bases capped and the number rounded. See :doc:`reading` and :doc:`figwig`.
+
+	- ``FigWigReader.read`` takes float16 for a read of values, where it raised. Sums per label or bin still refuse it.
+
+	- ``SparseWindows.to_scipy()`` gives the entries of ``FigWigReader.read(..., sparse=True)`` as a scipy CSR matrix with one row per window, the dense read reshaped to (windows, tracks x width), without building the dense array. It needs scipy, which the new ``scipy`` extra installs. See :doc:`figwig`.
+
+	- ``FigWigReader.read`` and ``read_figwig`` take ``sparse="csr"``, which reads that matrix straight from the file. Against ``read(..., sparse=True).to_scipy()`` on 8 threads it takes about half the time and a tenth of the memory for 1,024 windows of 10,246 cells (63 ms and 47 MB, for a matrix of 34 MB). See :doc:`benchmarks`.
+
+	- A read of distinct tracks from a file in position order no longer builds a dict of them, which took about half of a small read of 100,000 tracks.
 
 Converters and commands
 -----------------------
 
-	- ``figwig bam2bw`` and ``figwig bam2fw`` report on stderr how many lines of a BED/tsv file are on chromosomes the sizes do not list, and which chromosomes have the most of them. Before, only ``-v`` listed their names, and the commands ended as if they had worked. A 10x fragments file of 10.9 million fragments, converted with the sizes of Ensembl's FASTA index (``1`` where the file has ``chr1``), kept the 2,595 fragments on the GenBank contigs both name alike and exited 0. With UCSC's sizes, the 35 cells whose only fragments are on such contigs were left out without a word.
+	- ``figwig bam2bw`` and ``figwig bam2fw`` warn on stderr when lines of a BED/tsv file are on chromosomes the sizes do not list, with their number, their share of the file and the chromosomes that have the most of them, and say when the sizes name those the other way (``1`` against ``chr1``, ``MT`` against ``chrM``). Before, only ``-v`` listed their names, and the commands ended as if they had worked. A 10x fragments file of 10.9 million fragments, converted with the sizes of Ensembl's FASTA index (``1`` where the file has ``chr1``), kept the 2,595 fragments on the GenBank contigs both name alike and exited 0 without a word. The files written are the same to the byte. Thanks @odessiarose!
 
-	- ``figwig bam2fw`` refuses a BED/tsv file when the sizes name its chromosomes the other way (``1`` against ``chr1``, ``MT`` against ``chrM``), or when none of its lines is kept, as it refuses a BAM whose header shares no chromosome with the sizes. The second rule also covers ``--barcode-column``, where it replaces the message ``no fragment of X is on a chromosome of SIZES``. ``figwig bam2bw`` warns and goes on, as bam2bw 0.5.1 would.
+	- ``figwig bam2fw`` refuses a BED/tsv file when none of its lines is on a chromosome of the sizes, as it refuses a BAM whose header shares none with them. With ``--barcode-column`` the message replaces ``no fragment of X is on a chromosome of SIZES``. ``figwig bam2bw`` warns and goes on, as bam2bw 0.5.1 would. Thanks @odessiarose!
 
 	- The per-line loop that reads BED/tsv files the fast readers decline now closes its file.
+
+Platforms
+---------
+
+	- figwig's kernels check each entry they load from numba's on-disk cache, and compile again any whose code is for another signature, writing the right code over it. numba saves an entry with no lock between processes, so two processes that compiled two signatures of one kernel at once, on an empty cache, could file one signature with the other's code; a later read that compiled a kernel calling it failed with a numba ``TypingError``, and a call of it with "can't unbox array", until the cache was cleared. A cache already holding such an entry is repaired the first time the entry is loaded.
+
+Tests
+-----
+
+	- CI compiles the slowest kernels once each, on every core, before the tests start, where pytest's workers compiled many of them twice, and runs the tests of reads with ``cast`` as a job of their own beside the rest. A change to one file of kernels compiles again only that file's kernels and those of the files that import it, and a run whose tests fail keeps what it compiled. ``tests/kernel_cache.py`` does this, and ``python tests/kernel_cache.py compile rest`` before ``uv run pytest -n 8`` does the same on an empty cache elsewhere. ``write_sparse`` is now tested in every element type and kind of chunk.
+	- The tests of ``bam2bw`` are tables of flags and the counts they give, checked on every chromosome and strand, and tests that repeated a stricter one are gone. Damaged headers are now tested past their own checksum, each for the message that refuses it, and so is a file cut short while it is being read.
 
 Version 0.3.2
 =============

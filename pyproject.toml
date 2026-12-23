@@ -44,6 +44,9 @@ fast = [
 isal = [
     "isal>=1.8",
 ]
+scipy = [
+    "scipy>=1.10",
+]
 cuda = [
     "cupy-cuda12x>=13",
 ]
@@ -66,6 +69,7 @@ dev = [
     "pyfaidx>=0.8",
     "biopython>=1.73",
     "tqdm>=4.60",
+    "scipy>=1.10",
     "ruff>=0.4",
     "build>=1.0",
     "twine>=4.0",
@@ -109,6 +113,9 @@ exclude = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 filterwarnings = ["error"]
+markers = [
+    "cast: figwig reads stored in another dtype with cast=, a CI job of their own",
+]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F"]

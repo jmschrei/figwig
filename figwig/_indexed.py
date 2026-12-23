@@ -496,7 +496,8 @@ def _last_record_kernel():
 	global _last_compiled
 	if _last_compiled is None:
 		import numba
-		_last_compiled = numba.njit(cache=True, nogil=True)(_last_record)
+		from ._numba_cache import _checked
+		_last_compiled = _checked(numba.njit(cache=True, nogil=True)(_last_record))
 	return _last_compiled
 
 
@@ -509,7 +510,8 @@ def _runs_kernel():
 	global _runs_compiled
 	if _runs_compiled is None:
 		import numba
-		_runs_compiled = numba.njit(cache=True, nogil=True)(_keys_to_runs)
+		from ._numba_cache import _checked
+		_runs_compiled = _checked(numba.njit(cache=True, nogil=True)(_keys_to_runs))
 	return _runs_compiled
 
 
@@ -580,7 +582,8 @@ def _dense_kernel():
 	global _dense_compiled
 	if _dense_compiled is None:
 		import numba
-		_dense_compiled = numba.njit(cache=True, nogil=True)(_keys_to_dense)
+		from ._numba_cache import _checked
+		_dense_compiled = _checked(numba.njit(cache=True, nogil=True)(_keys_to_dense))
 	return _dense_compiled
 
 
@@ -636,7 +639,8 @@ def _sparse_kernel():
 	global _sparse_compiled
 	if _sparse_compiled is None:
 		import numba
-		_sparse_compiled = numba.njit(cache=True, nogil=True)(_keys_to_sparse)
+		from ._numba_cache import _checked
+		_sparse_compiled = _checked(numba.njit(cache=True, nogil=True)(_keys_to_sparse))
 	return _sparse_compiled
 
 

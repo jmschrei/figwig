@@ -17,6 +17,11 @@ from itertools import pairwise
 
 import numpy
 
+from ._cast import _INTEGER
+from ._cast import _HALF
+from ._cast import _Conversion
+from ._cast import _check_cast
+from ._cast import _check_dtype
 from ._kernels import _compiled
 from ._kernels import _inflate_blocks
 from ._kernels import _pread
@@ -323,7 +328,9 @@ class BigWigReader:
 	def read(self, chroms: str | list[str] | numpy.ndarray, starts: list[int] |
 		numpy.ndarray, width: int, out: numpy.ndarray | None = None,
 		n_jobs: int = 8, missing: float = 0.0, keep_nan: bool = False, *,
-		oob: float = numpy.nan, engine: str = 'auto') -> numpy.ndarray:
+		oob: float = numpy.nan, engine: str = 'auto', dtype=None,
+		cast: str = 'raise', return_counts: bool = False
+		) -> numpy.ndarray | tuple:
 		"""Read the per-base values of many windows of one width.
 
 		Window j covers [starts[j], starts[j] + width) on chroms[j], and its
@@ -333,6 +340,13 @@ class BigWigReader:
 		The result does not depend on `n_jobs`. Passing `out` reuses an array
 		from one read to the next, which a data loader can do to avoid
 		allocating a new one for every batch.
+
+		A bigWig holds float32 values, which are returned as float32 unless
+		`dtype` asks for another type. Each value is stored in that type as
+		it is decoded, so a read into uint16 takes half the memory of a read
+		into float32, and no float32 copy of the values is made; `cast` says
+		what happens to a value the type does not hold. Reads of figwig files
+		take the same arguments.
 
 
 		Parameters
@@ -351,9 +365,10 @@ class BigWigReader:
 		width: int
 			The length of every window, in bases. Must be at least 1.
 
-		out: numpy.ndarray, shape=(n, width), dtype=float32, or None, optional
-			A writeable, C-contiguous array to write the values into, which is
-			returned. If None, a new array is returned. Default is None.
+		out: numpy.ndarray, shape=(n, width), or None, optional
+			A writeable, C-contiguous array of `dtype` to write the values into,
+			which is returned. If None, a new array is returned. Default is
+			None.
 
 		n_jobs: int, optional
 			The largest number of threads to decompress and decode data blocks
@@ -384,17 +399,44 @@ class BigWigReader:
 			where it can be called without the GIL and zlib otherwise. Each
 			gives the same values. Default is 'auto'.
 
+		dtype: numpy dtype or None, optional
+			The type of the output: an integer type, float16, float32 or
+			float64. None is float32, the type the file holds. Default is None.
+
+		cast: str, optional
+			What a value the output's type does not hold does: 'raise', which
+			raises for an integer type before reading, and after reading for a
+			value beyond the range of float16, or 'round', which caps it to the
+			type's range and rounds it to the nearest value the type holds,
+			ties to even. NaN and infinities are kept in a float type; an
+			integer type caps an infinity and holds no NaN, so `missing`, and
+			`oob` where a window runs past its chromosome's end, must be
+			numbers and `keep_nan` False. Default is 'raise'.
+
+		return_counts: bool, optional
+			Whether to return the number of bases whose value was capped and
+			the number whose value was rounded, with the output. Default is
+			False.
+
 
 		Returns
 		-------
-		out: numpy.ndarray, shape=(n, width), dtype=float32
+		out: numpy.ndarray, shape=(n, width)
 			The value of every base of every window: the value of the interval
 			covering it, `missing` where no interval does, and `oob` past the
-			end of the chromosome.
+			end of the chromosome, in `dtype`.
+
+		n_capped: int
+			The bases whose value lay beyond the range of `dtype`, given with
+			`return_counts=True`.
+
+		n_rounded: int
+			The bases whose value `dtype` did not hold and was rounded, given
+			with `return_counts=True`.
 		"""
 
 		return _read([self], True, chroms, starts, width, out, n_jobs, missing,
-			keep_nan, engine, oob)
+			keep_nan, engine, oob, dtype, cast, return_counts)
 
 	def _warn_absent(self, windows, missing, stacklevel):
 		"""Warn about windows on chromosomes the file does not have.
@@ -607,10 +649,16 @@ class _Read:
 	"""
 
 	def __init__(self, bigwig, windows, out, signal, missing, decoder,
-		keep_nan=False, oob=numpy.float32(numpy.nan)):
+		keep_nan=False, oob=numpy.float32(numpy.nan), conversion=None):
 		self.bigwig, self.windows = bigwig, windows
-		self.out, self.signal, self.missing = out, signal, missing
-		self.keep_nan, self.oob = keep_nan, oob
+		self.signal, self.keep_nan = signal, keep_nan
+		if conversion is None:
+			conversion = _Conversion(numpy.dtype(numpy.float32))
+		self.conversion = conversion
+		self.out = conversion.kernel_out(out)
+		self.missing, missing_capped, missing_rounded = conversion.store(missing)
+		self.oob = conversion.store(oob)[0]
+		self.fill_flags = conversion.flags(missing, oob)
 
 		index = bigwig._get_index()
 		names, codes, starts = windows.names, windows.codes, windows.starts
@@ -620,7 +668,11 @@ class _Read:
 			dtype=numpy.int64)[codes]
 
 		present = numpy.flatnonzero(ids >= 0)
-		out[ids < 0, signal] = missing
+		absent = ids < 0
+		self.out[absent, signal] = self.missing
+		n_absent = int(absent.sum()) * windows.width
+		self.absent_counts = (n_absent * int(missing_capped), n_absent * int(
+			missing_rounded))
 		order = present[numpy.lexsort((starts[present], ids[present]))]
 		n = len(order)
 
@@ -648,6 +700,7 @@ class _Read:
 		self.bounds = numpy.append(numpy.flatnonzero(numpy.diff(batch,
 			prepend=-1)), n).tolist()
 		self.n_batches = len(self.bounds) - 1
+		self.counts = numpy.zeros((self.n_batches, 2), dtype=numpy.int64)
 		self.failed = numpy.zeros(n, dtype=numpy.bool_)
 		self.decoder = decoder if bigwig._buffer_size > 0 else None
 		self.fd = None
@@ -702,8 +755,17 @@ class _Read:
 			self._done()
 		local = self.rows[w0:w1].copy()
 		local[:, :2] -= b0
+		c = self.conversion
 		_read_windows(words, blocks, local, self.out, self.signal,
-			self.failed[w0:w1], self.missing, self.keep_nan, self.oob)
+			self.failed[w0:w1], self.missing, self.keep_nan, self.oob,
+			numpy.int64(c.mode), c.lo, c.hi, c.lo_out, c.hi_out, self.fill_flags,
+			self.counts[k])
+
+	def n_changed(self):
+		"""The bases capped and the bases rounded, as the read stored them."""
+
+		return (int(self.counts[:, 0].sum()) + self.absent_counts[0],
+			int(self.counts[:, 1].sum()) + self.absent_counts[1])
 
 	def finish(self):
 		if self.failed.any():
@@ -716,46 +778,93 @@ class _Read:
 				self.windows.describe(j)))
 
 
+def _past_end(bigwig, windows):
+	"""Whether a window on a chromosome of `bigwig` runs past its end."""
+
+	sizes = numpy.array([bigwig._chroms.get(name, (-1, 0))[1] for name in
+		windows.names], dtype=numpy.int64)[windows.codes]
+	present = numpy.array([name in bigwig._chroms for name in windows.names],
+		dtype=bool)[windows.codes]
+	return bool((windows.starts[present] + windows.width > sizes[present]).any())
+
+
 def _read(bigwigs, single, chroms, starts, width, out, n_jobs, missing,
-	keep_nan=False, engine='auto', oob=numpy.nan):
+	keep_nan=False, engine='auto', oob=numpy.nan, dtype=None, cast='raise',
+	return_counts=False):
 	"""Read windows from one or more open bigWigs into one array.
 
 	With `single`, `bigwigs` holds one BigWigReader and the output has shape
 	(n, width); otherwise it has shape (n, len(bigwigs), width), and channel
 	i holds the values from bigwigs[i]. Every file's batches run on one
-	pool of threads. This is called by `BigWigReader.read` and `read_bigwig`,
-	and the warnings it raises name the line that called them.
+	pool of threads, which store each value in the output's dtype as they
+	decode it. This is called by `BigWigReader.read` and `read_bigwig`, and
+	the warnings it raises name the line that called them.
 	"""
 
 	decoder = _decoder(engine)
 	n_jobs = _check_n_jobs(n_jobs)
 	missing = _check_missing(missing)
 	oob = _check_missing(oob, 'oob')
+	cast = _check_cast(cast)
+	dtype = numpy.dtype(numpy.float32) if dtype is None else _check_dtype(dtype)
 	windows = _Windows(chroms, starts, width)
 	n, width = windows.n, windows.width
 
 	shape = (n, width) if single else (n, len(bigwigs), width)
 	if out is None:
-		out = numpy.empty(shape, dtype=numpy.float32)
+		out = numpy.empty(shape, dtype=dtype)
 	elif not isinstance(out, numpy.ndarray):
 		raise TypeError("out must be a numpy array, not {}.".format(
 			type(out).__name__))
-	elif out.shape != shape or out.dtype != numpy.float32 or \
+	elif out.shape != shape or out.dtype != dtype or \
 			not out.flags['C_CONTIGUOUS'] or not out.flags['WRITEABLE']:
-		raise ValueError("out must be a writeable, C-contiguous float32 array "
-			"of shape {}.".format(shape))
+		raise ValueError("out must be a writeable, C-contiguous {} array "
+			"of shape {}; pass dtype= to read as another type.".format(dtype,
+			shape))
+
+	conversion = _Conversion(dtype)
+	if conversion.mode == _INTEGER:
+		if cast == 'raise':
+			raise ValueError("a bigWig holds float32 values, which {} does not "
+				"hold exactly; pass cast='round' to cap them to its range and "
+				"round them to the nearest integer.".format(dtype))
+		if keep_nan:
+			raise ValueError("keep_nan=True keeps NaN, which {} does not hold."
+				.format(dtype))
+		if numpy.isnan(missing):
+			raise ValueError("missing is nan, which {} does not hold; pass a "
+				"number.".format(dtype))
 
 	if n == 0:
-		return out
+		return (out, 0, 0) if return_counts else out
 
 	windows.check_range()
 	for bigwig in bigwigs:
 		bigwig._warn_absent(windows, missing, stacklevel=3)
 
 	out3 = out.reshape(n, 1, width) if single else out
-	_run([_Read(bigwig, windows, out3, i, missing, decoder, keep_nan, oob)
-		for i, bigwig in enumerate(bigwigs)], n_jobs)
-	return out
+	if conversion.mode == _INTEGER and numpy.isnan(oob):
+		# oob is stored only where a window runs past its chromosome's end,
+		# which is checked before anything is written into `out`.
+		if any(_past_end(bigwig, windows) for bigwig in bigwigs):
+			raise ValueError("oob is nan, which {} does not hold, and some "
+				"windows run past the end of their chromosome; pass oob=0.0 or "
+				"another number.".format(dtype))
+		reads = [_Read(bigwig, windows, out3, i, missing, decoder, keep_nan,
+			numpy.float32(0), conversion) for i, bigwig in enumerate(bigwigs)]
+	else:
+		reads = [_Read(bigwig, windows, out3, i, missing, decoder, keep_nan,
+			oob, conversion) for i, bigwig in enumerate(bigwigs)]
+
+	_run(reads, n_jobs)
+
+	n_capped = sum(read.n_changed()[0] for read in reads)
+	n_rounded = sum(read.n_changed()[1] for read in reads)
+	if conversion.mode == _HALF and cast == 'raise' and n_capped > 0:
+		raise ValueError("{} values read lie beyond +-65504, which float16 does "
+			"not hold; pass cast='round' to cap them.".format(n_capped))
+
+	return (out, n_capped, n_rounded) if return_counts else out
 
 
 class _ZlibDecoder:
@@ -891,7 +1000,8 @@ def read_bigwig(bigwigs: str | os.PathLike | BigWigReader | list | tuple,
 	chroms: str | list[str] | numpy.ndarray, starts: list[int] | numpy.ndarray,
 	width: int, out: numpy.ndarray | None = None, n_jobs: int = 8,
 	missing: float = 0.0, keep_nan: bool = False, *, oob: float = numpy.nan,
-	engine: str = 'auto') -> numpy.ndarray:
+	engine: str = 'auto', dtype=None, cast: str = 'raise',
+	return_counts: bool = False) -> numpy.ndarray | tuple:
 	"""Read the per-base values of many windows of one width from bigWigs.
 
 	Given one bigWig, this reads the windows as `BigWigReader.read` does, into
@@ -928,10 +1038,10 @@ def read_bigwig(bigwigs: str | os.PathLike | BigWigReader | list | tuple,
 	width: int
 		The length of every window, in bases.
 
-	out: numpy.ndarray, dtype=float32, or None, optional
-		A writeable, C-contiguous array to write the values into, of shape
-		(n, width) for one bigWig and (n, len(bigwigs), width) for a list.
-		Default is None.
+	out: numpy.ndarray or None, optional
+		A writeable, C-contiguous array of `dtype` to write the values into,
+		of shape (n, width) for one bigWig and (n, len(bigwigs), width) for a
+		list. Default is None.
 
 	n_jobs: int, optional
 		The largest number of threads to use, or -1 for one per CPU. Default
@@ -954,12 +1064,30 @@ def read_bigwig(bigwigs: str | os.PathLike | BigWigReader | list | tuple,
 		What inflates the data blocks: 'isal', 'zlib' or 'auto', as for
 		`BigWigReader.read`. Default is 'auto'.
 
+	dtype: numpy dtype or None, optional
+		The type of the output, None for float32; see `BigWigReader.read`.
+		Default is None.
+
+	cast: str, optional
+		What a value `dtype` does not hold does, 'raise' or 'round'; see
+		`BigWigReader.read`. Default is 'raise'.
+
+	return_counts: bool, optional
+		Whether to return the bases capped and the bases rounded, summed over
+		every file; see `BigWigReader.read`. Default is False.
+
 
 	Returns
 	-------
-	out: numpy.ndarray, dtype=float32, shape=(n, width) or (n, len(bigwigs), width)
+	out: numpy.ndarray, shape=(n, width) or (n, len(bigwigs), width)
 		The value of every base of every window, as `BigWigReader.read` gives
-		it.
+		it, in `dtype`.
+
+	n_capped: int
+		The bases capped, given with `return_counts=True`.
+
+	n_rounded: int
+		The bases rounded, given with `return_counts=True`.
 	"""
 
 	single = not isinstance(bigwigs, (list, tuple))
@@ -975,4 +1103,4 @@ def read_bigwig(bigwigs: str | os.PathLike | BigWigReader | list | tuple,
 	files = [bigwig if isinstance(bigwig, BigWigReader) else BigWigReader(
 		bigwig) for bigwig in files]
 	return _read(files, single, chroms, starts, width, out, n_jobs, missing,
-		keep_nan, engine, oob)
+		keep_nan, engine, oob, dtype, cast, return_counts)

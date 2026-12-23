@@ -5,6 +5,7 @@
 into one by copying their chunks."""
 
 import os
+import shutil
 
 import numpy
 import pytest
@@ -59,10 +60,11 @@ def test_merge_copies_every_track(tmp_path, parts):
 
 	# The output may be one of the inputs, and the merge is a copy of the
 	# chunks, so the file is their sizes less one set of tables.
-	main(['merge', '-o', first, first, second])
-	again = FigWigReader(first)
-	assert len(again.tracks) == 6
-	assert os.path.getsize(first) < os.path.getsize(out) + 1000
+	again = str(tmp_path / 'again.fw')
+	shutil.copyfile(first, again)
+	main(['merge', '-o', again, again, second])
+	assert len(FigWigReader(again).tracks) == 6
+	assert os.path.getsize(again) < os.path.getsize(out) + 1000
 
 
 def test_merge_errors(tmp_path, parts):
@@ -112,8 +114,6 @@ def test_existing_output_is_refused_without_force(tmp_path):
 	assert len(FigWigReader(out).tracks) == 6
 	main(['merge', '-o', out, '-f', a])
 	assert len(FigWigReader(out).tracks) == 5
-	main(['merge', '-o', out, out, b])
-	assert len(FigWigReader(out).tracks) == 6
 
 	other = str(tmp_path / 'l.fw')
 	write_figwig(other, CHROM_SIZES, ['y'], 'chr1', [0], numpy.ones((1, 1, 10)),

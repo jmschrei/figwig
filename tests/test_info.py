@@ -132,7 +132,6 @@ def test_summary_index_is_counted_apart_from_unused_bytes(tmp_path, order):
 def test_unused_bytes_after_an_append(tmp_path, ref):
 	path = str(tmp_path / 'grown.fw')
 	write_reference(path, ref)
-	from figwig import FigWigWriter
 	with FigWigWriter(path, None, ['more'], append=True) as writer:
 		writer.write('chr1', [0], [[[1.0] * 10]])
 	lines = _describe(FigWigReader(path), count_bytes=True)

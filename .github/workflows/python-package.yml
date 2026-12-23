@@ -2,18 +2,28 @@
 # Python versions, once more with the oldest numpy and numba that
 # pyproject.toml allows, and checks ruff and the documentation build.
 #
-# The tests compile a few hundred numba kernel specializations, which from
-# scratch is most of a job's time, so each job keeps numba's cache between
-# runs. numba invalidates a cached kernel when its own source file changes
-# (by hash from 0.61, by mtime and size before, which the checkout sets to
-# each file's last commit time) and not when a kernel or constant it uses
-# from another file changes, so the key is the hash of every file that
-# holds a kernel, with no fallback: a commit that touches one of them
-# compiles everything from scratch, as before this cache. numba also keys an
-# entry by the CPU it compiled for, and the runners of one OS come with
-# several, so the kernels are compiled for a generic CPU (NUMBA_CPU_NAME),
-# which any runner can load. The tests run on every core of the runner
-# (pytest-xdist).
+# The tests compile several hundred numba kernel specializations, which from
+# scratch is most of a job's time. Three things keep that down:
+#
+# - Each environment runs the tests as two jobs, the tests marked `cast` and
+#   the rest, which mostly compile different kernels.
+# - A job compiles the slowest kernels before the tests, each once, on every
+#   core (tests/kernel_cache.py), and then runs the tests on every core
+#   (pytest-xdist), whose workers find them in numba's cache.
+# - Each job keeps numba's cache between runs. Its key is a hash of the source
+#   of the kernels and of the list it compiles. Without a cache of that key the job takes the latest one of
+#   the same environment and deletes the kernels whose source, or that of a
+#   module they import from, has changed. numba itself checks only the file a
+#   kernel is in (by hash from 0.61, by mtime and size before, which the
+#   checkout sets to each file's last commit time). The cache is saved when
+#   tests fail too, so the run that follows does not compile it again.
+#
+# numba also keys an entry by the CPU it compiled for, and the runners of one
+# OS come with several, so the kernels are compiled for a generic CPU
+# (NUMBA_CPU_NAME), which any runner can load.
+#
+# Each action is pinned to a commit, since the owner of an action can move its
+# tags; the comment beside it is the release of that commit.
 
 name: Python package
 
@@ -23,19 +33,28 @@ on:
   pull_request:
     branches: ["main"]
 
+permissions:
+  contents: read
+
 jobs:
   test:
-    runs-on: ${{ matrix.os }}
+    name: test (${{ matrix.environment.os }}, ${{ matrix.environment.python }}${{ matrix.environment.lowest && ', lowest dependencies' || '' }}, ${{ matrix.part }})
+    runs-on: ${{ matrix.environment.os }}-latest
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
-        include:
-          - {os: macos-latest, python-version: "3.10"}
-          - {os: macos-latest, python-version: "3.13"}
-          - {os: windows-latest, python-version: "3.10"}
-          - {os: windows-latest, python-version: "3.13"}
+        environment:
+          - {os: ubuntu, python: "3.10", lowest: true}
+          - {os: windows, python: "3.10"}
+          - {os: windows, python: "3.13"}
+          - {os: macos, python: "3.10"}
+          - {os: macos, python: "3.13"}
+          - {os: ubuntu, python: "3.10"}
+          - {os: ubuntu, python: "3.11"}
+          - {os: ubuntu, python: "3.12"}
+          - {os: ubuntu, python: "3.13"}
+          - {os: ubuntu, python: "3.14"}
+        part: [cast, rest]
 
     env:
       # pybigtools 0.2.5, the reference reader, has no wheel for Python 3.14,
@@ -45,7 +64,7 @@ jobs:
       NUMBA_CPU_NAME: generic
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -53,57 +72,53 @@ jobs:
         shell: bash
         run: for f in figwig/*.py; do touch -t "$(TZ=UTC git log -1 --date=format-local:%Y%m%d%H%M.%S --format=%cd -- "$f")" "$f"; done
 
-      - name: Set up uv and Python ${{ matrix.python-version }}
-        uses: astral-sh/setup-uv@v10.2.0
+      - name: Set up uv and Python ${{ matrix.environment.python }}
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: ${{ matrix.environment.python }}
 
-      - name: Keep numba's cache between runs
-        uses: actions/cache@v4
+      - name: Name numba's cache
+        id: name
+        shell: bash
+        run: |
+          echo "environment=numba-generic-${{ matrix.environment.os }}-${{ matrix.environment.python }}${{ matrix.environment.lowest && '-lowest' || '' }}-${{ matrix.part }}-${{ hashFiles(matrix.environment.lowest && 'pyproject.toml' || 'uv.lock') }}" >> "$GITHUB_OUTPUT"
+          echo "kernels=$(uv run --no-project python tests/kernel_cache.py key)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore numba's cache
+        id: cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .numba_cache
-          key: numba-generic-${{ matrix.os }}-${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('figwig/_kernels.py', 'figwig/_figwig_kernels.py', 'figwig/bam2bw.py', 'figwig/_cells.py') }}
+          key: ${{ steps.name.outputs.environment }}-${{ steps.name.outputs.kernels }}
+          restore-keys: ${{ steps.name.outputs.environment }}-
+
+      - name: Delete kernels whose source has changed
+        run: uv run --no-project python tests/kernel_cache.py prune .numba_cache
 
       - name: Install dependencies
-        run: uv sync --extra dev
+        run: uv sync --extra dev ${{ matrix.environment.lowest && '--resolution lowest-direct' || '' }}
+
+      - name: Compile the slowest kernels
+        run: uv run --no-sync python tests/kernel_cache.py compile ${{ matrix.part }}
 
       - name: Test with pytest
-        run: uv run pytest -n auto
+        id: tests
+        run: uv run --no-sync python -m pytest -n auto --durations=10 -m "${{ matrix.part == 'cast' && 'cast' || 'not cast' }}"
 
-  lowest-dependencies:
-    runs-on: ubuntu-latest
-    env:
-      NUMBA_CACHE_DIR: ${{ github.workspace }}/.numba_cache
-      NUMBA_CPU_NAME: generic
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Give each source file its last commit time
-        run: for f in figwig/*.py; do touch -t "$(TZ=UTC git log -1 --date=format-local:%Y%m%d%H%M.%S --format=%cd -- "$f")" "$f"; done
-
-      - name: Set up uv and Python 3.10
-        uses: astral-sh/setup-uv@v10.2.0
-        with:
-          python-version: "3.10"
-
-      - name: Keep numba's cache between runs
-        uses: actions/cache@v4
+      - name: Save numba's cache
+        if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .numba_cache
-          key: numba-generic-lowest-${{ hashFiles('pyproject.toml') }}-${{ hashFiles('figwig/_kernels.py', 'figwig/_figwig_kernels.py', 'figwig/bam2bw.py', 'figwig/_cells.py') }}
-
-      - name: Test with the lowest direct dependencies
-        run: uv run --isolated --resolution lowest-direct --extra dev pytest -n auto
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   lint-and-docs:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up uv and Python 3.13
-        uses: astral-sh/setup-uv@v10.2.0
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           python-version: "3.13"
 

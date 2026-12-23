@@ -1,9 +1,10 @@
 # Reading bigWigs
 
-`BigWigReader(path).read(chroms, starts, width, out=None, n_jobs=8, missing=0.0, keep_nan=False, *, oob=nan, engine='auto')`
+`BigWigReader(path).read(chroms, starts, width, out=None, n_jobs=8, missing=0.0, keep_nan=False, *, oob=nan, engine='auto', dtype=None, cast='raise', return_counts=False)`
 and `read_bigwig(bigwigs, chroms, starts, width, ...)`, where `bigwigs` is
 one path or reader (result `(n, width)`) or a list, even of one (result
-`(n, len(bigwigs), width)`, channel `i` from `bigwigs[i]`). Always float32.
+`(n, len(bigwigs), width)`, channel `i` from `bigwigs[i]`). float32 unless
+`dtype=` asks for another (see below).
 `engine='auto'` inflates with ISA-L when the `isal` extra (python-isal 1.8
 or 1.9, built on the ISA-L versions the kernel knows, 2.31.1 and 2.32.1) is
 installed and with
@@ -52,6 +53,23 @@ bases a window runs off a chromosome's end with 0 instead of NaN, and leaves NaN
 for an interval whose value is NaN (`keep_nan=True`). No zoom levels are
 used: binned values are a reshape, `y.reshape(len(y), -1, 32).mean(axis=-1)`
 (`numpy.nanmean` if windows pass chromosome ends).
+
+## Other dtypes
+
+`dtype=` takes any integer type, float16, float32 or float64 (a torch
+dtype too; bfloat16 is refused), and each value is stored in it as it is
+decoded: no float32 copy, so a uint8 read takes a quarter of the memory.
+The rules are those of a figwig file read:
+- an integer type raises unless `cast="round"`, since a bigWig holds
+  float32: it caps to the type's range and rounds to nearest, ties to even;
+- an integer type holds no NaN: `keep_nan=True` and `missing=nan` raise, and
+  so does the default `oob=nan` when a window runs past its chromosome's
+  end → `oob=0.0`;
+- float16 rounds, and raises after the read for a value beyond +-65504
+  unless `cast="round"` caps it;
+- `return_counts=True` returns `(y, n_capped, n_rounded)`, `missing`/`oob`
+  fills included; `read_bigwig` sums them over files;
+- `out=` must have the `dtype`.
 
 ## Chromosome names
 

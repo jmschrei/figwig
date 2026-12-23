@@ -53,9 +53,23 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait
 from typing import NamedTuple
+from typing import TYPE_CHECKING
 
 import numpy
 
+from ._cast import _HALF as _CAST_HALF
+from ._cast import _INTEGER as _CAST_INTEGER
+from ._cast import _Conversion
+from ._cast import _cast_values
+from ._cast import _check_cast
+from ._cast import _check_dtype
+from ._csr import _ASSEMBLE_PER_THREAD
+from ._csr import _CSR_BATCH_BYTES
+from ._csr import _CSR_BLOCK_BYTES
+from ._csr import _Store
+from ._csr import _assemble
+from ._csr import _csr_blocks
+from ._csr import _csr_tiles
 from ._figwig_kernels import _BLOCK_ENTRIES
 from ._figwig_kernels import _CRC_TABLES
 from ._figwig_kernels import _crcs_of
@@ -134,6 +148,9 @@ from ._summary_index import _SummaryIndex
 from ._summary_index import _SummaryIndexError
 from ._summary_index import _SummaryIndexReader
 from ._summary_index import _merge_ranges
+
+if TYPE_CHECKING:
+	import scipy.sparse
 
 
 _FIGWIG_MAGIC = int.from_bytes(b'FIGW', 'little')
@@ -307,15 +324,38 @@ _LIVE = numpy.dtype([('tile', '<u4'), ('kind', 'u1'), ('size', '<u4'),
 _LIVE_FIELDS = ('tile', 'kind', 'size', 'raw', 'crc')
 
 
+def _csr_array(asker):
+	"""scipy's CSR class, for `asker`, what in the call needs it."""
+
+	try:
+		from scipy.sparse import csr_array
+	except ImportError as e:
+		raise ImportError("{} needs scipy: install figwig[scipy].".format(
+			asker)) from e
+	return csr_array
+
+
+def _check_csr_dtype(dtype):
+	if dtype == numpy.float16:
+		raise ValueError("scipy's sparse arrays do not support float16; read "
+			"with dtype='float32'.")
+
+
+def _index_dtype(largest):
+	"""The type of a CSR matrix's indices, none of them above `largest`."""
+
+	return numpy.int32 if largest <= numpy.iinfo(numpy.int32).max else \
+		numpy.int64
+
+
 class SparseWindows(NamedTuple):
 	"""The nonzero bases of a read of windows, as entries.
 
 	Entry k is base offsets[k] of window rows[k] in channel channels[k], with
 	the value values[k]. `shape` is (windows, channels, width), the shape of
 	the dense array the same read would give. Entries are sorted by row,
-	channel and offset. `scipy.sparse.coo_array((values, (rows * width +
-	offsets, channels)))` and `torch.sparse_coo_tensor` take them as they
-	are.
+	channel and offset. `to_scipy` gives them as a scipy matrix with a row
+	per window, and `torch.sparse_coo_tensor` takes them as they are.
 	"""
 
 	rows: numpy.ndarray
@@ -323,6 +363,41 @@ class SparseWindows(NamedTuple):
 	offsets: numpy.ndarray
 	values: numpy.ndarray
 	shape: tuple
+
+	def to_scipy(self) -> scipy.sparse.csr_array:
+		"""The entries as a scipy CSR matrix with one row per window.
+
+		Row j is window j with its channels laid end to end, so that base b
+		of channel c is column c * width + b, and the matrix equals the
+		dense read reshaped to (windows, channels * width). A window without
+		entries is an empty row, and a NaN value is an entry. A base past
+		the end of its chromosome has no entry and so reads as 0, where a
+		dense read into a float type gives NaN. A read with `sparse='csr'`
+		gives the same matrix without holding the entries.
+
+		The entries are already in the matrix's order, so nothing is sorted,
+		and the matrix's data is `values` itself, not a copy. Its indices are
+		int32 where they fit and int64 otherwise. scipy has no arithmetic for
+		float16, so entries read as float16 raise.
+
+		Returns
+		-------
+		X: scipy.sparse.csr_array, shape=(windows, channels * width)
+			The value of every base of every window, of the dtype of `values`.
+		"""
+
+		csr_array = _csr_array("to_scipy")
+		if not isinstance(self.values, numpy.ndarray):
+			raise TypeError("to_scipy takes entries in host memory, not {}; read "
+				"without device=.".format(type(self.values).__name__))
+		_check_csr_dtype(self.values.dtype)
+
+		n, n_channels, width = self.shape
+		index = _index_dtype(max(n_channels * width, len(self.values)))
+		columns = (self.channels * width + self.offsets).astype(index)
+		bounds = numpy.searchsorted(self.rows, numpy.arange(n + 1)).astype(index)
+		return csr_array((self.values, columns, bounds), shape=(n, n_channels *
+			width))
 
 
 class SparseEntries(NamedTuple):
@@ -5051,10 +5126,11 @@ class FigWigReader:
 	def read(self, chroms: str | list[str] | numpy.ndarray, starts: list[int] |
 		numpy.ndarray, width: int, tracks: str | int | list | None = None,
 		out: numpy.ndarray | None = None, dtype=None, n_jobs: int = 8,
-		sparse: bool = False, labels: list | numpy.ndarray | None = None,
+		sparse: bool | str = False, labels: list | numpy.ndarray | None = None,
 		bins: int | None = None, nan: str = 'propagate', device: str | int |
 		None = None, channels: str | None = None, items: str | None = None,
-		absent: str = 'raise') -> numpy.ndarray | SparseWindows:
+		absent: str = 'raise', cast: str = 'raise', return_counts: bool = False
+		) -> numpy.ndarray | SparseWindows | scipy.sparse.csr_array | tuple:
 		"""Read the per-base values of many windows of one width.
 
 		Window j is [starts[j], starts[j] + width) on chroms[j], and its
@@ -5079,6 +5155,11 @@ class FigWigReader:
 		with `absent='zero'`. A dense output of more than 8 GiB raises unless
 		`out` is given, since a read of thousands of tracks wants
 		`sparse=True` or `labels`.
+
+		Each value is stored in the output's type as it is decoded, so a
+		read into a narrower type, such as uint16 or float16, takes no more
+		memory than its output; `cast` says what happens to a value the type
+		does not hold. Reads of bigWigs take the same arguments.
 
 		Parameters
 		----------
@@ -5110,16 +5191,24 @@ class FigWigReader:
 			of them exactly, which is float64 for a float32 track read with
 			an int32 or uint32 one; sums per label or bin are float64 when
 			any track read is an integer track, and otherwise float32, or
-			float64 for a float64 track. An integer type that
-			cannot hold a track's values, or a sum, raises. Default is None.
+			float64 for a float64 track. A read of values may ask for any
+			integer type, float16, float32 or float64; a sum, for an integer
+			type or float32 or float64. An integer type that cannot hold a
+			track's values raises unless cast='round', and one that cannot
+			hold a sum raises. Default is None.
 
 		n_jobs: int, optional
 			The most threads to use, or -1 for one per CPU; a read uses one
 			thread per 64 chunks it touches, up to this many. Default is 8.
 
-		sparse: bool, optional
-			Whether to return the nonzero bases as entries instead of a dense
-			array. Default is False.
+		sparse: bool or str, optional
+			Whether to return the nonzero bases instead of a dense array: True
+			gives them as entries, and 'csr' as a scipy CSR matrix with a row per
+			window, base b of channel c in column c * width + b, the matrix
+			`SparseWindows.to_scipy` gives. 'csr' builds the matrix straight from
+			the file, in less time and in little more memory than the matrix
+			takes, unless a track is named twice. It needs the `scipy` extra, and
+			takes neither float16 nor `device`. Default is False.
 
 		labels: list or numpy.ndarray of int, or None, optional
 			One label per track read, from 0, or -1 to leave the track out,
@@ -5168,31 +5257,62 @@ class FigWigReader:
 			on contigs it was not written with, can name one it does not
 			have. Default is 'raise'.
 
+		cast: str, optional
+			What a value the output's type does not hold does, in a read of
+			values rather than sums: 'raise', which raises for an integer
+			type that does not hold every track read before reading, and after
+			reading for a value beyond the range of float16, or 'round', which
+			caps it to the type's range and rounds it to the nearest value the
+			type holds, ties to even. NaN and infinities are kept in a float
+			type; an integer type caps an infinity, and a NaN read into one
+			raises. A float32 output rounds a float64 track's values and holds
+			those beyond its range as infinities unless cast='round' caps them.
+			Default is 'raise'.
+
+		return_counts: bool, optional
+			Whether to return the number of bases whose value was capped and
+			the number whose value was rounded, with the output. Sums count
+			neither. Default is False.
+
 		Returns
 		-------
-		out: numpy.ndarray, cupy.ndarray or SparseWindows
+		out: numpy.ndarray, cupy.ndarray, SparseWindows or scipy.sparse.csr_array
 			The value of every base of every window in every track, dense;
-			or the nonzero bases as entries with `sparse`; or the sums per
+			or the nonzero bases as entries or a matrix with `sparse`; or the sums per
 			label with `labels`, or per bin with `bins`; or, with `channels`,
 			(n, items, channels, width).
+
+		n_capped: int
+			The bases whose value lay beyond the range of the output's type,
+			given with `return_counts=True`.
+
+		n_rounded: int
+			The bases whose value the output's type did not hold and was
+			rounded, given with `return_counts=True`.
 		"""
 
+		cast = _check_cast(cast)
+		counts = [0, 0] if return_counts else None
 		tracks = self._in_file(tracks)
 		if absent not in ('raise', 'zero'):
 			raise ValueError("absent must be 'raise' or 'zero', not {!r}.".format(
 				absent))
+		held = None
 		if absent == 'zero':
 			names, codes = _chrom_codes(chroms, len(numpy.atleast_1d(starts)))
 			held = numpy.array([name in self._tids for name in names], dtype=bool)
-			if not held.all():
-				return self._read_held(numpy.array(names, dtype=str)[codes], numpy.
-					asarray(starts), held[codes], width, tracks, out, dtype, n_jobs,
-					sparse, labels, bins, nan, device, channels, items)
-		return self._read_any(chroms, starts, width, tracks, out, dtype, n_jobs,
-			sparse, labels, bins, nan, device, channels, items)
+		if held is not None and not held.all():
+			y = self._read_held(numpy.array(names, dtype=str)[codes], numpy.asarray(
+				starts), held[codes], width, tracks, out, dtype, n_jobs, sparse,
+				labels, bins, nan, device, channels, items, cast, counts)
+		else:
+			y = self._read_any(chroms, starts, width, tracks, out, dtype, n_jobs,
+				sparse, labels, bins, nan, device, channels, items, cast, counts)
+		return (y, counts[0], counts[1]) if return_counts else y
 
 	def _read_held(self, chroms, starts, kept, width, tracks, out, dtype, n_jobs,
-		sparse, labels, bins, nan, device, channels, items):
+		sparse, labels, bins, nan, device, channels, items, cast='raise',
+		counts=None):
 		"""`read` with `absent='zero'` where some windows are on chromosomes
 		the file does not have: the other windows are read alone and put in
 		their rows, and those windows' rows are 0, or hold no entries."""
@@ -5202,13 +5322,20 @@ class FigWigReader:
 				"as a list or array.")
 		rows = numpy.flatnonzero(kept)
 		y = self._read_any(chroms[rows], starts[rows], width, tracks, None, dtype,
-			n_jobs, sparse, labels, bins, nan, device, channels, items)
+			n_jobs, sparse, labels, bins, nan, device, channels, items, cast,
+			counts)
 		n = len(kept)
 		if device is not None:
 			from ._cuda import _cupy
 			xp = _cupy()
 		else:
 			xp = numpy
+		if isinstance(sparse, str):
+			entries = numpy.zeros(n, dtype=y.indptr.dtype)
+			entries[rows] = numpy.diff(y.indptr)
+			bounds = numpy.concatenate([[0], numpy.cumsum(entries)]).astype(
+				y.indptr.dtype)
+			return type(y)((y.data, y.indices, bounds), shape=(n, y.shape[1]))
 		if sparse:
 			return SparseWindows(xp.asarray(rows)[y.rows], y.channels, y.offsets,
 				y.values, (n,) + tuple(y.shape[1:]))
@@ -5225,7 +5352,8 @@ class FigWigReader:
 		return out
 
 	def _read_any(self, chroms, starts, width, tracks, out, dtype, n_jobs,
-		sparse, labels, bins, nan, device, channels, items):
+		sparse, labels, bins, nan, device, channels, items, cast='raise',
+		counts=None):
 		"""`read` of the file's tracks `tracks`, on the host or `device`."""
 
 		if channels is not None or items is not None:
@@ -5234,14 +5362,19 @@ class FigWigReader:
 				raise ValueError("channels cannot be given with sparse, labels or "
 					"out.")
 			y = self.read(chroms, starts, width, tracks=self._held(ids),
-				dtype=dtype, n_jobs=n_jobs, bins=bins, nan=nan, device=device)
+				dtype=dtype, n_jobs=n_jobs, bins=bins, nan=nan, device=device,
+				cast=cast, return_counts=counts is not None)
+			if counts is not None:
+				y, n_capped, n_rounded = y
+				counts[0] += n_capped
+				counts[1] += n_rounded
 			return y.reshape(y.shape[:1] + shape + y.shape[2:])
 		if device is not None:
 			from ._cuda import _read_on_device
 			return _read_on_device(self, device, chroms, starts, width, tracks, out,
-				dtype, n_jobs, sparse, labels, bins, None, nan)
+				dtype, n_jobs, sparse, labels, bins, None, nan, cast, counts)
 		return self._read(chroms, starts, width, tracks, out, dtype, n_jobs,
-			sparse, labels, bins, None, nan)
+			sparse, labels, bins, None, nan, None, cast, counts)
 
 	def _arrange(self, tracks, channels, items):
 		"""The tracks `tracks` names arranged by item and channel: their ids
@@ -5623,13 +5756,17 @@ class FigWigReader:
 		return peak * terms < limit
 
 	def _read(self, chroms, starts, width, tracks, out, dtype, n_jobs, sparse,
-		labels, bins, stops, nan='propagate', pairs=None):
+		labels, bins, stops, nan='propagate', pairs=None, cast='raise',
+		counts=None):
 		"""`read`, with `stops` the windows' ends when they differ in
 		length (`sums`), and then `width` the longest and `bins` equal to
 		it, so that each window's sum is its one bin; `nan` is what a NaN
 		base does to a binned sum. With `pairs`, a track id per window of
 		the tracks given, window j reads track pairs[j] alone into one
-		channel, as `_paired_sums` asks."""
+		channel, as `_paired_sums` asks. `cast` is what a value of a read
+		that is not a sum does where the output's type does not hold it,
+		and `counts`, a list of two, is raised by the bases capped and the
+		bases rounded."""
 
 		n_jobs = _check_n_jobs(n_jobs)
 		if nan not in _NAN_MODES:
@@ -5650,10 +5787,16 @@ class FigWigReader:
 		if len(unknown) > 0:
 			raise ValueError(_unknown_chromosome(unknown[0], self.chrom_sizes))
 		windows.check_range()
+		if not isinstance(sparse, (bool, numpy.bool_)) and sparse != 'csr':
+			raise ValueError("sparse must be True, False or 'csr', not {!r}.".format(
+				sparse))
+		csr = sparse == 'csr'
 		if sparse and (labels is not None or bins is not None):
 			raise ValueError("sparse cannot be given with labels or bins.")
 		if sparse and out is not None:
 			raise ValueError("out cannot be given with sparse=True.")
+		if csr:
+			csr_array = _csr_array("sparse='csr'")
 
 		if bins is not None:
 			if isinstance(bins, bool) or not isinstance(bins, (int,
@@ -5736,7 +5879,9 @@ class FigWigReader:
 					got.shape[2], -1)[..., :out_width].reshape((n, out_width) if
 					single else (n, got.shape[2], out_width)))
 
-		dtype = self._dtype(ids, dtype, summing)
+		dtype = self._dtype(ids, dtype, summing, cast)
+		conversion = None if summing else self._conversion(ids, dtype, cast,
+			counts is not None)
 		shape = (n, out_width) if single else (n, n_channels, out_width)
 		self._check_file()
 
@@ -5747,8 +5892,14 @@ class FigWigReader:
 			dtype=numpy.int64)[windows.codes]
 		starts = windows.starts
 		lengths = self._lengths[tids]
+		# A plain read of distinct tracks, each its own channel, needs no dict of
+		# them, which for a read of 100,000 is most of what it takes.
 		first_channel, copies = {}, []
-		for channel, i in enumerate(ids.tolist()):
+		seen = numpy.zeros(len(self._file_tracks), dtype=bool)
+		seen[ids] = True
+		distinct = labels is None and pairs is None and self.order == \
+			'positions' and int(numpy.count_nonzero(seen)) == len(ids)
+		for channel, i in enumerate([] if distinct else ids.tolist()):
 			if i in first_channel:
 				copies.append((channel, first_channel[i]))
 			else:
@@ -5761,14 +5912,24 @@ class FigWigReader:
 
 		# The tasks come first, since the threads and the copies follow
 		# them; they get their output once it is allocated.
-		mode = 'list' if sparse else 'sum' if summing else 'dense'
+		if csr:
+			_check_csr_dtype(dtype)
+			if copies:
+				# A track named twice is an entry in two places, which the entries
+				# are sorted for.
+				return self._read(chroms, starts, width, tracks, None, dtype, n_jobs,
+					True, None, None, None, cast=cast, counts=counts).to_scipy()
+			store = _Store(dtype, conversion, _index_dtype(n_channels * width))
+		mode = 'csr' if csr else 'list' if sparse else 'sum' if summing else \
+			'dense'
 		accumulate = labels is not None
 		cut_inside = False
 		if self.order == 'positions' and pairs is not None:
 			tasks, n_threads, cut_inside = self._plan_paired(pairs, tids, starts,
 				lengths, width, mode, bins or 1, stops, nan_mode, n_jobs)
 		elif self.order == 'positions':
-			read_ids = numpy.array(list(first_channel), dtype=numpy.int64)
+			read_ids = ids if distinct else numpy.array(list(first_channel),
+				dtype=numpy.int64)
 			groups_read = numpy.unique(self._group_of[read_ids]).tolist()
 			tiles = _window_tiles(self.tile, self._tile_offsets, tids, starts,
 				lengths, width, stops)
@@ -5791,7 +5952,8 @@ class FigWigReader:
 					'dense' else 0
 				n_threads = min(n_threads, max(_MIN_READ_THREADS, read_bytes //
 					_THREAD_READ_BYTES + out_bytes // _THREAD_OUT_BYTES))
-			channels = numpy.array(list(first_channel.values()), dtype=numpy.int64)
+			channels = numpy.arange(len(ids)) if distinct else numpy.array(list(
+				first_channel.values()), dtype=numpy.int64)
 			# The tracks read, grouped once: a scan per group would cost
 			# tracks times groups on a read of thousands of each.
 			by_group = numpy.argsort(self._group_of[read_ids], kind='stable')
@@ -5914,6 +6076,22 @@ class FigWigReader:
 					2.0 ** 24)):
 				inner = numpy.zeros(shape, dtype=numpy.float64)
 
+		if csr:
+			for task in tasks:
+				task.store = store
+			self._run(tasks, n_threads)
+			if conversion is not None:
+				found = sum((task.entries.tallies[0] for task in tasks), numpy.zeros(
+					3, dtype=numpy.int64))
+				self._settle_counts(conversion, cast, found.tolist(), counts)
+
+			def each(m, task, entries):
+				threads = min(n_threads, m, 1 + entries // _ASSEMBLE_PER_THREAD)
+				_each(self._pool_for(threads) if threads > 1 else None, m, task)
+
+			return csr_array(_assemble(tasks, store, n, dtype, each), shape=(n,
+				n_channels * width))
+
 		if n == 0:
 			if sparse:
 				empty = numpy.zeros(0, dtype=numpy.int64)
@@ -5923,14 +6101,32 @@ class FigWigReader:
 
 		out3 = None if sparse else inner.reshape(n, 1, out_width) if single \
 			else inner
+		# The kernels write float16 as its bits, into the output viewed as
+		# uint16, since numba has no float16.
+		written = out3 if out3 is None or conversion is None else out3.view(
+			conversion.view)
 		for task in tasks:
-			task.out = out3
+			task.out = written
+			task.conversion = conversion if mode == 'dense' else None
 
 		self._run(tasks, n_threads, out3 if mode == 'sum' else None, buffers > 0)
 
 		if sparse:
-			return self._gather(tasks, copies, n, len(ids), width, dtype,
-				n_threads)
+			found = [0, 0, 0]
+			entries = self._gather(tasks, copies, n, len(ids), width, dtype,
+				n_threads, conversion, found)
+			self._settle_counts(conversion, cast, found, counts)
+			return entries
+
+		if conversion is not None:
+			per_channel = numpy.zeros((n_channels, 3), dtype=numpy.int64)
+			for task in tasks:
+				if task.counts is not None:
+					per_channel += task.counts[:n_channels]
+			for channel, source in copies:
+				per_channel[channel] = per_channel[source]
+			self._settle_counts(conversion, cast, per_channel.sum(axis=0).tolist(),
+				counts)
 
 		if nan_mode == 2:
 			# The kernels count a bin's NaN bases, since the bases that are
@@ -5963,10 +6159,59 @@ class FigWigReader:
 
 		return out
 
-	def _gather(self, tasks, copies, n, n_channels, width, dtype, n_threads):
+	@staticmethod
+	def _settle_counts(conversion, cast, found, counts):
+		"""Raise for what a read stored that its type does not hold, as the
+		conversion's mode and `cast` say, then add the bases capped and
+		rounded, found[0] and found[1], to `counts`."""
+
+		if conversion is None:
+			return
+		n_capped, n_rounded, n_nan = (int(x) for x in found)
+		if conversion.mode == _CAST_INTEGER and n_nan > 0:
+			raise ValueError("{} values read are NaN, which {} does not hold."
+				.format(n_nan, conversion.dtype))
+		if conversion.mode == _CAST_HALF and cast == 'raise' and n_capped > 0:
+			raise ValueError("{} values read lie beyond +-65504, which float16 "
+				"does not hold; pass cast='round' to cap them.".format(n_capped))
+		if counts is not None:
+			counts[0] += n_capped
+			counts[1] += n_rounded
+
+	@staticmethod
+	def _entries(rows, channels, offsets, values, dtype, conversion, found,
+		shape):
+		"""A `SparseWindows` of these entries, with the values, float64,
+		stored in `dtype` as `conversion` says and counted into `found`. An
+		entry whose value an integer or float16 conversion stores as 0, by
+		rounding, capping or underflow, is left out, since a sparse read
+		holds the nonzero bases."""
+
+		if conversion is None:
+			return SparseWindows(rows, channels, offsets, values.astype(dtype,
+				copy=False), shape)
+		stored = numpy.empty(len(values), dtype=conversion.view)
+		counted = numpy.zeros((1, 3), dtype=numpy.int64)
+		_cast_values(values, stored, conversion.conv, conversion.ends, counted)
+		for k in range(3):
+			found[k] += int(counted[0, k])
+		values = stored.view(dtype)
+		if conversion.mode in (_CAST_INTEGER, _CAST_HALF):
+			keep = values != 0
+			if not keep.all():
+				rows, channels, offsets, values = rows[keep], channels[keep], offsets[
+					keep], values[keep]
+		return SparseWindows(rows, channels, offsets, values, shape)
+
+	def _gather(self, tasks, copies, n, n_channels, width, dtype, n_threads,
+		conversion=None, found=None):
 		"""The entries of a sparse read's tasks, as one `SparseWindows`
 		sorted by row, channel and offset, with each array built and freed
-		as late as it can be."""
+		as late as it can be; the values are stored in `dtype` as
+		`conversion` says, counted into `found`."""
+
+		if found is None:
+			found = [0, 0, 0]
 
 		parts = [task.entries for task in tasks if task.entries is not None]
 		total = sum(len(p[0]) for p in parts)
@@ -5981,8 +6226,8 @@ class FigWigReader:
 				n_channels, n_channels, n_threads)
 			del parts
 			if ok:
-				return SparseWindows(rows, channels, offsets, values.astype(dtype,
-					copy=False), (n, n_channels, width))
+				return self._entries(rows, channels, offsets, values, dtype,
+					conversion, found, (n, n_channels, width))
 		else:
 			if parts:
 				rows = numpy.concatenate([p[0] for p in parts]).astype(numpy.int64,
@@ -6012,17 +6257,16 @@ class FigWigReader:
 				rows_, channels_, offsets_, values_, ok = _bucket_sort(rows,
 					channels, offsets, values, n_channels, n * n_channels)
 				if ok:
-					return SparseWindows(rows_, channels_, offsets_, values_.astype(
-						dtype, copy=False), (n, n_channels, width))
+					return self._entries(rows_, channels_, offsets_, values_, dtype,
+						conversion, found, (n, n_channels, width))
 		key = (rows * n_channels + channels) * width + offsets
 		order = numpy.argsort(key)
 		del key
 		rows = rows[order]
 		channels = channels[order]
 		offsets = offsets[order]
-		values = values[order].astype(dtype, copy=False)
-		return SparseWindows(rows, channels, offsets, values, (n, n_channels,
-			width))
+		return self._entries(rows, channels, offsets, values[order], dtype,
+			conversion, found, (n, n_channels, width))
 
 	def _bucket_gather(self, parts, n_buckets, n_channels, n_threads):
 		"""The parts' entries sorted by (row, channel) by a counting sort,
@@ -6160,10 +6404,12 @@ class FigWigReader:
 			raise ValueError("tracks must name at least one track.")
 		return ids, single
 
-	def _dtype(self, ids, dtype, summing=False):
+	def _dtype(self, ids, dtype, summing=False, cast='raise'):
 		"""The output dtype for these tracks, checked against their values:
 		the narrowest type that holds every track exactly, or, for sums,
-		float32 unless that would round a track."""
+		float32 unless that would round a track. A read of values, not
+		sums, may ask for float16, and with cast='round' for an integer type
+		that does not hold every track, whose values `_conversion` stores."""
 
 		# The tracks' dtypes as codes into _DTYPES, so that a read of
 		# thousands of tracks does not build a dtype for each.
@@ -6178,6 +6424,8 @@ class FigWigReader:
 				dtype = own[0]
 			else:
 				dtype = numpy.result_type(*own)
+		elif not summing:
+			dtype = _check_dtype(dtype)
 		else:
 			if type(dtype).__module__ == 'torch':
 				dtype = str(dtype).split('.')[-1]
@@ -6194,23 +6442,54 @@ class FigWigReader:
 				raise ValueError("dtype must be an integer or float type of 32 "
 					"or 64 bits, not {}.".format(dtype))
 
-		if dtype.kind in 'iu':
+		if dtype.kind in 'iu' and (summing or cast == 'raise'):
 			info = numpy.iinfo(dtype)
 			floats = numpy.flatnonzero(self._dtype_codes[ids] >= _DTYPES.index(
 				'float32'))
 			if len(floats) > 0:
-				raise ValueError("track {!r} is {} and cannot be read as {}."
+				raise ValueError("track {!r} is {} and cannot be read as {}{}."
 					.format(self._file_tracks[int(ids[floats[0]])]['name'], self._file_tracks[
-					int(ids[floats[0]])]['dtype'], dtype))
+					int(ids[floats[0]])]['dtype'], dtype, "" if summing else "; pass "
+					"cast='round' to cap its values to the type's range and round them "
+					"to the nearest integer"))
 			outside = numpy.flatnonzero((self._file_stats['min'][ids] < info.min) | (
 				self._file_stats['max'][ids] > info.max))
 			if len(outside) > 0 and not summing:
 				i = int(ids[outside[0]])
 				raise ValueError("track {!r} has values from {} to {}, which {} "
-					"does not hold.".format(self._file_tracks[i]['name'], self._file_stats[i][
-					'min'], self._file_stats[i]['max'], dtype))
+					"does not hold{}.".format(self._file_tracks[i]['name'], self._file_stats[
+					i]['min'], self._file_stats[i]['max'], dtype, "" if summing else
+					"; pass cast='round' to cap them to its range"))
 
 		return dtype
+
+	def _conversion(self, ids, dtype, cast, counting):
+		"""How a read of these tracks' values into `dtype` stores them: a
+		`_Conversion`, or None where each is stored as it is, which holds
+		them all, or rounds them into float32 when neither cast='round' nor
+		the counts ask otherwise."""
+
+		codes = self._dtype_codes[ids]
+		if len(ids) == 0:
+			return None
+		if dtype.kind in 'iu':
+			info = numpy.iinfo(dtype)
+			if (codes < _DTYPES.index('float32')).all() and (self._file_stats[
+					'min'][ids] >= info.min).all() and (self._file_stats['max'][ids] <=
+					info.max).all():
+				return None
+			return _Conversion(dtype)
+		if dtype == numpy.float16:
+			return _Conversion(dtype)
+		if dtype == numpy.float32 and (cast == 'round' or counting):
+			wide = codes == _DTYPES.index('float64')
+			for name in ('int32', 'uint32'):
+				mine = codes == _DTYPES.index(name)
+				wide |= mine & ((numpy.abs(self._file_stats['min'][ids]) > 2 ** 24) |
+					(numpy.abs(self._file_stats['max'][ids]) > 2 ** 24))
+			if wide.any():
+				return _Conversion(dtype, narrow=True, cap=cast == 'round')
+		return None
 
 	def _plan(self, g, slots, tiles, starts, width, out, mode, accumulate, bins,
 		most, stops=None, nan_mode=0, n_threads=1, read_bytes=None):
@@ -6249,6 +6528,8 @@ class FigWigReader:
 				share = max(share, min(read_bytes // (n_threads *
 					_READ_BATCHES_PER_THREAD), n_threads * _GROUP_BATCH_BYTES))
 			cap = max(int(bounds.max()), min(_BATCH_BYTES, share))
+		if mode == 'csr':
+			cap = max(int(bounds.max()), min(cap, _CSR_BATCH_BYTES))
 
 		# Batches of chunks, cut where a batch would hold too many bytes
 		# before compression or too many chunks; a binned read's batches
@@ -6402,8 +6683,9 @@ class FigWigReader:
 			prepend=-1)), [len(inverse)]])
 
 		cuts, totals, _ = _batch_cuts(bounds, numpy.ones(len(bounds),
-			dtype=numpy.int64), int(_BATCH_BYTES), int(_batch_chunks(len(unique),
-			n_jobs)), numpy.zeros(0, dtype=numpy.bool_), False)
+			dtype=numpy.int64), int(_CSR_BLOCK_BYTES if mode == 'csr' else
+			_BATCH_BYTES), int(_batch_chunks(len(unique), n_jobs)), numpy.zeros(0,
+			dtype=numpy.bool_), False)
 		tasks = []
 		for a, b, total_bytes in zip(cuts[:-1].tolist(), cuts[1:].tolist(),
 				totals.tolist()):
@@ -6597,11 +6879,13 @@ class FigWigReader:
 		# not compiled yet; a kernel another kind of read uses does not
 		# matter, or every read would start with a serial task.
 		if isinstance(tasks[0], _BlockTask):
-			kernels = (_read_blocks, _check_blocks)
+			kernels = (_csr_blocks if tasks[0].mode == 'csr' else _read_blocks,
+				_check_blocks)
 		elif isinstance(tasks[0], _BandTask):
 			kernels = (_read_groups,)
 		else:
-			kernels = (_list_tiles if tasks[0].mode == 'list' else _read_tiles,
+			kernels = (_csr_tiles if tasks[0].mode == 'csr' else _list_tiles if
+				tasks[0].mode == 'list' else _read_tiles,
 				_check_chunks_few if tasks[0].few() else _check_chunks)
 		if _fast_loader() is not None:
 			kernels += (_load_chunks,)
@@ -7106,9 +7390,28 @@ def _part_index(width):
 	return numpy.int32 if width < 2 ** 31 else numpy.int64
 
 
+_PLAIN = numpy.zeros(4, dtype=numpy.float64)
+
+
+def _conversion_arrays(conversion, out, n_channels):
+	"""The `conv`, `ends` and `counts` arrays the read kernels take: those
+	of `conversion` and a row of counts per channel, or, without one, the
+	mode that stores values as they are."""
+
+	counts = numpy.zeros((max(1, n_channels), 3), dtype=numpy.int64)
+	if conversion is None:
+		return _PLAIN, numpy.zeros(2, dtype=out.dtype), counts
+	return conversion.conv, conversion.ends, counts
+
+
 class _Task:
 	"""One batch of a position-order read: a group's live chunks and the
-	(window, tile) pairs that fall in them, including pairs on zero tiles."""
+	(window, tile) pairs that fall in them, including pairs on zero tiles.
+	`conversion` is how a plain read stores its values, and `counts` the
+	bases it capped, rounded and found NaN per channel, once run."""
+
+	conversion = None
+	counts = None
 
 	def __init__(self, reader, g, slots, gtiles, kinds, offsets, sizes, bound,
 		pair_chunks, pair_bases, pair_starts, pair_rows, out, width, mode,
@@ -7206,6 +7509,12 @@ class _Task:
 			data = numpy.zeros(8, dtype=numpy.uint8)
 			positions = numpy.zeros(0, dtype=numpy.int64)
 
+		if self.mode == 'csr':
+			self.entries = self.store.fill(_csr_tiles, (reader.tile, data,
+				positions, self.kinds, len(self.slots), self.slots, pair_chunks,
+				self.pair_bases, self.pair_starts, self.width), len(pair_chunks))
+			return
+
 		if self.mode == 'list':
 			# The count takes empty arrays of the entries' type, so that both
 			# calls are one compile.
@@ -7230,17 +7539,23 @@ class _Task:
 		# pair on its own. It is float64 for sums, and of the output's type
 		# for a plain read, whose values the output holds exactly, so that
 		# the kernels decode into one type of array.
+		# A read that stores its values as a conversion says decodes them
+		# into a float64 scratch tile as they are, and stores each window's
+		# bases from there.
 		n_channels = self.out.shape[1]
-		kind = numpy.float64 if self.accumulate or self.bins > 1 else \
-			self.out.dtype
+		conversion = self.conversion
+		kind = numpy.float64 if self.accumulate or self.bins > 1 or \
+			conversion is not None else self.out.dtype
 		scratch = numpy.zeros((0, 0), dtype=kind)
 		if n_channels * reader.tile * 8 <= _SCRATCH_BYTES:
 			scratch = numpy.empty((n_channels, reader.tile), dtype=kind)
 
+		conv, ends, counts = _conversion_arrays(conversion, self.out, n_channels)
+		self.counts = counts if conversion is not None else None
 		args = (reader.tile, data, positions, self.kinds, len(self.slots),
 			self.slots, pair_chunks, self.pair_bases, self.pair_starts,
 			self.pair_rows, self.out, self.accumulate, scratch, self.bins,
-			self.pair_stops, self.nan_mode)
+			self.pair_stops, self.nan_mode, conv, ends, counts)
 		if self.pair_tracks is None:
 			_read_tiles(*args)
 		else:
@@ -7293,7 +7608,11 @@ class _BandTask:
 
 class _BlockTask:
 	"""One batch of a track-order read: blocks of some tracks and the
-	(window, block, channel) pairs that may fall in them."""
+	(window, block, channel) pairs that may fall in them. `conversion` and
+	`counts` are as for `_Task`."""
+
+	conversion = None
+	counts = None
 
 	def __init__(self, reader, records, bound, pair_blocks, pair_slots,
 		pair_starts, pair_rows, out, width, mode, accumulate, bins, pair_stops,
@@ -7323,9 +7642,17 @@ class _BlockTask:
 			raise ValueError("a block of {} cannot be read: it is corrupt, or the "
 				"file is truncated.".format(reader.path))
 
+		if self.mode == 'csr':
+			self.entries = self.store.fill(_csr_blocks, (data, positions, kinds,
+				n_entries, self.pair_blocks, self.pair_slots, self.pair_starts,
+				self.width), len(self.pair_blocks))
+			return
+
 		empty = numpy.zeros(0, dtype=numpy.int64)
 		out = self.out if self.out is not None else numpy.zeros((1, 1, 1),
 			dtype=numpy.float32)
+		conv, ends, counts = _conversion_arrays(self.conversion, out, out.shape[1])
+		self.counts = counts if self.conversion is not None else None
 		# A binned read sums through a float64 row; the others take an empty
 		# one of the output's type, so that the kernels decode into one type
 		# of array.
@@ -7339,7 +7666,7 @@ class _BlockTask:
 			count = _read_blocks(data, positions, kinds, n_entries, self.pair_blocks,
 				self.pair_slots, self.pair_starts, self.pair_rows, self.width, out,
 				False, True, False, listed, listed, listed, numpy.zeros(0,
-				dtype=numpy.float64), scratch, 1, empty, 0)
+				dtype=numpy.float64), scratch, 1, empty, 0, conv, ends, counts)
 			rows = numpy.empty(count, dtype=index)
 			channels = numpy.empty(count, dtype=index)
 			offsets = numpy.empty(count, dtype=index)
@@ -7347,14 +7674,15 @@ class _BlockTask:
 			_read_blocks(data, positions, kinds, n_entries, self.pair_blocks,
 				self.pair_slots, self.pair_starts, self.pair_rows, self.width, out,
 				False, True, True, rows, channels, offsets, values, scratch, 1, empty,
-				0)
+				0, conv, ends, counts)
 			self.entries = (rows, channels, offsets, values)
 			return
 
 		_read_blocks(data, positions, kinds, n_entries, self.pair_blocks,
 			self.pair_slots, self.pair_starts, self.pair_rows, self.width, out,
 			self.accumulate, False, False, empty, empty, empty, numpy.zeros(0,
-			dtype=numpy.float64), scratch, self.bins, self.pair_stops, self.nan_mode)
+			dtype=numpy.float64), scratch, self.bins, self.pair_stops, self.nan_mode,
+			conv, ends, counts)
 
 
 def is_figwig(path: str | os.PathLike) -> bool:
@@ -7394,11 +7722,12 @@ def is_figwig(path: str | os.PathLike) -> bool:
 def read_figwig(figwig: str | os.PathLike | FigWigReader, chroms: str |
 	list[str] | numpy.ndarray, starts: list[int] | numpy.ndarray, width: int,
 	tracks: str | int | list | None = None, out: numpy.ndarray | None = None,
-	dtype=None, n_jobs: int = 8, sparse: bool = False, labels: list |
+	dtype=None, n_jobs: int = 8, sparse: bool | str = False, labels: list |
 	numpy.ndarray | None = None, bins: int | None = None, nan: str =
 	'propagate', device: str | int | None = None, channels: str | None = None,
-	items: str | None = None, absent: str = 'raise') -> numpy.ndarray | \
-	SparseWindows:
+	items: str | None = None, absent: str = 'raise', cast: str = 'raise',
+	return_counts: bool = False) -> (numpy.ndarray | SparseWindows |
+	scipy.sparse.csr_array | tuple):
 	"""Read the per-base values of many windows of one width from a figwig
 	file.
 
@@ -7437,8 +7766,9 @@ def read_figwig(figwig: str | os.PathLike | FigWigReader, chroms: str |
 	n_jobs: int, optional
 		The most threads to use, or -1 for one per CPU. Default is 8.
 
-	sparse: bool, optional
-		Whether to return the nonzero bases as entries; see
+	sparse: bool or str, optional
+		Whether to return the nonzero bases as entries, or with 'csr' as a
+		scipy CSR matrix; see
 		`FigWigReader.read`. Default is False.
 
 	labels: list or numpy.ndarray of int, or None, optional
@@ -7466,11 +7796,25 @@ def read_figwig(figwig: str | os.PathLike | FigWigReader, chroms: str |
 		'raise' or 'zero', what a window on a chromosome the file does not
 		have gives; see `FigWigReader.read`. Default is 'raise'.
 
+	cast: str, optional
+		What a value `dtype` does not hold does, 'raise' or 'round'; see
+		`FigWigReader.read`. Default is 'raise'.
+
+	return_counts: bool, optional
+		Whether to return the bases capped and the bases rounded; see
+		`FigWigReader.read`. Default is False.
+
 	Returns
 	-------
 	out: numpy.ndarray, cupy.ndarray or SparseWindows
 		The value of every base of every window in every track, or the
 		entries, or the sums per label or bin.
+
+	n_capped: int
+		The bases capped, given with `return_counts=True`.
+
+	n_rounded: int
+		The bases rounded, given with `return_counts=True`.
 	"""
 
 	if not isinstance(figwig, (str, os.PathLike, FigWigReader)):
@@ -7480,7 +7824,8 @@ def read_figwig(figwig: str | os.PathLike | FigWigReader, chroms: str |
 	reader = figwig if isinstance(figwig, FigWigReader) else FigWigReader(figwig)
 	return reader.read(chroms, starts, width, tracks=tracks, out=out,
 		dtype=dtype, n_jobs=n_jobs, sparse=sparse, labels=labels, bins=bins,
-		nan=nan, device=device, channels=channels, items=items, absent=absent)
+		nan=nan, device=device, channels=channels, items=items, absent=absent,
+		cast=cast, return_counts=return_counts)
 
 
 def write_figwig(path: str | os.PathLike, chrom_sizes: dict | list,

@@ -85,8 +85,16 @@ one.
 The output's dtype is the tracks' own when they share one, and otherwise
 the narrowest type that holds every one of them exactly: float32 for a
 uint8, int16 or uint16 track read with a float32 one, float64 for a uint32 or int32
-track read with a float32 one. ``dtype=`` asks for another, and raises for
-an integer type that cannot hold a track's values. ``out=`` fills an array
+track read with a float32 one. ``dtype=`` asks for another, any integer
+type, float16, float32 or float64, and each value is stored in it as it is
+decoded, with no copy in another type on the way. An integer type that
+cannot hold a track's values raises unless ``cast="round"``, which caps each
+value to the type's range and rounds it to the nearest integer, ties to
+even; a NaN read into one raises after the read. float16 rounds each value
+to the nearest float16 and raises for one beyond +-65504 unless
+``cast="round"`` caps it. ``return_counts=True`` also returns the number of
+bases capped and the number rounded. These are the rules of a bigWig read
+(:doc:`reading`), where a track is float32. ``out=`` fills an array
 rather than allocating one, such as a numpy view of a pinned torch tensor:
 
 .. code-block:: python
@@ -252,11 +260,30 @@ into one channel, which turns cells into pseudobulks in the read itself:
 
 An entry is a window's row, the track's channel, the base's offset in the
 window and its value, sorted by row, channel and offset; ``shape`` is what
-the dense array would have been, and ``scipy.sparse.coo_array((values,
-(rows * width + offsets, channels)), shape=(n * width, channels))`` or
-``torch.sparse_coo_tensor`` take the arrays as they are. A sparse read
-takes about 40 bytes of memory per entry while it sorts them, besides the
-25 of the returned arrays, so it is for tracks that are mostly zero, not for
+the dense array would have been. ``to_scipy`` gives the entries as a scipy
+CSR matrix (the ``scipy`` extra) with a row per window, the dense read
+reshaped to (windows, tracks x width). ``sparse="csr"`` reads that matrix
+straight from the file, which is faster and never holds the entries:
+
+.. code-block:: python
+
+    X = fw.read(chroms, starts, width=2114, tracks=cells, sparse="csr")
+    print(X.shape, X.nnz)
+    # (64, 3261902) 9631
+    X = found.to_scipy()                            # the same matrix
+
+Base ``b`` of track ``c`` is column ``c * width + b``. A base past the end of
+its chromosome has no entry, so it is 0 in the matrix, where a dense read
+into a float type gives NaN. scipy has no arithmetic for float16, so entries
+read as float16 raise, and so do those read with ``device=``. A track named
+twice in ``tracks`` is read through the entries.
+
+For a matrix of positions by tracks, ``scipy.sparse.coo_array((values, (rows
+* width + offsets, channels)), shape=(n * width, channels))`` takes the
+arrays as they are, as ``torch.sparse_coo_tensor`` does. A read of entries
+takes about 40 bytes of memory per entry while it sorts them, besides the 25
+of the returned arrays; ``sparse="csr"`` takes the 5 to 12 of the matrix and
+up to a few MB per thread. Both are for tracks that are mostly zero, not for
 dense ones, whose dense read is smaller. ``labels`` gives one integer per track read, from 0, with -1
 leaving a track out, and the sums come back as float64 where a track is
 an integer type, since counts sum past float32's 2**24 in a few windows,

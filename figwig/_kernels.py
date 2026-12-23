@@ -15,6 +15,9 @@ import threading
 import numba
 import numpy
 
+from ._cast import _half_from_double
+from ._numba_cache import _check_cache_loads
+
 
 # zlib's uncompress() through ctypes, loaded on the first read.
 _ZLIB_UNCOMPRESS = []
@@ -929,7 +932,7 @@ def _check_block(words, begin, end, chrom, base_start, base_end):
 
 @numba.njit(nogil=True, cache=True)
 def _read_windows(words, blocks, windows, out, signal, failed, missing,
-	keep_nan, oob):
+	keep_nan, oob, mode, low, high, low_out, high_out, fill_flags, counts):
 	"""Write the per-base values of bigWig windows into rows of `out`.
 
 	`words` holds decompressed data blocks, one after another, as 32-bit
@@ -948,6 +951,15 @@ def _read_windows(words, blocks, windows, out, signal, failed, missing,
 	of an earlier block. A window's blocks are consecutive in the index, so
 	comparing each block's first item with the furthest end of the blocks
 	before it finds every overlap.
+
+	`mode` is how an item's value is stored: 0 as it is, into float32 or
+	float64; 1 into an integer dtype, `high_out` above `high` and `low_out`
+	below `low`, the largest and smallest float64 in its range, and otherwise the
+	nearest integer, ties to even; 2 into float16, as `_half_from_double`
+	gives its bits, into `out` viewed as uint16. `missing` and `oob` are given
+	already stored. In modes 1 and 2 counts[0] and counts[1] are raised by
+	the bases capped and rounded, among them those of `missing` and `oob`,
+	whose capped and rounded flags are rows 0 and 1 of `fill_flags`.
 	"""
 
 	values = words.view(numpy.float32)
@@ -983,6 +995,8 @@ def _read_windows(words, blocks, windows, out, signal, failed, missing,
 			out[row, signal, p] = missing
 		for p in range(end - start, width):
 			out[row, signal, p] = oob
+
+		covered, n_capped, n_rounded = 0, 0, 0
 
 		for b in range(lo, hi):
 			offset = blocks[b, 0]
@@ -1025,27 +1039,63 @@ def _read_windows(words, blocks, windows, out, signal, failed, missing,
 					if kind == 1:
 						item_start = numpy.int64(words[item + 3 * i])
 						item_end = numpy.int64(words[item + 3 * i + 1])
-						value = values[item + 3 * i + 2]
+						at = item + 3 * i + 2
 					elif kind == 2:
 						item_start = numpy.int64(words[item + 2 * i])
 						item_end = item_start + span
-						value = values[item + 2 * i + 1]
+						at = item + 2 * i + 1
 					else:
 						item_start = section_start + i * step
 						item_end = item_start + span
-						value = values[item + i]
+						at = item + i
+					value = values[at]
 
 					if item_start >= end:
 						break
 
 					if keep_nan or not numpy.isnan(value):
-						for p in range(max(item_start, start) - start,
-								min(item_end, end) - start):
-							out[row, signal, p] = value
+						p0 = max(item_start, start) - start
+						p1 = min(item_end, end) - start
+						if mode == 0:
+							for p in range(p0, p1):
+								out[row, signal, p] = value
+						elif mode == 1:
+							covered += p1 - p0
+							v = numpy.float64(value)
+							if v > high:
+								n_capped += p1 - p0
+								for p in range(p0, p1):
+									out[row, signal, p] = high_out
+							elif v < low:
+								n_capped += p1 - p0
+								for p in range(p0, p1):
+									out[row, signal, p] = low_out
+							else:
+								w = numpy.rint(v)
+								if w != v:
+									n_rounded += p1 - p0
+								for p in range(p0, p1):
+									out[row, signal, p] = w
+						else:
+							covered += p1 - p0
+							h, capped, rounded = _half_from_double(numpy.float64(value))
+							if capped:
+								n_capped += p1 - p0
+							elif rounded:
+								n_rounded += p1 - p0
+							for p in range(p0, p1):
+								out[row, signal, p] = h
 
 					i += 1
 
 				offset = item + count * size
+
+		if mode != 0:
+			inside, past = end - start - covered, width - (end - start)
+			counts[0] += n_capped + inside * fill_flags[0, 0] + past * \
+				fill_flags[1, 0]
+			counts[1] += n_rounded + inside * fill_flags[0, 1] + past * \
+				fill_flags[1, 1]
 
 
 _LIBC_PREAD = []
@@ -1066,3 +1116,6 @@ def _libc_pread():
 		except (OSError, AttributeError, TypeError):
 			_LIBC_PREAD.append(None)
 	return _LIBC_PREAD[0]
+
+
+_check_cache_loads(globals())

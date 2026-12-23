@@ -152,15 +152,10 @@ def test_command_line(tmp_path, fw):
 	assert result.returncode == 0, result.stderr
 	assert 'group 0: ' in result.stderr and 'chrM' not in result.stderr
 	assert len(os.listdir(tmp_path / 'cli')) == 6
-	result = subprocess.run([sys.executable, '-m', 'figwig', 'fw2bw', fw, '-o',
-		str(tmp_path / 'cli')], env=ENV, capture_output=True, text=True,
-		timeout=600)
-	assert result.returncode != 0 and 'exists; -f writes over it' in \
-		result.stderr
-	result = subprocess.run([sys.executable, '-m', 'figwig', 'fw2bw', fw, '-o',
-		str(tmp_path / 'cli'), '-f'], env=ENV, capture_output=True, text=True,
-		timeout=600)
-	assert result.returncode == 0, result.stderr
+	again = ['fw2bw', fw, '-o', str(tmp_path / 'cli')]
+	with pytest.raises(SystemExit, match="exists; -f writes over it"):
+		main(again)
+	main(again + ['-f'])
 
 
 def test_failed_conversion_leaves_no_bigwig(tmp_path, fw, monkeypatch):
@@ -180,25 +175,15 @@ def test_failed_conversion_leaves_no_bigwig(tmp_path, fw, monkeypatch):
 	assert sorted(os.listdir(out)) == []
 
 
-@pytest.mark.parametrize('ahead', [1, 3])
-def test_bigwigs_written_on_their_own_threads_are_one_threads(tmp_path, fw,
-		monkeypatch, ahead):
-	"""Each track's bigWig, written on a thread of its own with the pieces of
-	its group in order, and up to `ahead` pieces at once, has the bytes one
-	thread writes, over chromosomes of many pieces: no bigWig takes two
-	writes at once, and none starts a piece `ahead` past the last its
-	group's slowest bigWig finished, though that one is slowed."""
+def watched_writer():
+	"""(the class, the leads): a BigWigWriter whose group's first one is slowed,
+	and a list that takes how many pieces each write starts past the last that
+	the group's slowest bigWig finished."""
 
-	monkeypatch.setattr(figwig.fw2bw, '_PIECE', 1 << 9)
-	monkeypatch.setattr(figwig.fw2bw, '_WINDOW', 1 << 7)
-	monkeypatch.setattr(figwig.fw2bw, '_AHEAD', ahead)
 	lock = threading.Lock()
 	active, leads = [], []
 
 	class Watched(figwig.fw2bw.BigWigWriter):
-		"""A bigWig writer that records its writes, its group's first one
-		slowed."""
-
 		def __init__(self, *args, **kwargs):
 			super().__init__(*args, **kwargs)
 			self.started = self.finished = 0
@@ -227,6 +212,22 @@ def test_bigwigs_written_on_their_own_threads_are_one_threads(tmp_path, fw,
 				active.remove(self)
 			return super().close()
 
+	return Watched, leads
+
+
+@pytest.mark.parametrize('ahead', [1, 3])
+def test_bigwigs_written_on_their_own_threads_are_one_threads(tmp_path, fw,
+		monkeypatch, ahead):
+	"""Each track's bigWig, written on a thread of its own with the pieces of
+	its group in order, and up to `ahead` pieces at once, has the bytes one
+	thread writes, over chromosomes of many pieces: no bigWig takes two
+	writes at once, and none starts a piece `ahead` past the last its
+	group's slowest bigWig finished, though that one is slowed."""
+
+	monkeypatch.setattr(figwig.fw2bw, '_PIECE', 1 << 9)
+	monkeypatch.setattr(figwig.fw2bw, '_WINDOW', 1 << 7)
+	monkeypatch.setattr(figwig.fw2bw, '_AHEAD', ahead)
+	Watched, leads = watched_writer()
 	written = []
 	for threads in ('1', '4'):
 		out = tmp_path / ('bw' + threads)
@@ -298,32 +299,7 @@ def test_bigwigs_of_a_group_of_as_many_tracks_as_threads_run_ahead(tmp_path,
 	monkeypatch.setattr(figwig.fw2bw, '_PIECE', 1 << 9)
 	monkeypatch.setattr(figwig.fw2bw, '_WINDOW', 1 << 7)
 	monkeypatch.setattr(figwig.fw2bw, '_AHEAD', 2)
-	lock = threading.Lock()
-	active, leads = [], []
-
-	class Slowed(figwig.fw2bw.BigWigWriter):
-		"""A bigWig writer that records how far it is ahead of the group's
-		last, the group's first one slowed."""
-
-		def __init__(self, *args, **kwargs):
-			super().__init__(*args, **kwargs)
-			self.started = self.finished = 0
-			with lock:
-				active.append(self)
-
-		def write(self, *args, **kwargs):
-			with lock:
-				self.started += 1
-				leads.append(self.started - min(w.finished for w in active))
-				slow = self is active[0]
-			if slow:
-				time.sleep(0.01)
-			try:
-				return super().write(*args, **kwargs)
-			finally:
-				with lock:
-					self.finished += 1
-
-	monkeypatch.setattr(figwig.fw2bw, 'BigWigWriter', Slowed)
+	Watched, leads = watched_writer()
+	monkeypatch.setattr(figwig.fw2bw, 'BigWigWriter', Watched)
 	main(['fw2bw', path, '-o', str(tmp_path / 'bw'), '-p', '5'])
 	assert max(leads) == 2

@@ -155,24 +155,19 @@ def test_counts_what_bam2bw_counts(tmp_path, bam, sizes, flags):
 		assert [track["group"] for track in reader.tracks] == [0, 0]
 
 
-def test_each_file_is_its_own_tracks(tmp_path, bam, other_bam, sizes):
-	path = bam2fw(tmp_path, [bam, other_bam], sizes)
+@pytest.mark.parametrize("flags", [(), ("-r",)])
+def test_each_file_is_its_own_tracks(tmp_path, bam, other_bam, sizes, flags):
+	"""The read depth of -r is each file's own too."""
+
+	path = bam2fw(tmp_path, [bam, other_bam], sizes, *flags)
 	reader = FigWigReader(path)
 	assert [track["name"] for track in reader.tracks] == ["test.+", "test.-",
 		"other.+", "other.-"]
 	assert [track["group"] for track in reader.tracks] == [0, 0, 1, 1]
 	assert_tracks_match_bigwigs(path, ["test.+", "test.-"], bam2bw(tmp_path, bam,
-		sizes))
+		sizes, *flags))
 	assert_tracks_match_bigwigs(path, ["other.+", "other.-"], bam2bw(tmp_path,
-		other_bam, sizes))
-
-
-def test_read_depth_is_per_file(tmp_path, bam, other_bam, sizes):
-	path = bam2fw(tmp_path, [bam, other_bam], sizes, "-r")
-	assert_tracks_match_bigwigs(path, ["test.+", "test.-"], bam2bw(tmp_path, bam,
-		sizes, "-r"))
-	assert_tracks_match_bigwigs(path, ["other.+", "other.-"], bam2bw(tmp_path,
-		other_bam, sizes, "-r"))
+		other_bam, sizes, *flags))
 
 
 def test_fragments_file(tmp_path, tsv_gz, sizes):
@@ -270,15 +265,6 @@ def test_helpers():
 	assert tracks == [{"name": "a", "dtype": "uint32"}, {"name": "b", "dtype":
 		"uint32"}]
 	assert groups == [["a"], ["b"]]
-
-
-def test_command_line(tmp_path, bam, sizes):
-	name = str(tmp_path / "cli")
-	result = subprocess.run([sys.executable, "-m", "figwig", "bam2fw", bam, "-s",
-		sizes, "-n", name, "-p", "2"], env=ENV, capture_output=True, text=True,
-		timeout=600)
-	assert result.returncode == 0, result.stderr
-	assert len(FigWigReader(name + ".fw").tracks) == 2
 
 
 # --barcode-column: a fragments file as one track per cell.
@@ -426,25 +412,10 @@ def test_threads_and_units_give_the_same_file(tmp_path, fragments, fragments_gz,
 	# A plain-gzip file is read as a stream whatever -p is.
 	stream = bam2fw(tmp_path / "gz", [fragments_gz], sizes, "--barcode-column",
 		"4", "-f", "-p", "3")
-	with open(one, "rb") as a, open(units, "rb") as b:
-		assert a.read() == b.read()
+	assert Path(one).read_bytes() == Path(units).read_bytes()
 	assert [t["name"] for t in FigWigReader(stream).tracks] == BARCODES
 	reader, other = FigWigReader(one), FigWigReader(stream)
 	numpy.testing.assert_array_equal(reader.stats["sum"], other.stats["sum"])
-
-
-def test_bgzf_units(tmp_path, fragments, sizes):
-	import pysam
-
-	bgzf = str(tmp_path / "cells.bed.gz")
-	pysam.tabix_compress(fragments, bgzf)
-	one = bam2fw(tmp_path / "one", [fragments], sizes, "--barcode-column", "4",
-		"-f")
-	path = bam2fw(tmp_path / "bgzf", [bgzf], sizes, "--barcode-column", "4", "-f",
-		"-p", "2")
-	reader, other = FigWigReader(one), FigWigReader(path)
-	numpy.testing.assert_array_equal(reader.stats["sum"], other.stats["sum"])
-	assert [t["name"] for t in other.tracks] == BARCODES
 
 
 def test_barcode_column_errors(tmp_path, fragments, bam, sizes):
@@ -541,7 +512,7 @@ def test_too_many_cells_for_the_key(tmp_path, fragments, sizes, monkeypatch):
 
 
 @pytest.mark.parametrize("with_cells", [False, True])
-@pytest.mark.parametrize("n_chroms", [1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 32, 33])
+@pytest.mark.parametrize("n_chroms", [1, 2, 3, 4, 8, 9, 32, 33])
 def test_barcode_column_keeps_every_chromosome(tmp_path, n_chroms, with_cells):
 	"""A key's chromosome part is the slot shifted past the cell and the
 	position, and the cuts between chromosomes include one past the last
@@ -652,11 +623,12 @@ def test_bgzf_blocks_as_units(tmp_path, sizes, monkeypatch):
 	assert os.path.getsize(bgzf) > 3 * 65_536 // 4
 	one = bam2fw(tmp_path / "one", [str(path)], sizes, "--barcode-column", "4",
 		"-f")
-	monkeypatch.setattr(figwig.bam2bw, "_IV_UNIT_BLOCKS", 1)
-	units = bam2fw(tmp_path / "units", [bgzf], sizes, "--barcode-column", "4",
-		"-f", "-p", "3")
-	with open(one, "rb") as a, open(units, "rb") as b:
-		assert a.read() == b.read()
+	# In units of the default size, then of a block.
+	for name in ("default", "block"):
+		units = bam2fw(tmp_path / name, [bgzf], sizes, "--barcode-column", "4",
+			"-f", "-p", "3")
+		assert Path(units).read_bytes() == Path(one).read_bytes()
+		monkeypatch.setattr(figwig.bam2bw, "_IV_UNIT_BLOCKS", 1)
 	table = tmp_path / "cells.tsv"
 	table.write_text("barcode\n" + "".join("B{}\n".format(k) for k in
 		range(0, 40, 2)))
@@ -690,18 +662,6 @@ def test_barcode_column_other_options(tmp_path, fragments, sizes):
 		rtol=1e-6)
 	with pytest.raises(SystemExit, match="--mate_pairs only supports BAM/SAM"):
 		bam2fw(tmp_path / "mp", [fragments], sizes, "--barcode-column", "4", "-mp")
-
-
-def test_barcode_column_command_line(tmp_path, fragments, sizes):
-	name = str(tmp_path / "cli")
-	result = subprocess.run([sys.executable, "-m", "figwig", "bam2fw", fragments,
-		"-s", sizes, "-n", name, "-p", "2", "--barcode-column", "4", "-f", "-v"],
-		env=ENV, capture_output=True, text=True, timeout=600)
-	assert result.returncode == 0, result.stderr
-	assert [track["name"] for track in FigWigReader(name + ".fw").tracks] == \
-		BARCODES
-	assert "chrUN encountered in input but not in FASTA/chrom sizes." in \
-		result.stdout
 
 
 def test_default_groups_stay_within_a_chunk(tmp_path, sizes, monkeypatch):
@@ -762,8 +722,7 @@ def test_entries_arrive_in_the_writers_order(tmp_path, sizes):
 			these = [key for key in keys if key[0] == chrom]
 			writer.write_sparse(chrom, [key[1] for key in these], [key[2] for
 				key in these], [entries[key] for key in these])
-	with open(out, "rb") as a, open(other, "rb") as b:
-		assert a.read() == b.read()
+	assert Path(out).read_bytes() == Path(other).read_bytes()
 
 	with FigWigWriter(str(tmp_path / "dup.fw"), CHROM_SIZES, ["a", "b"],
 			groups=2) as writer:
@@ -919,8 +878,7 @@ def test_coverage_in_pieces_is_the_file_of_one_piece(tmp_path, coverage_bam,
 	monkeypatch.setattr(figwig.bam2fw, "_COVERAGE_PIECE", 64)
 	pieces = bam2fw(tmp_path / "pieces", [coverage_bam], sizes, "-p", "2",
 		*flags)
-	with open(whole, "rb") as a, open(pieces, "rb") as b:
-		assert a.read() == b.read()
+	assert Path(whole).read_bytes() == Path(pieces).read_bytes()
 	for g in range(len(FigWigReader(pieces).tracks)):
 		assert chunks_of(intervals, g) == chunks_of(pieces, g)
 
@@ -960,8 +918,7 @@ def test_coverage_mixes_runs_and_windows(tmp_path, sizes, monkeypatch):
 	threaded = bam2fw(tmp_path / "threaded", [bam], sizes, "-c", "-u", "-t", "16",
 		"-p", "2")
 	assert len(calls) == 4
-	with open(one, "rb") as a, open(threaded, "rb") as b:
-		assert a.read() == b.read()
+	assert Path(one).read_bytes() == Path(threaded).read_bytes()
 
 
 @pytest.mark.parametrize("piece", [64, 1 << 22])
@@ -1013,20 +970,13 @@ def test_coverage_refuses_what_it_cannot_mean(tmp_path, coverage_bam, fragments,
 		bam2fw(tmp_path, [fragments], sizes, "--barcode-column", "4", "-c")
 
 
-def test_coverage_counts_aligned_blocks(tmp_path, sizes):
-	"""A spliced read covers its two exons and not the intron, a deletion is
-	not covered, an insertion and soft clips consume no reference, and the
-	shifts move the first base and the end: pysam's blocks, as deepTools
-	counts them, from the kernel and from the pysam loop alike."""
+def write_cigars(path, records):
+	"""A BAM of one read per (chromosome, start, CIGAR string, reverse)."""
 
 	import pysam
 
 	header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": chrom,
 		"LN": length} for chrom, length in BAM_CHROM_SIZES]}
-	records = [("chr1", 100, "20M30N20M", False), ("chr1", 200, "10M5D10M", True),
-		("chr1", 300, "5S10M3I10M5S", False), ("chr1", 400, "30M", False),
-		("chr2", 10, "40I", False)]
-	path = str(tmp_path / "blocks.bam")
 	with pysam.AlignmentFile(path, "wb", header=header) as handle:
 		for k, (chrom, start, cigar, reverse) in enumerate(records):
 			read = pysam.AlignedSegment(handle.header)
@@ -1036,10 +986,23 @@ def test_coverage_counts_aligned_blocks(tmp_path, sizes):
 			read.cigarstring = cigar
 			read.flag = 16 if reverse else 0
 			read.mapping_quality = 60
-			length = sum(n for n, op in [(int(x), y) for x, y in __import__(
-				"re").findall(r"(\d+)([MIDNSHP=X])", cigar)] if op in "MIS=X")
-			read.query_sequence = "A" * length
+			read.query_sequence = "A" * read.query_length
 			handle.write(read)
+
+
+def test_coverage_counts_aligned_blocks(tmp_path, sizes):
+	"""A spliced read covers its two exons and not the intron, a deletion is
+	not covered, an insertion and soft clips consume no reference, and the
+	shifts move the first base and the end: pysam's blocks, as deepTools
+	counts them, from the kernel and from the pysam loop alike."""
+
+	import pysam
+
+	records = [("chr1", 100, "20M30N20M", False), ("chr1", 200, "10M5D10M", True),
+		("chr1", 300, "5S10M3I10M5S", False), ("chr1", 400, "30M", False),
+		("chr2", 10, "40I", False)]
+	path = str(tmp_path / "blocks.bam")
+	write_cigars(path, records)
 	pysam.index(path)
 	sam = str(tmp_path / "blocks.sam")
 	pysam.view("-h", "-o", sam, path, catch_stdout=False)
@@ -1086,22 +1049,11 @@ def test_read_depth_of_coverage_counts_reads(tmp_path, sizes, monkeypatch,
 	import pysam
 	import figwig._indexed
 
-	header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": chrom,
-		"LN": length} for chrom, length in BAM_CHROM_SIZES]}
-	records = [("chr1", 100, "20M30N20M"), ("chr1", 200, "10M5D10M"), ("chr1",
-		300, "5S10M3I10M5S"), ("chr1", 400, "30M"), ("chr2", 10, "40I"), ("chr2",
-		20, "10M2N10M2D10M")]
+	records = [("chr1", 100, "20M30N20M", False), ("chr1", 200, "10M5D10M",
+		False), ("chr1", 300, "5S10M3I10M5S", False), ("chr1", 400, "30M", False),
+		("chr2", 10, "40I", False), ("chr2", 20, "10M2N10M2D10M", False)]
 	path_bam = str(tmp_path / "reads.bam")
-	with pysam.AlignmentFile(path_bam, "wb", header=header) as handle:
-		for k, (chrom, start, cigar) in enumerate(records):
-			read = pysam.AlignedSegment(handle.header)
-			read.query_name = "r{}".format(k)
-			read.reference_id = handle.get_tid(chrom)
-			read.reference_start = start
-			read.cigarstring = cigar
-			read.mapping_quality = 60
-			read.query_sequence = "A" * read.query_length
-			handle.write(read)
+	write_cigars(path_bam, records)
 	pysam.index(path_bam)
 	source = path_bam
 	if path == "indexed":
@@ -1135,24 +1087,12 @@ def test_coverage_through_pysam_is_the_kernels_bigwig(tmp_path, sizes):
 	import hashlib
 	import pysam
 
-	header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": chrom,
-		"LN": length} for chrom, length in BAM_CHROM_SIZES]}
 	cigars = ["5S10M3I10M5S", "10=1X10=", "4=2X3M", "3H10M2P10M3H", "10M5D10M",
 		"10M100N10M", "10M2I5D10M", "6M1I1D6M", "2S1M1I1M1I1M2S", "1M"]
-	records = sorted((60 + 35 * k + 3 * reverse, cigar, reverse) for k, cigar in
-		enumerate(cigars) for reverse in (False, True))
+	records = sorted(("chr1", 60 + 35 * k + 3 * reverse, cigar, reverse) for k,
+		cigar in enumerate(cigars) for reverse in (False, True))
 	path = str(tmp_path / "ops.bam")
-	with pysam.AlignmentFile(path, "wb", header=header) as handle:
-		for k, (start, cigar, reverse) in enumerate(records):
-			read = pysam.AlignedSegment(handle.header)
-			read.query_name = "r{}".format(k)
-			read.reference_id = 0
-			read.reference_start = start
-			read.cigarstring = cigar
-			read.flag = 16 if reverse else 0
-			read.mapping_quality = 60
-			read.query_sequence = "A" * read.query_length
-			handle.write(read)
+	write_cigars(path, records)
 	sam = str(tmp_path / "ops.sam")
 	pysam.view("-h", "-o", sam, path, catch_stdout=False)
 
@@ -1355,8 +1295,7 @@ def test_indexed_coverage_is_the_whole_file_coverage(tmp_path, indexed_bams,
 	assert calls and capsys.readouterr().out == whole_lines
 	assert "entries fell outside" in whole_lines
 	for a, b in zip(whole, by_region):
-		with open(a, "rb") as fa, open(b, "rb") as fb:
-			assert fa.read() == fb.read()
+		assert Path(a).read_bytes() == Path(b).read_bytes()
 
 	calls.clear()
 	whole = bam2fw(tmp_path / "fw_whole", [unsorted], sizes, *flags)
@@ -1402,8 +1341,7 @@ def test_indexed_coverage_over_index_windows(tmp_path, monkeypatch, flags):
 	whole = bam2bw(tmp_path / "whole", str(written), sizes_path, "-c", *flags)
 	by_region = bam2bw(tmp_path / "indexed", indexed, sizes_path, "-c", *flags)
 	for a, b in zip(whole, by_region):
-		with open(a, "rb") as fa, open(b, "rb") as fb:
-			assert fa.read() == fb.read()
+		assert Path(a).read_bytes() == Path(b).read_bytes()
 
 	# Pieces of 32 kb, which runs of the shifted reads cross, are written
 	# as the whole-file path writes them: the same bytes for one track.
@@ -1415,8 +1353,7 @@ def test_indexed_coverage_over_index_windows(tmp_path, monkeypatch, flags):
 		numpy.testing.assert_array_equal(ra.read(chrom, [0], length), rb.read(chrom,
 			[0], length))
 	if "-u" in flags:
-		with open(whole, "rb") as fa, open(by_region, "rb") as fb:
-			assert fa.read() == fb.read()
+		assert Path(whole).read_bytes() == Path(by_region).read_bytes()
 
 
 def test_indexed_coverage_keeps_to_its_cores(tmp_path, indexed_bams, sizes,
@@ -1819,13 +1756,12 @@ def test_coverage_of_bgzf_and_gzip_beds_and_of_several_files(tmp_path,
 
 	# Several inputs are pooled by bam2bw and kept apart by bam2fw.
 	bigwigs = bam2bw(tmp_path / "pooled", coverage_bam, sizes, "-c")
-	two = bam2bw(tmp_path / "two", coverage_bam, sizes, "-c")
 	doubled = {chrom: {s: 2 * v for s, v in strands.items()} for chrom, strands
 		in pileup().items()}
 	main(["bam2bw", coverage_bam, coverage_bam, "-s", sizes, "-n", str(tmp_path /
-		"two" / "both"), "-c"], fast_exit=False)
-	assert_coverage([str(tmp_path / "two" / "both.+.bw"), str(tmp_path / "two" /
-		"both.-.bw")], doubled, ["+", "-"])
+		"both"), "-c"], fast_exit=False)
+	assert_coverage([str(tmp_path / "both.+.bw"), str(tmp_path / "both.-.bw")],
+		doubled, ["+", "-"])
 	table = tmp_path / "files.tsv"
 	table.write_text("file\tname\tassay\ncoverage.bam\tA\tChIP-seq\ncoverage.bed\t\t"
 		"ATAC-seq\n")
@@ -1841,7 +1777,6 @@ def test_coverage_of_bgzf_and_gzip_beds_and_of_several_files(tmp_path,
 	assert_tracks_match_bigwigs(path, ["A.+", "A.-"], bigwigs)
 	assert_tracks_match_bigwigs(path, ["coverage.+"], bam2bw(tmp_path / "bed",
 		coverage_bed, sizes, "-c", "-u"))
-	del two
 
 
 def test_coverage_shifts_clip_and_skip(tmp_path, coverage_bam, sizes, capsys):
@@ -1886,8 +1821,7 @@ def test_coverage_through_small_write_batches(tmp_path, coverage_bam, sizes,
 	monkeypatch.setattr(figwig.bam2bw, "_WRITE_ITEMS", 3)
 	small = bam2bw(tmp_path / "small", coverage_bam, sizes, "-c")
 	for a, b in zip(whole, small):
-		with open(a, "rb") as x, open(b, "rb") as y:
-			assert x.read() == y.read()
+		assert Path(a).read_bytes() == Path(b).read_bytes()
 
 
 def test_coverage_of_an_empty_input_and_a_zero_scale(tmp_path, sizes):

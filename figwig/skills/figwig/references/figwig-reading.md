@@ -44,7 +44,8 @@ totals = fw.sums(chroms, starts, starts + [900, 2114, 410], tracks=tracks)  # pe
 |---|---|
 | `read(chroms, starts, width)` | dense `(n, tracks, width)`; raises past 8 GiB unless `out=` is given |
 | `tracks=` a list of names or indices | channel `i` is `tracks[i]`; one name gives `(n, width)` |
-| `sparse=True` | `SparseWindows(rows, channels, offsets, values, shape)`, sorted by row, channel, offset; `scipy.sparse.coo_array((values, (rows * width + offsets, channels)), shape=(n * width, channels))` takes it as is |
+| `sparse=True` | `SparseWindows(rows, channels, offsets, values, shape)`, sorted by row, channel, offset; `.to_scipy()` gives a CSR matrix `(n, tracks * width)`, a row per window, base `b` of track `c` in column `c * width + b` (needs scipy). For positions by tracks, `scipy.sparse.coo_array((values, (rows * width + offsets, channels)), shape=(n * width, channels))` |
+| `sparse="csr"` | that CSR matrix straight from the file, faster and in little more memory than the matrix; prefer it to `.to_scipy()`. Not float16, not with `device=` |
 | `labels=` one int per track read, -1 skips | `(n, labels, width)` sums: pseudobulks in the read |
 | `bins=` a divisor of `width` | `(n, tracks, width // bins)` sums; `bins=width` is each window's total |
 | `sums(chroms, starts, ends)` | `(n, tracks)` totals over intervals of any lengths |
@@ -59,13 +60,19 @@ are the same, and a file without the index is read whole as before.
 
 - Mixed tracks come back in the narrowest type holding every one exactly
   (float32 for uint8 + float32, float64 for uint32 + float32). `dtype=`
-  asks for another and raises for an integer type that cannot hold a
-  track; a torch dtype is accepted. Which native type comes back depends on
+  asks for another (any integer type, float16, float32, float64; a torch
+  dtype is accepted), each value stored in it as it is decoded. An integer
+  type that cannot hold a track raises unless `cast="round"` (cap to the
+  range, round to nearest, ties to even); a NaN read into one raises.
+  float16 raises for a value beyond +-65504 unless `cast="round"`.
+  `return_counts=True` returns `(y, n_capped, n_rounded)`. bigWig reads
+  take the same arguments and rules. Which native type comes back depends on
   the tracks asked for, so a training path passes `dtype="float32"` or
   casts at once: numpy and torch uint8/uint16 arithmetic wraps, and torch's
   uint16 lacks `mean` and `mse_loss`.
 - Sums come back float64 for integer tracks (counts pass 2**24) and
   float32 for float32 tracks; an integer `dtype=` is checked for overflow.
+  Sums refuse float16 and ignore `cast`.
 - A base never written is 0. Past a chromosome's end is NaN in a float
   output and 0 in an integer one, except in `bins=` sums, which count those
   bases as 0 as `sums` does, so a chromosome's last, partial bin is its
@@ -111,8 +118,9 @@ unless the file was written so.
 
 Never read thousands of cells densely (64 windows × 2,114 bp × 10,000
 cells is 1.4 GB of zeros as uint8): ask for `labels=` or `sparse=True`. A sparse
-read costs about 40 bytes of memory per entry besides the 25 of the returned
-arrays, so it is for tracks that are mostly zero. `sums(..., paired=True)` takes one track per interval and sums
+read of entries costs about 40 bytes of memory per entry besides the 25 of the
+returned arrays, and `sparse="csr"` the 5 to 12 of the matrix, so they are for
+tracks that are mostly zero. `sums(..., paired=True)` takes one track per interval and sums
 interval `i` over `tracks[i]` alone, for reads whose spans are their own
 tracks; a sum of every read over every interval is quadratic. For per-cell
 slices over the genome (`read_entries`), the file wants track order

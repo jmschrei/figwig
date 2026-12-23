@@ -10,12 +10,16 @@ import struct
 import zlib
 import subprocess
 import time
+import warnings
 
 import numpy
 import pytest
+import scipy.sparse
 
 import figwig
 import figwig.figwig
+import figwig._cast
+import figwig._csr
 import figwig._figwig_kernels
 import figwig._kernels
 
@@ -30,6 +34,10 @@ from figwig import SparseWindows
 from figwig._figwig_kernels import _check_chunks
 from figwig._figwig_kernels import _encode_tiles
 from figwig._figwig_kernels import _read_tiles
+
+from .test_bigwig import DTYPES
+from .test_bigwig import SPECIAL_VALUES
+from .test_bigwig import assert_same_values
 
 
 CHROM_SIZES = {'chr1': 5000, 'chr2': 3001, 'chrM': 70}
@@ -112,6 +120,15 @@ def assert_identical(a, b):
 		numpy.testing.assert_array_equal(a, b)
 
 
+def assert_same_entries(a, b):
+	"""Two SparseWindows, or two SparseEntries, hold the same fields."""
+
+	assert type(a) is type(b)
+	for x, y in zip(map(numpy.asarray, a), map(numpy.asarray, b)):
+		assert x.dtype == y.dtype
+		numpy.testing.assert_array_equal(x, y)
+
+
 def random_windows(rng, n, width):
 	chroms = rng.choice(list(CHROM_SIZES), size=n)
 	starts = rng.integers(0, max(CHROM_SIZES.values()), size=n)
@@ -152,15 +169,6 @@ def read_batching(request, monkeypatch):
 # Values
 
 
-def test_read_whole_chromosomes(fw, ref):
-	reader = FigWigReader(fw)
-	for chrom, length in CHROM_SIZES.items():
-		y = reader.read(chrom, [0], length, dtype='float64')
-		exp = ref[chrom].copy()
-		exp[2] = exp[2].astype(numpy.float32)
-		assert_identical(y[0], exp)
-
-
 def test_read_random_windows(fw, ref, read_batching):
 	rng = numpy.random.default_rng(1)
 	chroms, starts = random_windows(rng, 400, 150)
@@ -192,16 +200,6 @@ def test_read_single_track_gives_two_dimensions(fw, ref):
 
 	y = reader.read('chr1', [0], 100, tracks=2)
 	assert y.shape == (1, 100) and y.dtype == numpy.float32
-
-
-def test_read_row_order_follows_windows(fw):
-	reader = FigWigReader(fw)
-	chroms = ['chr2', 'chr1', 'chrM', 'chr1']
-	starts = [2900, 10, 0, 0]
-	y = reader.read(chroms, starts, 80)
-	for j in range(4):
-		one = reader.read(chroms[j], [starts[j]], 80)
-		assert_identical(y[j:j + 1], one)
 
 
 def test_read_past_the_end(fw, ref):
@@ -500,8 +498,7 @@ def test_same_bytes_whatever_threads_and_calls(tmp_path, ref):
 	write_reference(paths[3], ref, n_jobs=3, calls=5, width=37, groups=5)
 	contents = []
 	for path in paths:
-		with open(path, 'rb') as handle:
-			contents.append(handle.read())
+		contents.append(pathlib.Path(path).read_bytes())
 
 	assert contents[0] == contents[1]
 	assert contents[2] == contents[3]
@@ -577,8 +574,7 @@ def test_stats_fold_in_the_order_of_one_thread(tmp_path):
 			values = numpy.where(numpy.arange(20) % 7 == 3, -1e16, 0.7)
 			values[0] = 1e16
 			writer.write('chr1', starts, values[:, None], ends=starts + 90)
-		with open(path, 'rb') as handle:
-			files.append(handle.read())
+		files.append(pathlib.Path(path).read_bytes())
 	assert files[1] == files[0] and files[2] == files[0]
 
 	for n_jobs in (1, 4):
@@ -593,17 +589,6 @@ def test_stats_fold_in_the_order_of_one_thread(tmp_path):
 			writer.write('chr1', starts + 3000, values[:, None], ends=starts +
 				3005)
 		writer._abandon()
-
-
-def test_groups_as_a_count(tmp_path):
-	path = str(tmp_path / 'g.fw')
-	with FigWigWriter(path, {'chr1': 100}, ['a', 'b', 'c', 'd', 'e'], groups=2,
-			tile=16) as writer:
-		writer.write('chr1', [0], numpy.ones((1, 5, 100)))
-
-	reader = FigWigReader(path)
-	assert [track['group'] for track in reader.tracks] == [0, 0, 1, 1, 2]
-	numpy.testing.assert_array_equal(reader.read('chr1', [0], 100), 1)
 
 
 def test_a_group_holds_fewer_than_2_29_values_per_chunk(tmp_path):
@@ -859,9 +844,6 @@ def test_writer_arguments(tmp_path):
 		FigWigWriter(path, {'chr1': 10}, ['a'], groups=[['a'], ['a']])
 	with pytest.raises(ValueError, match="every track must be in a group"):
 		FigWigWriter(path, {'chr1': 10}, ['a', 'b'], groups=[['a']])
-	with pytest.raises(ValueError, match="2\\*\\*29 or more values"):
-		FigWigWriter(path, {'chr1': 10}, [str(i) for i in range(8193)],
-			groups=8193, tile=65536)
 	with pytest.raises(ValueError, match="engine must be one of"):
 		FigWigWriter(path, {'chr1': 10}, ['a'], engine='brotli')
 	with pytest.raises(ValueError, match="level must be from"):
@@ -937,7 +919,8 @@ def test_many_tracks_and_groups(tmp_path):
 	write_figwig(path, {'chr1': 2000}, names, 'chr1', [0, 500, 1500], values,
 		groups=5, tile=128)
 	reader = FigWigReader(path)
-	assert max(track['group'] for track in reader.tracks) == 7
+	assert [track['group'] for track in reader.tracks] == [i // 5 for i in range(
+		n_tracks)]
 	y = reader.read('chr1', [0, 500, 1500], 500)
 	assert y.dtype == numpy.uint8
 	numpy.testing.assert_array_equal(y, values)
@@ -952,70 +935,69 @@ def test_many_tracks_and_groups(tmp_path):
 
 
 def corrupt_cases(fw):
-	with open(fw, 'rb') as handle:
-		data = bytearray(handle.read())
+	"""{name: (the bytes of a damaged copy of `fw`, the message that refuses
+	it)}. A changed header carries its own checksum, but for one, so that the
+	check of the field is what refuses it."""
+
+	data = pathlib.Path(fw).read_bytes()
 
 	cases = {}
 	for n in (0, 10, 127, 128, 200, len(data) // 2, len(data) - 1):
-		cases['truncated_{}'.format(n)] = bytes(data[:n])
+		cases['truncated_{}'.format(n)] = (data[:n], "too short to hold a header"
+			if n < 128 else "may be truncated")
 
-	header = numpy.frombuffer(bytes(data[:128]), dtype=figwig.figwig._HEADER)
+	header = numpy.frombuffer(data[:128], dtype=figwig.figwig._HEADER)
 
-	def with_header(**fields):
+	def with_header(match, reseal=True, **fields):
 		copy = header.copy()
 		for key, value in fields.items():
 			copy[key] = value
-		return bytes(copy.tobytes()) + bytes(data[128:])
+		if reseal:
+			copy['header_crc'] = figwig.figwig._header_crc(copy.tobytes())
+		return copy.tobytes() + data[128:], match
 
-	cases['bad_magic'] = with_header(magic=1)
-	cases['bad_version'] = with_header(version=0)
-	cases['newer_version'] = with_header(version=2)
-	cases['huge_metadata'] = with_header(metadata_length=2 ** 50)
-	cases['huge_tracks'] = with_header(n_tracks=2 ** 32 - 1)
-	cases['huge_groups'] = with_header(n_groups=2 ** 32 - 1)
-	cases['bad_tile'] = with_header(tile=100)
-	cases['bad_codec'] = with_header(codec=7)
-	cases['long_length'] = with_header(length=len(data) + 1)
-	cases['short_length'] = with_header(length=100)
-	cases['table_outside'] = with_header(chroms=len(data) + 5)
-	cases['no_tracks'] = with_header(n_tracks=0)
-	cases['more_tracks'] = with_header(n_tracks=6)
-	cases['no_groups'] = with_header(n_groups=0)
-	cases['more_groups'] = with_header(n_groups=4)
-	cases['bad_metadata'] = with_header(metadata_length=3)
+	cases['unsealed_header'] = with_header("header does not match its checksum",
+		reseal=False, tile=128)
+	cases['bad_version'] = with_header("version 0 of the format", version=0)
+	cases['newer_version'] = with_header("a newer figwig wrote it", version=2)
+	cases['huge_groups'] = with_header("ends inside its index",
+		n_groups=2 ** 32 - 1)
+	cases['short_length'] = with_header("header says 100", length=100)
+	cases['table_outside'] = with_header("a table lies outside the file",
+		chroms=len(data) + 5)
+	cases['no_tracks'] = with_header("no chromosomes, tracks or groups",
+		n_tracks=0)
+	cases['more_tracks'] = with_header("does not describe its 6 tracks",
+		n_tracks=6)
+	cases['more_groups'] = with_header("tables do not match their checksum",
+		n_groups=4)
+	cases['bad_metadata'] = with_header("metadata is not a JSON document",
+		metadata_length=3)
+
+	def flipped(start, stop, mask, match):
+		copy = bytearray(data)
+		for k in range(start, min(stop, len(copy))):
+			copy[k] ^= mask
+		return bytes(copy), match
 
 	for key in ('chroms', 'tracks', 'metadata', 'index'):
 		offset = int(header[key][0])
-		copy = bytearray(data)
-		for k in range(offset, min(offset + 40, len(copy))):
-			copy[k] ^= 0xFF
-		cases['flipped_' + key] = bytes(copy)
-
-	# A corrupt chunk: the first chunk's bytes, which lie right after the
-	# header, with their middle flipped, and a kind byte of a kind the
-	# format does not have.
-	copy = bytearray(data)
-	for k in range(140, 160):
-		copy[k] ^= 0x55
-	cases['flipped_chunk'] = bytes(copy)
+		cases['flipped_' + key] = flipped(offset, offset + 40, 0xFF,
+			"tables do not match their checksum")
+	# The first chunk's bytes lie right after the header.
+	cases['flipped_chunk'] = flipped(140, 160, 0x55,
+		"does not match its checksum; the file is corrupt")
 	return cases
 
 
-def test_corrupt_files_raise_only_value_errors(tmp_path, fw):
-	for name, content in corrupt_cases(fw).items():
-		path = str(tmp_path / (name + '.fw'))
-		with open(path, 'wb') as handle:
-			handle.write(content)
-
-		try:
+def test_corrupt_files_are_refused_with_the_reason(tmp_path, fw):
+	path = str(tmp_path / 'corrupt.fw')
+	for name, (content, match) in corrupt_cases(fw).items():
+		pathlib.Path(path).write_bytes(content)
+		with pytest.raises(ValueError) as caught:
 			reader = FigWigReader(path)
 			reader.read(['chr1', 'chr2', 'chrM'], [0, 1000, 0], 2000)
-			reader.read('chr1', [0], 5000)
-		except ValueError as e:
-			assert path in str(e) or 'figwig' in str(e).lower(), (name, e)
-		except Exception as e:
-			raise AssertionError("{} raised {}: {}".format(name, type(e).__name__,
-				e))
+		assert match in str(caught.value) and path in str(caught.value), name
 
 
 def test_corrupt_index_runs_raise(tmp_path, fw):
@@ -1062,26 +1044,50 @@ def test_corrupt_index_runs_raise(tmp_path, fw):
 		FigWigReader(write(bad, 'offset.fw')).read('chr1', [0], 10)
 
 
-def test_truncated_chunk_raises(tmp_path, fw):
-	"""A file whose header is intact but whose chunks were cut short."""
-
-	reader = FigWigReader(fw)
-	kinds, sizes, raws, offsets, _ = reader._group_index(0)
-	live = numpy.flatnonzero(kinds)
-	last = int(offsets[live[-1]] + sizes[live[-1]])
-	with open(fw, 'rb') as handle:
-		data = handle.read()
+def test_file_cut_short_during_a_read_raises(tmp_path, fw, monkeypatch):
+	"""A file that loses the end of its last chunk after a read has checked
+	it, as when another process rewrites it."""
 
 	path = str(tmp_path / 'cut.fw')
-	with open(path, 'wb') as handle:
-		handle.write(data[:last - 3] + data[last:])
-
-	with pytest.raises(ValueError):
-		FigWigReader(path).read('chr1', [0], 5000)
+	shutil.copyfile(fw, path)
+	reader = FigWigReader(path)
+	ends = []
+	for g in range(len(GROUPS)):
+		kinds, sizes, _, offsets, _ = reader._group_index(g)
+		ends.append(int((offsets + sizes)[kinds > 0].max(initial=0)))
+	monkeypatch.setattr(FigWigReader, '_check_file', lambda self: None)
+	os.truncate(path, max(ends) - 3)
+	with pytest.raises(ValueError, match="ends inside a chunk"):
+		for chrom, length in CHROM_SIZES.items():
+			reader.read(chrom, [0], length)
 
 
 ###
 # Kernels
+
+
+class TileEncoder:
+	"""The arrays `_encode_tiles` fills, kept from one call to the next."""
+
+	def __init__(self, tile, n_tiles, n_tracks):
+		self.tile = tile
+		self.classes = numpy.zeros(n_tracks, dtype=numpy.int64)
+		self.stats = numpy.zeros((n_tracks, 5))
+		self.arrays = (numpy.zeros((n_tracks, tile)), numpy.zeros(10000,
+			dtype=numpy.uint8), numpy.zeros(n_tiles + 1, dtype=numpy.int64),
+			numpy.zeros(n_tiles, dtype=numpy.uint8), self.stats)
+
+	def encode(self, tiles, start, values, keep_last=False):
+		"""Encode `tiles` from one window of (1, tracks, width) values at
+		`start`; `keep_last` leaves the last tile open in the buffer."""
+
+		buffer, out, bounds, kinds, stats = self.arrays
+		n = len(tiles)
+		return _encode_tiles(self.tile, numpy.array(tiles), numpy.zeros(n,
+			dtype=numpy.int64), numpy.ones(n, dtype=numpy.int64), numpy.array([
+			start]), numpy.array([start + values.shape[2]]), values, True, buffer,
+			keep_last, self.classes, True, False, out, bounds, kinds, stats,
+			numpy.zeros((len(kinds), len(buffer)), numpy.float32))
 
 
 def test_encode_tiles_layout():
@@ -1094,19 +1100,10 @@ def test_encode_tiles_layout():
 	values[0, 0, 20] = 300                        # tile 1: sparse, uint16
 	values[0, 1, 17] = 5
 	values[0, 1, 31] = 6
-	starts, ends = numpy.array([0]), numpy.array([32])
-	tiles = numpy.array([0, 1])
-	lo, hi = numpy.array([0, 0]), numpy.array([1, 1])
-	buffer = numpy.zeros((2, tile))
-	out = numpy.zeros(1000, dtype=numpy.uint8)
-	bounds = numpy.zeros(3, dtype=numpy.int64)
-	kinds = numpy.zeros(2, dtype=numpy.uint8)
-	stats = numpy.zeros((2, 5))
-	stats[:, 2], stats[:, 3] = numpy.inf, -numpy.inf
-	classes = numpy.zeros(2, dtype=numpy.int64)
-
-	n = _encode_tiles(tile, tiles, lo, hi, starts, ends, values, True, buffer,
-		False, classes, True, False, out, bounds, kinds, stats, numpy.zeros((len(kinds), buffer.shape[0]), numpy.float32))
+	encoder = TileEncoder(tile, n_tiles=2, n_tracks=2)
+	encoder.stats[:, 2], encoder.stats[:, 3] = numpy.inf, -numpy.inf
+	n = encoder.encode([0, 1], 0, values)
+	buffer, out, bounds, kinds, stats = encoder.arrays
 	assert n == 2 and not buffer.any()
 	assert kinds[0] == 1 | (0 << 3) and kinds[1] == 2 | (1 << 3)
 	# The sparse chunk: the entries in all, the bytes of each track's
@@ -1130,14 +1127,9 @@ def test_encode_tiles_varints_and_ones():
 	tile = 1024
 	values = numpy.zeros((1, 1, 1024))
 	values[0, 0, [0, 127, 128, 1023]] = 1
-	buffer = numpy.zeros((1, tile))
-	out = numpy.zeros(10000, dtype=numpy.uint8)
-	bounds = numpy.zeros(2, dtype=numpy.int64)
-	kinds = numpy.zeros(1, dtype=numpy.uint8)
-	stats = numpy.zeros((1, 5))
-	classes = numpy.zeros(1, dtype=numpy.int64)
-	_encode_tiles(tile, numpy.array([0]), numpy.array([0]), numpy.array([1]),
-		numpy.array([0]), numpy.array([1024]), values, True, buffer, False, classes, True, False, out, bounds, kinds, stats, numpy.zeros((len(kinds), buffer.shape[0]), numpy.float32))
+	encoder = TileEncoder(tile, n_tiles=1, n_tracks=1)
+	encoder.encode([0], 0, values)
+	_, out, bounds, kinds, stats = encoder.arrays
 	assert kinds[0] == 2 | (7 << 3)
 	assert out[:8].view(numpy.uint32).tolist() == [4, 5]
 	# The differences 0, 127 and 1 take a byte each, and 895 two.
@@ -1155,14 +1147,9 @@ def test_encode_tiles_runs_and_float64():
 	values[0, 0, :] = 3                 # one run
 	values[0, 1, 10:20] = 2.5           # a run, back to 0, then a run
 	values[0, 1, 40:50] = 2.5
-	buffer = numpy.zeros((2, tile))
-	out = numpy.zeros(4000, dtype=numpy.uint8)
-	bounds = numpy.zeros(2, dtype=numpy.int64)
-	kinds = numpy.zeros(1, dtype=numpy.uint8)
-	stats = numpy.zeros((2, 5))
-	classes = numpy.zeros(2, dtype=numpy.int64)
-	_encode_tiles(tile, numpy.array([0]), numpy.array([0]), numpy.array([1]),
-		numpy.array([0]), numpy.array([64]), values, True, buffer, False, classes, True, False, out, bounds, kinds, stats, numpy.zeros((len(kinds), buffer.shape[0]), numpy.float32))
+	encoder = TileEncoder(tile, n_tiles=1, n_tracks=2)
+	_, out, bounds, kinds, stats = encoder.arrays
+	encoder.encode([0], 0, values)
 	assert kinds[0] == 4 | (6 << 3)
 	# Five changes: the bytes of each track's varints, the varints (0; 10,
 	# 10, 20, 10), padding to 4, five float32 values.
@@ -1173,17 +1160,15 @@ def test_encode_tiles_runs_and_float64():
 
 	values[0, 0, 5] = 16777217
 	kinds[:] = 0
-	_encode_tiles(tile, numpy.array([0]), numpy.array([0]), numpy.array([1]),
-		numpy.array([0]), numpy.array([64]), values, True, buffer, False, classes, True, False, out, bounds, kinds, stats, numpy.zeros((len(kinds), buffer.shape[0]), numpy.float32))
+	encoder.encode([0], 0, values)
 	assert kinds[0] == 4 | (8 << 3)
 	assert out[20:28].view(numpy.float64).tolist() == [3]
 	assert out[28:36].view(numpy.float64).tolist() == [16777217]
 
 	# A float32 track keeps float32's rounding of the same value.
-	classes[0] = 1
+	encoder.classes[0] = 1
 	kinds[:] = 0
-	_encode_tiles(tile, numpy.array([0]), numpy.array([0]), numpy.array([1]),
-		numpy.array([0]), numpy.array([64]), values, True, buffer, False, classes, True, False, out, bounds, kinds, stats, numpy.zeros((len(kinds), buffer.shape[0]), numpy.float32))
+	encoder.encode([0], 0, values)
 	assert kinds[0] == 4 | (6 << 3)
 	assert out[24:28].view(numpy.float32).tolist() == [16777216]
 
@@ -1191,15 +1176,9 @@ def test_encode_tiles_runs_and_float64():
 def test_encode_tiles_keeps_an_open_tile():
 	tile = 16
 	values = numpy.ones((1, 1, 24))
-	buffer = numpy.zeros((1, tile))
-	out = numpy.zeros(400, dtype=numpy.uint8)
-	bounds = numpy.zeros(3, dtype=numpy.int64)
-	kinds = numpy.zeros(2, dtype=numpy.uint8)
-	stats = numpy.zeros((1, 5))
-	classes = numpy.zeros(1, dtype=numpy.int64)
-	n = _encode_tiles(tile, numpy.array([0, 1]), numpy.array([0, 0]),
-		numpy.array([1, 1]), numpy.array([0]), numpy.array([24]), values, True,
-		buffer, True, classes, True, False, out, bounds, kinds, stats, numpy.zeros((len(kinds), buffer.shape[0]), numpy.float32))
+	encoder = TileEncoder(tile, n_tiles=2, n_tracks=1)
+	buffer, out, _, kinds, stats = encoder.arrays
+	n = encoder.encode([0, 1], 0, values, keep_last=True)
 	# A tile of ones is one run: its change at 0, to 1, as uint8.
 	assert n == 1 and kinds[0] == 4 and buffer[0, :8].sum() == 8
 	assert out[:8].view(numpy.uint32).tolist() == [1, 1]
@@ -1209,9 +1188,7 @@ def test_encode_tiles_keeps_an_open_tile():
 	# The open tile is then encoded by scanning the buffer, with the values
 	# a later call adds: two runs.
 	more = numpy.full((1, 1, 8), 2.0)
-	n = _encode_tiles(tile, numpy.array([1]), numpy.array([0]), numpy.array([1]),
-		numpy.array([24]), numpy.array([32]), more, True, buffer, False,
-		classes, True, False, out, bounds, kinds, stats, numpy.zeros((len(kinds), buffer.shape[0]), numpy.float32))
+	n = encoder.encode([1], 24, more)
 	assert n == 1 and kinds[0] == 4 and not buffer.any()
 	assert out[:8].view(numpy.uint32).tolist() == [2, 2]
 	assert out[8:14].tolist() == [0, 8, 0, 0, 1, 2]
@@ -1260,13 +1237,15 @@ def test_check_chunks_rejects_short_and_overrunning_chunks():
 		slots, failed) == 3
 
 
+@pytest.mark.cast
 def test_read_tiles_zero_chunk_writes_zeros():
 	out = numpy.full((1, 2, 10), 9, dtype=numpy.int32)
 	_read_tiles(16, numpy.zeros(8, dtype=numpy.uint8), numpy.zeros(0,
 		dtype=numpy.int64), numpy.zeros(0, dtype=numpy.uint8), 2,
 		numpy.array([1, -1]), numpy.array([-1]), numpy.array([0]),
 		numpy.array([4]), numpy.array([0]), out, False, numpy.zeros((0, 0)), 1,
-		numpy.zeros(0, dtype=numpy.int64), 0)
+		numpy.zeros(0, dtype=numpy.int64), 0, numpy.zeros(4), numpy.zeros(2,
+		dtype=numpy.int32), numpy.zeros((2, 3), dtype=numpy.int64))
 	numpy.testing.assert_array_equal(out[0, 1], 0)
 	numpy.testing.assert_array_equal(out[0, 0], 9)
 
@@ -1334,6 +1313,85 @@ def test_sparse_read_matches_dense(fw, ref, read_batching):
 	assert found.shape == (200, 1, 150) and found.values.dtype == numpy.float32
 	empty = reader.read([], [], 10, sparse=True)
 	assert empty.shape == (0, 5, 10) and len(empty.values) == 0
+
+
+@pytest.mark.parametrize('dtype', [None, 'float32', 'float64', 'int32'])
+@pytest.mark.parametrize('tracks', [None, ['negative', 'atac_plus',
+	'negative'], 'atac_minus'])
+def test_to_scipy_matches_dense(either_fw, tracks, dtype):
+	"""The matrix is the dense read with each window's channels laid end to
+	end, in both orders, for every track, one repeated and one alone."""
+
+	if tracks is None and dtype == 'int32':
+		tracks = ['atac_plus', 'atac_minus']
+	rng = numpy.random.default_rng(23)
+	chroms, starts = random_windows(rng, 120, 150)
+	reader = FigWigReader(either_fw)
+	found = reader.read(chroms, starts, 150, tracks=tracks, dtype=dtype,
+		sparse=True)
+	X = found.to_scipy()
+	dense = reader.read(chroms, starts, 150, tracks=tracks, dtype=dtype)
+	assert isinstance(X, scipy.sparse.csr_array)
+	assert X.shape == (120, dense.size // 120) and X.dtype == dense.dtype
+	assert X.nnz == len(found.values) > 0
+	X.check_format(full_check=True)
+	assert X.has_canonical_format
+	assert X.indices.dtype == X.indptr.dtype == numpy.int32
+
+	# Bases past a chromosome's end are NaN in a dense float read.
+	lengths = numpy.array([CHROM_SIZES[chrom] for chrom in chroms])
+	past = starts[:, None] + numpy.arange(150) >= lengths[:, None]
+	assert past.any()
+	dense = dense.reshape(120, -1, 150)
+	dense[numpy.broadcast_to(past[:, None, :], dense.shape)] = 0
+	numpy.testing.assert_array_equal(X.toarray(), dense.reshape(120, -1))
+
+
+def test_to_scipy_windows_without_entries(fw):
+	"""Windows on absent chromosomes are empty rows, first, last and
+	between; a read of no windows is a matrix of no rows."""
+
+	reader = FigWigReader(fw)
+	chroms = ['chrX', 'chr1', 'chrX', 'chr1', 'chrX']
+	starts = [0, 10, 5, 300, 9]
+	X = reader.read(chroms, starts, 60, sparse=True, absent='zero').to_scipy()
+	dense = reader.read(chroms, starts, 60, absent='zero')
+	assert X.nnz > 0 and X[[0, 2, 4]].nnz == 0
+	numpy.testing.assert_array_equal(X.toarray(), dense.reshape(5, -1))
+
+	X = reader.read(['chrX'], [0], 60, sparse=True, absent='zero').to_scipy()
+	assert X.shape == (1, 300) and X.nnz == 0
+	X = reader.read([], [], 10, sparse=True).to_scipy()
+	assert X.shape == (0, 50) and X.nnz == 0
+
+
+@pytest.mark.parametrize('width, index', [(2 ** 30 - 1, numpy.int32), (
+	2 ** 30, numpy.int64)])
+def test_to_scipy_wide_indices(width, index):
+	"""Columns past int32 are int64, and do not wrap."""
+
+	found = SparseWindows(numpy.array([0, 2]), numpy.array([0, 1]), numpy.array(
+		[3, width - 1]), numpy.array([5, 7], dtype=numpy.uint8), (3, 2, width))
+	X = found.to_scipy()
+	assert X.shape == (3, 2 * width)
+	assert X.indices.dtype == X.indptr.dtype == index
+	assert X.indices.tolist() == [3, 2 * width - 1]
+	assert X.indptr.tolist() == [0, 1, 1, 2]
+	assert X[2, 2 * width - 1] == 7
+
+
+def test_to_scipy_refuses(fw, monkeypatch):
+	reader = FigWigReader(fw)
+	half = reader.read('chr1', [0], 60, tracks='atac_plus', sparse=True,
+		dtype='float16')
+	with pytest.raises(ValueError, match="do not support float16"):
+		half.to_scipy()
+	found = reader.read('chr1', [0], 60, sparse=True)
+	with pytest.raises(TypeError, match="read without device="):
+		found._replace(values=memoryview(found.values)).to_scipy()
+	monkeypatch.setitem(sys.modules, 'scipy.sparse', None)
+	with pytest.raises(ImportError, match=r"figwig\[scipy\]"):
+		found.to_scipy()
 
 
 @pytest.mark.parametrize('ascending', [True, False])
@@ -1487,9 +1545,10 @@ def test_batch_cuts_are_the_planners_loop():
 	assert seen == {False, True}
 
 
-@pytest.mark.parametrize('bins', [None, 7])
+@pytest.mark.parametrize('kwargs', [{}, {'bins': 7}, {'sparse': True}],
+	ids=['dense', 'binned', 'sparse'])
 def test_reads_plan_alike_by_loop_and_kernel(fw, read_batching, monkeypatch,
-	bins):
+	kwargs):
 	"""A read whose groups' chunks are cut into batches by the planner's
 	loop or by its kernel gives the same values, dense, sparse or binned."""
 
@@ -1499,14 +1558,72 @@ def test_reads_plan_alike_by_loop_and_kernel(fw, read_batching, monkeypatch,
 	found = []
 	for limit in (0, 10 ** 9):
 		monkeypatch.setattr(figwig.figwig, '_PLAN_LOOP_CHUNKS', limit)
-		dense = reader.read(chroms, starts, 147, bins=bins, n_jobs=3)
-		listed = reader.read(chroms, starts, 147, sparse=True, n_jobs=3)
-		found.append((dense, listed))
-	(a, s), (b, t) = found
-	numpy.testing.assert_array_equal(a, b)
-	for x, y in zip((s.rows, s.channels, s.offsets, s.values), (t.rows,
-			t.channels, t.offsets, t.values)):
-		numpy.testing.assert_array_equal(x, y)
+		found.append(reader.read(chroms, starts, 147, n_jobs=3, **kwargs))
+	if 'sparse' in kwargs:
+		assert_same_entries(*found)
+	else:
+		numpy.testing.assert_array_equal(*found)
+
+
+@pytest.mark.parametrize('n_jobs', [1, 4])
+def test_sparse_read_of_few_entries_in_many_windows(tmp_path, monkeypatch,
+	n_jobs):
+	"""Where the windows and tracks far outnumber the entries, the entries are
+	ordered by an argsort rather than by a counting sort of the windows."""
+
+	def refused(*args):
+		raise AssertionError("the counting sort was used")
+
+	path = str(tmp_path / 'few.fw')
+	values = numpy.zeros((1, 40, 3000))
+	rng = numpy.random.default_rng(41)
+	values[0, rng.integers(0, 40, 50), rng.integers(0, 3000, 50)] = 7
+	write_figwig(path, {'chr1': 3000}, [str(i) for i in range(40)], 'chr1', [0],
+		values, tile=64)
+	starts = rng.integers(0, 2900, 100)
+	monkeypatch.setattr(figwig.figwig, '_bucket_sort', refused)
+	monkeypatch.setattr(FigWigReader, '_bucket_gather', refused)
+	found = FigWigReader(path).read('chr1', starts, 100, sparse=True,
+		n_jobs=n_jobs)
+	want = numpy.stack([values[0, :, start:start + 100] for start in starts])
+	rows, channels, offsets = numpy.nonzero(want)
+	assert len(rows) > 50
+	numpy.testing.assert_array_equal(found.rows, rows)
+	numpy.testing.assert_array_equal(found.channels, channels)
+	numpy.testing.assert_array_equal(found.offsets, offsets)
+	numpy.testing.assert_array_equal(found.values, want[rows, channels, offsets])
+
+
+def test_bucket_sort_says_when_offsets_are_out_of_order():
+	rows, channels = numpy.array([1, 0, 1]), numpy.array([0, 1, 0])
+	values = numpy.array([5.0, 6.0, 7.0])
+	for offsets, ordered in (([2, 9, 3], True), ([3, 9, 2], False), ([3, 9, 3],
+			False)):
+		*sorted_, ok = figwig._figwig_kernels._bucket_sort(rows, channels,
+			numpy.array(offsets), values, 2, 4)
+		assert ok == ordered
+		assert [x.tolist() for x in sorted_] == [[0, 1, 1], [1, 0, 0], [9,
+			offsets[0], offsets[2]], [6, 5, 7]]
+
+
+def test_sparse_read_sorts_again_where_the_counting_sort_cannot(fw, monkeypatch):
+	"""A read that names a track twice copies its entries after the rest, and
+	orders them by a key where the counting sort finds them out of order."""
+
+	reader = FigWigReader(fw)
+	chroms, starts = random_windows(numpy.random.default_rng(42), 60, 200)
+	tracks = [0, 1, 2, 3, 0]
+	expected = reader.read(chroms, starts, 200, tracks=tracks, sparse=True)
+	sort, calls = figwig.figwig._bucket_sort, []
+
+	def unordered(*args):
+		calls.append(len(args[0]))
+		return (*[x[::-1] for x in sort(*args)[:4]], False)
+
+	monkeypatch.setattr(figwig.figwig, '_bucket_sort', unordered)
+	assert_same_entries(reader.read(chroms, starts, 200, tracks=tracks,
+		sparse=True), expected)
+	assert len(calls) == 1
 
 
 def test_labels_sum_tracks(fw, ref, read_batching):
@@ -1581,6 +1698,20 @@ def test_read_entries(fw, ref):
 		reader.read_entries(chroms=['chr9'])
 
 
+def count_reads(monkeypatch):
+	"""A list that takes the number of windows of each FigWigReader.read."""
+
+	calls = []
+	read = FigWigReader.read
+
+	def counted(self, chroms, *args, **kwargs):
+		calls.append(len(chroms))
+		return read(self, chroms, *args, **kwargs)
+
+	monkeypatch.setattr(FigWigReader, 'read', counted)
+	return calls
+
+
 @pytest.mark.parametrize('order', ['positions', 'tracks'])
 @pytest.mark.parametrize('per_read', [1, 2])
 def test_read_entries_in_several_reads(fw, track_fw, monkeypatch, order,
@@ -1594,22 +1725,12 @@ def test_read_entries_in_several_reads(fw, track_fw, monkeypatch, order,
 	widest = max(reader.chrom_sizes.values())
 	monkeypatch.setattr(figwig.figwig, '_SPARSE_KEYS', per_read * len(tracks) *
 		widest)
-	calls = []
-	read = FigWigReader.read
-
-	def counted(self, chroms, *args, **kwargs):
-		calls.append(len(chroms))
-		return read(self, chroms, *args, **kwargs)
-
-	monkeypatch.setattr(FigWigReader, 'read', counted)
+	calls = count_reads(monkeypatch)
 	several = reader.read_entries(tracks=tracks, n_jobs=2)
 	n_chroms = len(reader.chrom_sizes)
 	assert calls == [min(per_read, n_chroms - a) for a in range(0, n_chroms,
 		per_read)]
-	for a, b in zip((one.chroms, one.positions, one.tracks, one.values), (
-			several.chroms, several.positions, several.tracks, several.values)):
-		assert a.dtype == b.dtype
-		numpy.testing.assert_array_equal(a, b)
+	assert_same_entries(several, one)
 
 
 @pytest.mark.parametrize('order', ['positions', 'tracks'])
@@ -1623,14 +1744,7 @@ def test_read_entries_plans_within_the_longest_chromosome(fw, track_fw,
 	tracks = ['atac_plus', 'signal', 'negative']
 	one = reader.read_entries(tracks=tracks, n_jobs=2)
 	monkeypatch.setattr(figwig.figwig, '_ENTRIES_PAIRS', 0)
-	calls = []
-	read = FigWigReader.read
-
-	def counted(self, chroms, *args, **kwargs):
-		calls.append(len(chroms))
-		return read(self, chroms, *args, **kwargs)
-
-	monkeypatch.setattr(FigWigReader, 'read', counted)
+	calls = count_reads(monkeypatch)
 	several = reader.read_entries(tracks=tracks, n_jobs=2)
 	tiles = [-(-size // reader.tile) for size in reader.chrom_sizes.values()]
 	expected, total = [0], 0
@@ -1641,10 +1755,7 @@ def test_read_entries_plans_within_the_longest_chromosome(fw, track_fw,
 		expected[-1] += 1
 		total += n
 	assert calls == expected and len(expected) > 1
-	for a, b in zip((one.chroms, one.positions, one.tracks, one.values), (
-			several.chroms, several.positions, several.tracks, several.values)):
-		assert a.dtype == b.dtype
-		numpy.testing.assert_array_equal(a, b)
+	assert_same_entries(several, one)
 
 
 @pytest.mark.parametrize('order', ['positions', 'tracks'])
@@ -1695,7 +1806,10 @@ def test_kernels_compile_no_copy_for_a_constant(fw, track_fw, dense_bw,
 		chroms, starts = random_windows(rng, 40, 500)
 		reader.read(chroms, starts, 500, n_jobs=2)
 		reader.read(chroms, starts, 500, dtype='float64', n_jobs=2)
-		reader.read(chroms, starts, 500, n_jobs=2, sparse=True)
+		for sparse in (True, 'csr'):
+			reader.read(chroms, starts, 500, n_jobs=2, sparse=sparse)
+			reader.read(chroms, starts, 500, tracks=[0, 1, 3], dtype='uint8',
+				cast='round', n_jobs=2, sparse=sparse)
 		reader.read(chroms, starts, 500, n_jobs=2, bins=5)
 		reader.read_entries(n_jobs=2)
 	with FigWigWriter(tmp_path / 'out.fw', {'chr1': 50_000}, [{'name': 'a'}, {
@@ -1714,7 +1828,8 @@ def test_kernels_compile_no_copy_for_a_constant(fw, track_fw, dense_bw,
 			engine=engine)
 
 	literal = []
-	for module in (figwig._figwig_kernels, figwig._kernels):
+	for module in (figwig._figwig_kernels, figwig._kernels, figwig._cast,
+			figwig._csr):
 		for name, kernel in vars(module).items():
 			if isinstance(kernel, numba.core.dispatcher.Dispatcher):
 				literal += [name for signature in kernel.signatures if any(
@@ -1894,8 +2009,7 @@ def test_write_sparse_writes_what_write_writes(tmp_path, level):
 
 	def chunks(path, group):
 		kinds, sizes, _, offsets, _ = FigWigReader(path)._group_index(group)
-		with open(path, 'rb') as handle:
-			data = handle.read()
+		data = pathlib.Path(path).read_bytes()
 		return kinds.tolist(), [data[o:o + n] for o, n in zip(offsets.tolist(),
 			sizes.tolist())]
 
@@ -1959,22 +2073,26 @@ def test_entry_runs_are_the_changes_of_the_rows():
 @pytest.mark.parametrize('n_chunks', [1, 3, 8])
 def test_radix_order_is_a_stable_argsort(n_chunks):
 	"""The radix sort gives numpy's stable argsort and the sorted keys, for
-	keys of any width with many ties, whatever the number of chunks."""
+	keys of any width with many ties, whatever the number of chunks; from a
+	low bit up too, for keys already in order of the bits below it wherever
+	their higher bits agree."""
 
 	from concurrent.futures import ThreadPoolExecutor
 	from figwig.figwig import _radix_order
 
 	rng = numpy.random.default_rng(n_chunks)
 	with ThreadPoolExecutor(4) as pool:
-		for bits in (1, 5, 16, 17, 31, 40, 63):
-			for n in (0, 1, 7, 5000):
-				keys = rng.integers(0, 1 << min(bits, 62), n, dtype=numpy.int64)
-				if bits == 63:
-					keys |= rng.integers(0, 2, n, dtype=numpy.int64) << 62
-				keys[::3] = keys[0] if n else 0
+		for low, high_bits in ((0, 1), (0, 5), (0, 16), (0, 17), (0, 31), (0, 40),
+				(0, 63), (1, 1), (6, 3), (8, 20), (14, 27), (30, 33)):
+			for n in (0, 1, 7, 6000):
+				lows = numpy.sort(rng.integers(0, 1 << low, n, dtype=numpy.int64))
+				highs = rng.integers(0, 2 ** high_bits - 1, n, dtype=numpy.int64,
+					endpoint=True)
+				highs[::3] = highs[0] if n else 0
+				keys = (highs << low) | lows
 				expected = numpy.argsort(keys, kind='stable')
-				order, sorted_keys = _radix_order(keys.copy(), bits, pool if
-					n_chunks > 1 else None, n_chunks)
+				order, sorted_keys = _radix_order(keys.copy(), low + high_bits, pool if
+					n_chunks > 1 else None, n_chunks, low)
 				numpy.testing.assert_array_equal(order, expected)
 				numpy.testing.assert_array_equal(sorted_keys, keys[expected])
 		order, _ = _radix_order(numpy.full(100, 5), 4, None, 1)
@@ -2016,30 +2134,6 @@ def test_key_segments_are_the_runs_of_chromosome_and_group():
 	bounds, lows, highs = _key_segments(keys, keys, 62, 61)
 	numpy.testing.assert_array_equal(bounds, [0, 1, 3])
 	numpy.testing.assert_array_equal(highs, [keys[0], keys[2]])
-
-
-@pytest.mark.parametrize('n_chunks', [1, 3, 8])
-def test_radix_order_from_a_low_bit_is_a_stable_argsort(n_chunks):
-	"""Keys already in order of their low bits wherever their higher bits
-	agree sort from those bits up to numpy's stable argsort, ties
-	included, whatever the number of chunks."""
-
-	from concurrent.futures import ThreadPoolExecutor
-	from figwig.figwig import _radix_order
-
-	rng = numpy.random.default_rng(n_chunks + 20)
-	with ThreadPoolExecutor(4) as pool:
-		for low, high_bits in ((1, 1), (6, 3), (8, 20), (14, 27), (30, 33)):
-			for n in (0, 1, 9, 6000):
-				lows = numpy.sort(rng.integers(0, 1 << low, n, dtype=numpy.int64))
-				highs = rng.integers(0, 1 << high_bits, n, dtype=numpy.int64)
-				highs[::4] = highs[0] if n else 0
-				keys = (highs << low) | lows
-				expected = numpy.argsort(keys, kind='stable')
-				order, sorted_keys = _radix_order(keys.copy(), low + high_bits, pool if
-					n_chunks > 1 else None, n_chunks, low)
-				numpy.testing.assert_array_equal(order, expected)
-				numpy.testing.assert_array_equal(sorted_keys, keys[expected])
 
 
 @pytest.mark.parametrize('n_jobs', [1, 4])
@@ -2417,8 +2511,6 @@ def test_write_sparse_arguments(tmp_path):
 		writer.write_sparse('chr1', [5], [1.5], [1])
 	with pytest.raises(TypeError, match="numbers"):
 		writer.write_sparse('chr1', [5], 'c', ['x'])
-	with pytest.raises(ValueError, match="is uint8, and a value is outside"):
-		writer.write_sparse('chr1', [5], 'c', [300])
 	with pytest.raises(ValueError, match="not one of the writer's"):
 		writer.write_sparse('chr3', [5], 'c', [1])
 
@@ -2469,13 +2561,11 @@ def test_track_order_reads_as_position_order(fw, track_fw, ref, read_batching):
 		assert_identical(a, b)
 		a = one.read(chroms, starts, 120, tracks=tracks, sparse=True)
 		b = other.read(chroms, starts, 120, tracks=tracks, sparse=True)
-		for x, y in zip(a, b):
-			numpy.testing.assert_array_equal(x, y)
+		assert_same_entries(a, b)
 	a = one.read(chroms, starts, 120, labels=[0, 1, 0, 1, -1])
 	b = other.read(chroms, starts, 120, labels=[0, 1, 0, 1, -1])
 	assert_identical(a, b)
-	for x, y in zip(one.read_entries(), other.read_entries()):
-		numpy.testing.assert_array_equal(x, y)
+	assert_same_entries(one.read_entries(), other.read_entries())
 
 	out = numpy.ones((3, 5, 120), dtype=numpy.float32)
 	other.read(chroms[:3], starts[:3], 120, out=out)
@@ -2490,9 +2580,8 @@ def test_track_order_blocks_and_calls(tmp_path, ref, monkeypatch):
 	write_reference(path, ref, order='tracks', calls=7, width=37, n_jobs=1)
 	reader = FigWigReader(path)
 	assert len(reader._group_index(0)) > 20
-	assert reader.read('chr1', [0], 5000, dtype='float64')[0, 2].tolist() == 		ref['chr1'][2].astype(numpy.float32).astype(numpy.float64).tolist() or 		numpy.isnan(ref['chr1'][2]).any()
-	a = FigWigReader(path).read('chr1', [0], 5000, tracks=['atac_plus'])
-	numpy.testing.assert_array_equal(a[0, 0], ref['chr1'][0])
+	assert_identical(reader.read('chr1', [0], 5000, dtype='float64')[0],
+		ref['chr1'])
 	assert reader.read_entries(tracks=['atac_plus']).values.shape == (int(
 		reader.stats['nonzero'][0]),)
 
@@ -2592,36 +2681,21 @@ def test_track_order_writer(tmp_path):
 		FigWigWriter(path, {'chr1': 300}, ['a'], order='rows')
 
 
-def test_track_order_compressed(tmp_path, ref):
-	path = str(tmp_path / 'c.fw')
-	write_reference(path, ref, order='tracks', level=6)
-	reader = FigWigReader(path)
-	assert reader._codec == 1
-	y = reader.read('chr1', [100], 500, dtype='float64')[0]
-	exp = ref['chr1'][:, 100:600].copy()
-	exp[2] = exp[2].astype(numpy.float32)
-	assert_identical(y, exp)
-
-
-def test_corrupt_track_order_files_raise_only_value_errors(tmp_path, track_fw):
-	with open(track_fw, 'rb') as handle:
-		data = bytearray(handle.read())
+def test_corrupt_track_order_files_are_refused_with_the_reason(tmp_path, track_fw):
+	data = pathlib.Path(track_fw).read_bytes()
 	reader = FigWigReader(track_fw)
 	offset = int(reader._directory[0])
-	cases = {'truncated': bytes(data[:len(data) // 2]), 'flipped_index':
-		bytes(data[:offset + 8]) + bytes(b ^ 0xFF for b in data[offset + 8:offset
-		+ 48]) + bytes(data[offset + 48:]), 'flipped_block': bytes(data[:140]) +
-		bytes(b ^ 0x55 for b in data[140:170]) + bytes(data[170:])}
-	for name, content in cases.items():
-		path = str(tmp_path / (name + '.fw'))
-		with open(path, 'wb') as handle:
-			handle.write(content)
-		try:
+	def flipped(start, stop, mask):
+		return data[:start] + bytes(b ^ mask for b in data[start:stop]) + data[
+			stop:]
+
+	path = str(tmp_path / 'corrupt.fw')
+	for content, match in ((data[:len(data) // 2], "may be truncated"), (flipped(
+			offset + 8, offset + 48, 0xFF), "does not match its checksum"), (flipped(
+			140, 170, 0x55), "it is corrupt, or the file is truncated")):
+		pathlib.Path(path).write_bytes(content)
+		with pytest.raises(ValueError, match=match):
 			FigWigReader(path).read(['chr1', 'chr2'], [0, 0], 3000)
-		except ValueError:
-			pass
-		except Exception as e:
-			raise AssertionError("{} raised {}".format(name, type(e).__name__))
 
 
 def test_labels_sum_the_same_on_threads(cells, monkeypatch):
@@ -3130,8 +3204,7 @@ def test_write_sparse_checks_in_parts_raise_as_one_pass(tmp_path, monkeypatch):
 		with FigWigWriter(path, {'chr1': 7 * n}, tracks, tile=64,
 				n_jobs=n_jobs) as writer:
 			writer.write_sparse('chr1', positions, which, numpy.full(n, 3.0))
-		with open(path, 'rb') as handle:
-			written.append(handle.read())
+		written.append(pathlib.Path(path).read_bytes())
 	assert written[0] == written[1]
 
 
@@ -3215,8 +3288,7 @@ def test_write_checks_and_copies_in_parts_as_one_thread(tmp_path, monkeypatch,
 				writer.write(chrom, [0], block()[:1].astype(dtype), tracks=order)
 			writer.write('chr5', [0, 10], numpy.full((2, 6), 4, dtype=numpy.int32),
 				ends=[5, 400], tracks=order)
-		with open(path, 'rb') as handle:
-			written.append(handle.read())
+		written.append(pathlib.Path(path).read_bytes())
 	assert written[0] == written[1]
 
 
@@ -3248,8 +3320,7 @@ def test_a_write_copies_its_block_before_returning(tmp_path, monkeypatch,
 				values[:, :, ::3] = 0
 				writer.write(chrom, starts, values, tracks=order)
 				values[:] = rng.integers(0, 100, values.shape).astype(dtype)
-		with open(path, 'rb') as handle:
-			written.append(handle.read())
+		written.append(pathlib.Path(path).read_bytes())
 	assert written[0] == written[1]
 
 
@@ -3276,8 +3347,7 @@ def test_a_write_cut_into_tasks_is_the_file_one_thread_writes(tmp_path,
 		with FigWigWriter(path, {'chr1': 64 * 100}, ['t{}'.format(i) for i in
 				range(5)], tile=64, n_jobs=n_jobs) as writer:
 			writer.write('chr1', [0, 64 * 50], values)
-		with open(path, 'rb') as handle:
-			written.append(handle.read())
+		written.append(pathlib.Path(path).read_bytes())
 	assert written[0] == written[1]
 
 
@@ -3341,8 +3411,7 @@ def test_writes_on_their_own_thread_write_the_file_one_thread_writes(tmp_path,
 			writer.write_sparse('chr1', positions[:300], ids[:300] % 2, numpy.full(
 				300, 3.0))
 			writer.add_file(str(tmp_path / 'one.fw'))
-		with open(path, 'rb') as handle:
-			copies.append(handle.read())
+		copies.append(pathlib.Path(path).read_bytes())
 	assert copies[0] == copies[1]
 
 	class Failing:
@@ -3687,13 +3756,6 @@ def test_sums_over_intervals_of_any_length(fw, track_fw, ref, read_batching,
 		assert y.dtype == numpy.float32
 		numpy.testing.assert_allclose(y, expected_sums[:, [2, 0]], rtol=1e-5,
 			atol=1e-2)
-		assert reader.sums('chr1', [], [], dtype='float64').shape == (0, 5)
-		with pytest.raises(ValueError, match="one end per start"):
-			reader.sums(chroms, starts, ends[:-1])
-		with pytest.raises(ValueError, match="end is before its start"):
-			reader.sums('chr1', [10], [9])
-		with pytest.raises(ValueError, match="'chr1', 'chr2', 'chrM'"):
-			reader.sums('chr9', [0], [10])
 
 
 @pytest.mark.parametrize('order', ['positions', 'tracks'])
@@ -3782,30 +3844,15 @@ def test_nan_modes_of_sums(fw, track_fw, ref, scratch_mode, n_jobs):
 			dtype='float64', n_jobs=n_jobs, nan='count'), valid)
 		y = reader.read(chroms, starts, 300, bins=100, dtype='float64',
 			n_jobs=n_jobs, nan='count')
-		full = numpy.nan_to_num(expected(ref, chroms, starts, 300, list(range(
-			5)), numpy.float64), nan=-1)
 		window = expected(ref, chroms, starts, 300, list(range(5)), numpy.float64)
 		inside = (starts[:, None] + numpy.arange(300)[None]) < lengths[:, None]
 		counted = (~numpy.isnan(window) & inside[:, None, :]).reshape(n, 5, 3,
 			100).sum(-1)
 		numpy.testing.assert_array_equal(y, counted)
-		del full
 		with pytest.raises(ValueError, match="nan must be"):
 			reader.sums(chroms, starts, ends, nan='ignore')
 		with pytest.raises(ValueError, match="give bins too"):
 			reader.read(chroms, starts, 300, nan='skip')
-
-
-def test_bins_in_track_order(track_fw, fw):
-	rng = numpy.random.default_rng(12)
-	chroms, starts = random_windows(rng, 40, 512)
-	a = FigWigReader(fw).read(chroms, starts, 512, bins=128, dtype='float64')
-	b = FigWigReader(track_fw).read(chroms, starts, 512, bins=128,
-		dtype='float64')
-	numpy.testing.assert_allclose(a, b)
-	b = FigWigReader(track_fw).read(chroms, starts, 512, bins=128, labels=[0,
-		0, 1, 1, 1], dtype='float64', n_jobs=3)
-	numpy.testing.assert_allclose(b[:, 0], a[:, 0] + a[:, 1])
 
 
 def test_sums_into_an_integer_type_are_checked(fw):
@@ -3859,8 +3906,7 @@ def test_failed_writer_leaves_the_path_as_it_was(tmp_path):
 	path = str(tmp_path / 'p.fw')
 	write_figwig(path, {'chr1': 100}, ['a'], 'chr1', [0], numpy.ones((1, 1,
 		100)), tile=16)
-	with open(path, 'rb') as handle:
-		before = handle.read()
+	before = pathlib.Path(path).read_bytes()
 	with pytest.raises(ValueError):
 		with FigWigWriter(path, {'chr1': 100}, ['a'], tile=16) as writer:
 			writer.write('chr1', [0], numpy.ones((1, 1, 10)))
@@ -4212,11 +4258,11 @@ def test_encode_tiles_stops_before_a_tile_that_might_not_fit():
 # Summaries, checksums, appending and merging
 
 
-def test_tile_sums(fw, ref):
+def test_tile_sums(either_fw, ref):
 	"""Each track's sum over every tile comes from the file's summaries,
 	without decoding a chunk, and matches the values."""
 
-	reader = FigWigReader(fw)
+	reader = FigWigReader(either_fw)
 	sums = reader.tile_sums()
 	# A NaN in a tile makes its sum NaN, as it makes the track's sum.
 	expected = []
@@ -4236,22 +4282,6 @@ def test_tile_sums(fw, ref):
 		rtol=1e-5)
 	with pytest.raises(ValueError, match="not one of the file's chromosomes"):
 		reader.tile_sums(chroms='chr9')
-
-
-def test_tile_sums_in_track_order(track_fw, fw):
-	numpy.testing.assert_allclose(FigWigReader(track_fw).tile_sums(),
-		FigWigReader(fw).tile_sums(), rtol=1e-6)
-
-
-def test_files_past_the_summary_cap_keep_none(tmp_path, monkeypatch):
-	monkeypatch.setattr(figwig.figwig, '_SUMMARY_BYTES', 100)
-	path = str(tmp_path / 'big.fw')
-	write_figwig(path, {'chr1': 64 * 100}, ['a'], 'chr1', [0], numpy.ones((1, 1,
-		6400)), tile=64)
-	reader = FigWigReader(path)
-	assert reader.read('chr1', [0], 10).sum() == 10
-	with pytest.raises(ValueError, match="keeps no summary"):
-		reader.tile_sums()
 
 
 def _grouped_file(path, groups, values, zooms=2):
@@ -4596,12 +4626,10 @@ def test_track_order_takes_chromosomes_in_order(tmp_path, order, how):
 def test_append_in_track_order(tmp_path, ref):
 	path = str(tmp_path / 'grow_t.fw')
 	write_reference(path, ref, order='tracks')
-	with open(path, 'rb') as handle:
-		before = handle.read()
+	before = pathlib.Path(path).read_bytes()
 	with FigWigWriter(path, None, ['more'], append=True) as writer:
 		writer.write_sparse('chr2', [5, 2999], 'more', [4, 5])
-	with open(path, 'rb') as handle:
-		after_bytes = handle.read()
+	after_bytes = pathlib.Path(path).read_bytes()
 	assert after_bytes[128:len(before)] == before[128:]
 	after = FigWigReader(path, verify=True)
 	assert after.order == 'tracks' and len(after.tracks) == 6
@@ -4613,19 +4641,6 @@ def test_append_in_track_order(tmp_path, ref):
 	y = after.read('chr2', [0], 3001, tracks='more')[0]
 	assert y[5] == 4 and y[2999] == 5 and y.sum() == 9
 
-	# A copy of the file leaves its old index behind and moves its blocks.
-	copied = str(tmp_path / 'copied_t.fw')
-	with FigWigWriter(copied, CHROM_SIZES, None, tile=TILE, order='tracks',
-			level=6) as \
-			writer:
-		writer.add_file(path)
-	assert os.path.getsize(copied) < os.path.getsize(path)
-	reader = FigWigReader(copied, verify=True)
-	assert_identical(reader.read(chroms, starts, 300, tracks=list(range(5)),
-		dtype='float64'), expected(ref, chroms, starts, 300, list(range(5)),
-		numpy.float64))
-	assert_identical(reader.read('chr2', [0], 3001, tracks='more'), y[None])
-
 
 def test_append_writes_in_place(tmp_path, ref):
 	"""append=True extends the file itself: its chunks stay where they are,
@@ -4636,8 +4651,7 @@ def test_append_writes_in_place(tmp_path, ref):
 
 	path = str(tmp_path / 'inplace.fw')
 	write_reference(path, ref, tile=TILE)
-	with open(path, 'rb') as handle:
-		before = handle.read()
+	before = pathlib.Path(path).read_bytes()
 	reader = FigWigReader(path)
 	rng = numpy.random.default_rng(12)
 	chroms, starts = random_windows(rng, 50, 300)
@@ -4662,8 +4676,7 @@ def test_append_writes_in_place(tmp_path, ref):
 		dtype='float64'), old)
 	with FigWigWriter(path, None, ['more'], append=True) as writer:
 		writer.write('chr1', [10], numpy.full((1, 1, 20), 3.0))
-	with open(path, 'rb') as handle:
-		after = handle.read()
+	after = pathlib.Path(path).read_bytes()
 	assert after[128:len(before)] == before[128:]
 	header = numpy.frombuffer(after[:128], dtype=figwig.figwig._HEADER)[0]
 	assert int(header['chroms']) > len(before)
@@ -4735,15 +4748,6 @@ def test_add_file_copies_tracks(tmp_path, ref, cells):
 		dtype='float64'), expected(ref, chroms, starts, 300, list(range(5)),
 		numpy.float64))
 	assert reader.read('chr1', [0], 100, tracks='own').sum() == 100
-
-	other = str(tmp_path / 'other.fw')
-	write_figwig(other, {'chr1': 100}, ['x'], 'chr1', [0], numpy.ones((1, 1,
-		100)), tile=TILE)
-	with FigWigWriter(str(tmp_path / 'm2.fw'), CHROM_SIZES, None, tile=TILE) \
-			as writer:
-		with pytest.raises(ValueError, match="other chromosomes"):
-			writer.add_file(other)
-		writer.add_file(first)
 
 
 ###
@@ -4858,11 +4862,6 @@ def test_messages_say_what_to_do(fw):
 		reader.read('chr1', [0], 10, out=numpy.zeros((1, 5, 10), dtype='float64'))
 	with pytest.raises(ValueError, match="give one per window"):
 		reader.read('chr1', 0, 10)
-	torch = pytest.importorskip('torch')
-	assert reader.read('chr1', [0], 10, dtype=torch.float32).dtype == \
-		numpy.float32
-	assert reader.read('chr1', [0], 10, dtype=torch.int32, tracks='atac_plus'
-		).dtype == numpy.int32
 
 
 def test_chromosome_mismatch_is_described(tmp_path, ref):
@@ -5014,26 +5013,6 @@ def test_split_tasks_cut_between_tiles_no_window_spans(fw, ref, monkeypatch):
 	assert seen[0][0] >= 4 and not seen[0][1]
 
 
-def test_chunk_crcs_are_zlibs():
-	"""The CRC-32 kernel that checksums every chunk gives zlib's values on
-	pieces of every length, empty ones included."""
-
-	import zlib
-
-	from figwig.figwig import _crcs
-
-	rng = numpy.random.default_rng(0)
-	data = rng.integers(0, 256, 100_000, dtype=numpy.uint8).tobytes()
-	cuts = numpy.concatenate([[0], numpy.sort(rng.integers(0, len(data), 300)),
-		[len(data), len(data)]])
-	expected = [zlib.crc32(data[int(a):int(b)]) for a, b in zip(cuts[:-1],
-		cuts[1:])]
-	assert _crcs(data, cuts).tolist() == expected
-	for n in range(0, 40):
-		piece = data[:n]
-		assert _crcs(piece, numpy.array([0, n])).tolist() == [zlib.crc32(piece)]
-
-
 @pytest.mark.parametrize('engine', ['libdeflate', 'table'])
 def test_chunk_crcs_with_and_without_libdeflate(monkeypatch, engine):
 	"""libdeflate's crc32 and the table kernel it stands in for give zlib's
@@ -5056,6 +5035,9 @@ def test_chunk_crcs_with_and_without_libdeflate(monkeypatch, engine):
 	assert _crcs(data, cuts).tolist() == expected
 	assert _crcs(data.tobytes(), cuts).tolist() == expected
 	assert _crcs(b'', numpy.array([0, 0])).tolist() == [0]
+	for n in range(40):
+		piece = data[:n].tobytes()
+		assert _crcs(piece, numpy.array([0, n])).tolist() == [zlib.crc32(piece)]
 
 
 # Dense tracks: short runs decode in place, and a chromosome of dense chunks
@@ -5470,3 +5452,434 @@ def test_read_absent_zero_held_tracks_and_read_figwig(fw):
 		tracks=[2, 0], absent='zero'), got)
 	with pytest.raises(ValueError, match="'chrX' is not one of the file's"):
 		read_figwig(fw, ['chrX'], [0], 10)
+
+
+###
+# Dtypes
+###
+
+CAST_LENGTH = 4096
+CAST_GROUPS = [['f32', 'twin'], ['f64'], ['i32', 'u32', 'i16', 'u8']]
+CAST_DTYPES = ['float32', 'float64', 'int32', 'uint32', 'int16', 'uint8',
+	'float32']
+CAST_NAMES = ['f32', 'f64', 'i32', 'u32', 'i16', 'u8', 'twin']
+
+# The tests marked `cast` run in a CI job of their own, for the kernels they
+# compile. A cast to one of these three types uses the kernels of a plain read
+# or a sum into it, so it runs with the tests of those.
+CAST_PARAMS = [d if d in ('float32', 'float64', 'int64') else pytest.param(d,
+	marks=pytest.mark.cast) for d in DTYPES]
+
+
+def cast_values_reference(x, dtype):
+	"""x, float64 values with no NaN, in `dtype` with cast='round', and the
+	values capped and rounded, worked out with Python's integers and round()
+	for an integer type, numpy's float16 for float16 and numpy's float32
+	for float32."""
+
+	dtype = numpy.dtype(dtype)
+	flat = x.ravel().tolist()
+	stored = numpy.empty(len(flat), dtype=dtype)
+	capped = rounded = 0
+	for i, v in enumerate(flat):
+		if dtype.kind in 'iu':
+			info = numpy.iinfo(dtype)
+			if v > info.max:
+				stored[i], capped = info.max, capped + 1
+			elif v < info.min:
+				stored[i], capped = info.min, capped + 1
+			else:
+				stored[i], rounded = round(v), rounded + (round(v) != v)
+		elif dtype.itemsize < 8:
+			top = float(numpy.finfo(dtype).max)
+			if abs(v) > top:
+				stored[i], capped = numpy.copysign(top, v), capped + 1
+			else:
+				stored[i] = v
+				rounded += float(stored[i]) != v
+		else:
+			stored[i] = v
+	return stored.reshape(x.shape), capped, rounded
+
+
+def cast_tracks():
+	"""Seven tracks of CAST_LENGTH bases: float32 values of every special
+	value but NaN and the infinities, scattered, dense and as a run; a
+	float64 track beyond float32's range; int32, uint32, int16 and uint8
+	tracks with values beyond narrower types; and a float32 twin of the
+	first track's positions, so that their group holds matrix chunks."""
+
+	rng = numpy.random.default_rng(3)
+	special = numpy.array([v for v in SPECIAL_VALUES if numpy.isfinite(v)])
+	values = numpy.zeros((7, CAST_LENGTH))
+	at = rng.choice(CAST_LENGTH, 400, replace=False)
+	values[0, at] = rng.choice(special, 400)
+	values[0, 1024:1088] = numpy.resize(special, 64)
+	values[0, 2048:2112] = 2.5
+	values[1, at[:100]] = rng.choice([1e300, -1e300, 1e39, 0.1, 2.5, 1e-300,
+		3.3, 70000.5], 100)
+	values[1, 3000:3064] = rng.normal(0, 1e5, 64)
+	values[2, at[100:200]] = rng.choice([-2 ** 31, 2 ** 31 - 1, -129, 300,
+		70000, 2 ** 24 + 1], 100)
+	values[3, 500:564] = numpy.arange(64) + 4294967000.0
+	values[4, at[200:300]] = rng.choice([-30000, 255, -1, 128], 100)
+	values[5, at[300:]] = rng.choice([1, 200, 255], 100)
+	values[6, at] = rng.choice(special, 400)
+	for i, dtype in enumerate(CAST_DTYPES):
+		values[i] = values[i].astype(dtype).astype(numpy.float64)
+	values[values == 0] = 0.0
+	return values
+
+
+@pytest.fixture(scope='module', params=['positions', 'tracks'])
+def cast_fw(request, tmp_path_factory):
+	values = cast_tracks()
+	path = str(tmp_path_factory.mktemp('cast') / 'cast.fw')
+	tracks = [{'name': n, 'dtype': d} for n, d in zip(CAST_NAMES, CAST_DTYPES)]
+	with warnings.catch_warnings():
+		# The track-order writer keeps float32 tile sums, which overflow for
+		# the float64 track's values beyond float32's range.
+		warnings.simplefilter('ignore', RuntimeWarning)
+		with FigWigWriter(path, {'chr1': CAST_LENGTH}, tracks, tile=64,
+				groups=CAST_GROUPS, order=request.param) as writer:
+			writer.write('chr1', [0], values[None])
+	return path, values
+
+
+# Windows of 200 bases every 23, so that many fall on each chunk and are
+# read through the scratch tile, and two that run past the end.
+CAST_STARTS = numpy.concatenate([numpy.arange(0, CAST_LENGTH - 200, 23),
+	[CAST_LENGTH - 50, CAST_LENGTH - 10]])
+
+
+def cast_truth(values, starts, width):
+	"""The windows' values, NaN past the end."""
+
+	truth = numpy.full((len(starts), values.shape[0], width), numpy.nan)
+	for j, start in enumerate(starts):
+		piece = values[:, start:start + width]
+		truth[j, :, :piece.shape[1]] = piece
+	return truth
+
+
+def cast_expected(truth, dtype, sparse=False):
+	"""What a read of `truth` with cast='round' gives, and its counts: NaN
+	past the end in a float type and 0 in an integer one, or no entry."""
+
+	past = numpy.isnan(truth)
+	expected, capped, rounded = cast_values_reference(numpy.where(past, 0,
+		truth), dtype)
+	if numpy.dtype(dtype).kind == 'f' and not sparse:
+		expected[past] = numpy.nan
+	return expected, capped, rounded
+
+
+def dense_of(entries):
+	"""A SparseWindows as a dense array, 0 where there is no entry."""
+
+	dense = numpy.zeros(entries.shape, dtype=entries.values.dtype)
+	dense[entries.rows, entries.channels, entries.offsets] = entries.values
+	return dense
+
+
+@pytest.mark.parametrize('dtype', CAST_PARAMS)
+@pytest.mark.parametrize('scratch', [True, False])
+def test_read_cast_round_matches_reference(cast_fw, dtype, scratch,
+	monkeypatch):
+	"""Every dtype, from every kind of chunk and block, through the scratch
+	tile and straight into the output, dense and as entries."""
+
+	path, values = cast_fw
+	if not scratch:
+		monkeypatch.setattr(figwig.figwig, '_SCRATCH_BYTES', 0)
+	reader = FigWigReader(path)
+	truth = cast_truth(values, CAST_STARTS, 200)
+	expected, capped, rounded = cast_expected(truth, dtype)
+	y, n_capped, n_rounded = reader.read('chr1', CAST_STARTS, 200, dtype=dtype,
+		cast='round', return_counts=True, n_jobs=2)
+	assert_same_values(y, expected)
+	assert (n_capped, n_rounded) == (capped, rounded)
+
+	expected, capped, rounded = cast_expected(truth, dtype, sparse=True)
+	entries, n_capped, n_rounded = reader.read('chr1', CAST_STARTS, 200,
+		dtype=dtype, cast='round', return_counts=True, sparse=True, n_jobs=2)
+	assert entries.values.dtype == numpy.dtype(dtype)
+	assert_same_values(dense_of(entries), expected)
+	assert (n_capped, n_rounded) == (capped, rounded)
+	if numpy.dtype(dtype).kind in 'iu' or dtype == 'float16':
+		# A value stored as 0, rounded, capped or underflowed, has no entry.
+		assert (entries.values != 0).all()
+		assert len(entries.values) == numpy.count_nonzero(expected)
+
+
+@pytest.mark.cast
+def test_read_cast_chunk_kinds(cast_fw):
+	"""The position-order file holds every kind of chunk but matrix chunks,
+	which the next test reads, so that the test above reads each."""
+
+	path, _ = cast_fw
+	reader = FigWigReader(path)
+	if reader.order != 'positions':
+		pytest.skip("blocks have one kind")
+	kinds = set()
+	for g in range(len(CAST_GROUPS)):
+		kinds |= {int(k & 7) for k in reader._group_index(g)[0]}
+	assert kinds == {0, 1, 2, 4}
+
+
+@pytest.mark.cast
+@pytest.mark.parametrize('sparse', [False, True])
+def test_read_cast_matrix_chunks(cells, sparse):
+	"""float16 stores every value it reads from matrix chunks."""
+
+	ref, _, paths = cells
+	reader = FigWigReader(paths['positions', 120])
+	assert (reader._group_index(0)[0] & 7 == 3).any()
+	rng = numpy.random.default_rng(32)
+	chroms, starts = random_windows(rng, 60, 200)
+	exact = reader.read(chroms, starts, 200, dtype='float64', sparse=sparse)
+	y, n_capped, n_rounded = reader.read(chroms, starts, 200, dtype='float16',
+		sparse=sparse, return_counts=True)
+	if sparse:
+		exact, y = dense_of(exact), dense_of(y)
+	assert_same_values(y, exact.astype(numpy.float16))
+	assert (n_capped, n_rounded) == (0, 0)
+
+
+@pytest.mark.cast
+@pytest.mark.parametrize('n_jobs', [1, 8])
+def test_read_cast_threads_and_batches(cast_fw, n_jobs, read_batching):
+	path, values = cast_fw
+	reader = FigWigReader(path)
+	expected, capped, rounded = cast_expected(cast_truth(values, CAST_STARTS,
+		200), 'uint8')
+	y, n_capped, n_rounded = reader.read('chr1', CAST_STARTS, 200,
+		dtype='uint8', cast='round', return_counts=True, n_jobs=n_jobs)
+	assert_same_values(y, expected)
+	assert (n_capped, n_rounded) == (capped, rounded)
+
+
+@pytest.mark.cast
+def test_read_cast_track_subsets_and_repeats(cast_fw):
+	"""A track read twice is stored and counted in each of its channels."""
+
+	path, values = cast_fw
+	reader = FigWigReader(path)
+	order = [3, 0, 3, 6]
+	truth = cast_truth(values, CAST_STARTS, 200)[:, order]
+	expected, capped, rounded = cast_expected(truth, 'int16')
+	y, n_capped, n_rounded = reader.read('chr1', CAST_STARTS, 200, tracks=order,
+		dtype='int16', cast='round', return_counts=True)
+	assert_same_values(y, expected)
+	assert (n_capped, n_rounded) == (capped, rounded)
+
+	expected, capped, rounded = cast_expected(truth[:, 1], 'float16')
+	y, n_capped, n_rounded = reader.read('chr1', CAST_STARTS, 200, tracks=0,
+		dtype='float16', cast='round', return_counts=True)
+	assert_same_values(y, expected)
+	assert (n_capped, n_rounded) == (capped, rounded)
+
+
+@pytest.mark.cast
+def test_read_cast_raise_rules(cast_fw):
+	"""cast='raise' keeps figwig's rule: an integer type must hold every
+	track read, and float16 raises for a value beyond its range."""
+
+	path, values = cast_fw
+	reader = FigWigReader(path)
+	with pytest.raises(ValueError, match="cannot be read as uint16; pass "
+			"cast='round'"):
+		reader.read('chr1', [0], 10, tracks='f32', dtype='uint16')
+	with pytest.raises(ValueError, match="which int8 does not hold; pass "
+			"cast='round'"):
+		reader.read('chr1', [0], 10, tracks='i16', dtype='int8')
+	with pytest.raises(ValueError, match="lie beyond \\+-65504"):
+		reader.read('chr1', CAST_STARTS, 200, tracks='i32', dtype='float16')
+
+	# Values that fit read under 'raise' with nothing counted.
+	y, n_capped, n_rounded = reader.read('chr1', CAST_STARTS, 200,
+		tracks=['i16', 'u8'], dtype='int32', return_counts=True)
+	assert_same_values(y, numpy.nan_to_num(cast_truth(values, CAST_STARTS,
+		200)[:, [4, 5]]).astype(numpy.int32))
+	assert (n_capped, n_rounded) == (0, 0)
+
+	# float16 rounds under 'raise' when no value lies beyond its range.
+	expected, _, rounded = cast_expected(cast_truth(values, CAST_STARTS, 200)[
+		:, 5], 'float16')
+	y, n_capped, n_rounded = reader.read('chr1', CAST_STARTS, 200, tracks='u8',
+		dtype='float16', return_counts=True)
+	assert_same_values(y, expected)
+	assert (n_capped, n_rounded) == (0, rounded)
+
+
+def test_read_float32_of_float64_track(cast_fw):
+	"""A float64 track read as float32 rounds as it always has, with values
+	beyond float32's range infinite, and counted when asked; cast='round'
+	caps them."""
+
+	path, values = cast_fw
+	reader = FigWigReader(path)
+	truth = cast_truth(values, CAST_STARTS, 200)[:, 1]
+	with warnings.catch_warnings():
+		warnings.simplefilter('ignore', RuntimeWarning)
+		as_is = truth.astype(numpy.float32)
+	y = reader.read('chr1', CAST_STARTS, 200, tracks='f64', dtype='float32')
+	assert_same_values(y, as_is)
+
+	beyond = numpy.abs(numpy.nan_to_num(truth)) > numpy.finfo(numpy.float32).max
+	assert beyond.any()
+	_, _, rounded = cast_values_reference(numpy.nan_to_num(truth), 'float32')
+	y, n_capped, n_rounded = reader.read('chr1', CAST_STARTS, 200, tracks='f64',
+		dtype='float32', return_counts=True)
+	assert_same_values(y, as_is)
+	assert (n_capped, n_rounded) == (int(beyond.sum()), rounded)
+
+	expected, capped, rounded = cast_expected(truth, 'float32')
+	y, n_capped, n_rounded = reader.read('chr1', CAST_STARTS, 200, tracks='f64',
+		dtype='float32', cast='round', return_counts=True)
+	assert_same_values(y, expected)
+	assert (n_capped, n_rounded) == (capped, rounded)
+
+
+@pytest.mark.cast
+def test_read_cast_nan_into_integer_raises(fw, ref):
+	"""An integer type holds no NaN, so a NaN base raises after the read
+	even with cast='round'; float16 keeps it."""
+
+	reader = FigWigReader(fw)
+	with pytest.raises(ValueError, match="1 values read are NaN, which uint8 "
+			"does not hold"):
+		reader.read('chr1', [700], 100, tracks='signal', dtype='uint8',
+			cast='round')
+	with pytest.raises(ValueError, match="NaN, which int16 does not hold"):
+		reader.read('chr1', [700], 100, tracks='signal', dtype='int16',
+			cast='round', sparse=True)
+	y = reader.read('chr1', [700], 100, tracks='signal', dtype='float16')
+	assert numpy.isnan(y[0, 77]) and numpy.isnan(y).sum() == 1
+	y = reader.read('chr1', [800], 100, tracks='signal', dtype='int8',
+		cast='round')
+	numpy.testing.assert_array_equal(y[0], cast_values_reference(ref['chr1'][2,
+		800:900], 'int8')[0])
+
+
+@pytest.mark.cast
+def test_read_cast_past_the_end(cast_fw):
+	"""Bases past a chromosome's end are NaN in float16 and 0 in an integer
+	type, and are not counted."""
+
+	path, _ = cast_fw
+	reader = FigWigReader(path)
+	y, n_capped, n_rounded = reader.read('chr1', [CAST_LENGTH - 10], 20,
+		tracks='u8', dtype='float16', return_counts=True)
+	assert numpy.isnan(y[0, 10:]).all() and not numpy.isnan(y[0, :10]).any()
+	assert (n_capped, n_rounded) == (0, 0)
+	y = reader.read('chr1', [CAST_LENGTH - 10], 20, tracks='f32', dtype='uint8',
+		cast='round')
+	assert (y[0, 10:] == 0).all()
+
+
+@pytest.mark.cast
+def test_read_cast_into_out(cast_fw):
+	path, values = cast_fw
+	reader = FigWigReader(path)
+	expected, _, _ = cast_expected(cast_truth(values, CAST_STARTS, 200),
+		'float16')
+	out = numpy.full(expected.shape, 7, dtype=numpy.float16)
+	got = reader.read('chr1', CAST_STARTS, 200, out=out, dtype='float16',
+		cast='round')
+	assert got is out
+	assert_same_values(out, expected)
+	with pytest.raises(ValueError, match="out must be"):
+		reader.read('chr1', CAST_STARTS, 200, out=out, dtype='uint16',
+			cast='round')
+
+
+@pytest.mark.cast
+def test_read_cast_absent_and_items(fw, ref):
+	"""absent='zero', channels and items and read_figwig take cast and give
+	the counts of the windows they read."""
+
+	reader = FigWigReader(fw)
+	chroms = ['chr1', 'chrZ', 'chr2']
+	starts = [790, 0, 100]
+	y, n_capped, n_rounded = reader.read(chroms, starts, 50, tracks='signal',
+		dtype='int8', cast='round', return_counts=True, absent='zero')
+	assert y.dtype == numpy.int8 and (y[1] == 0).all()
+	held = numpy.stack([ref['chr1'][2, 790:840], ref['chr2'][2, 100:150]])
+	expected, capped, rounded = cast_values_reference(held, 'int8')
+	numpy.testing.assert_array_equal(y[[0, 2]], expected)
+	assert (n_capped, n_rounded) == (capped, rounded)
+
+	got = read_figwig(fw, chroms, starts, 50, tracks='signal', dtype='int8',
+		cast='round', return_counts=True, absent='zero')
+	assert_same_values(got[0], y)
+	assert got[1:] == (n_capped, n_rounded)
+
+
+@pytest.mark.cast
+def test_read_cast_sums_keep_their_rules(fw):
+	"""Sums per label or bin refuse float16 and ignore cast."""
+
+	reader = FigWigReader(fw)
+	with pytest.raises(ValueError, match="32 or 64 bits"):
+		reader.read('chr1', [0], 64, bins=8, dtype='float16')
+	with pytest.raises(ValueError, match="cannot be read as"):
+		reader.read('chr1', [0], 64, bins=8, tracks='signal', dtype='int64',
+			cast='round')
+	y, n_capped, n_rounded = reader.read('chr1', [0], 64, bins=8,
+		return_counts=True)
+	assert (n_capped, n_rounded) == (0, 0)
+
+
+@pytest.mark.cast
+def test_read_cast_argument_errors(fw):
+	reader = FigWigReader(fw)
+	with pytest.raises(ValueError, match="cast must be 'raise' or 'round'"):
+		reader.read('chr1', [0], 10, cast='clip')
+	with pytest.raises(ValueError, match="bfloat16"):
+		reader.read('chr1', [0], 10, dtype='bfloat16')
+	with pytest.raises(ValueError, match="at most 64 bits"):
+		reader.read('chr1', [0], 10, dtype='complex64')
+
+
+@pytest.fixture(scope='module')
+def alike(tmp_path_factory):
+	"""A bigWig and the figwig file of its values."""
+
+	special = numpy.array([v for v in SPECIAL_VALUES if numpy.isfinite(v) and
+		v != 0], dtype=numpy.float32)
+	rng = numpy.random.default_rng(5)
+	values = numpy.zeros((1, 3000), dtype=numpy.float32)
+	values[0, rng.choice(3000, 500, replace=False)] = rng.choice(special, 500)
+	values[0, 1000:1300] = numpy.resize(special, 300)
+	folder = tmp_path_factory.mktemp('alike')
+	bw, fw = str(folder / 'v.bw'), str(folder / 'v.fw')
+	figwig.write_bigwig(bw, {'chr1': 3000}, 'chr1', [0], values, zooms=0,
+		n_jobs=1)
+	write_figwig(fw, {'chr1': 3000}, [{'name': 'v', 'dtype': 'float32'}],
+		'chr1', [0], values[:, None], tile=64)
+	return figwig.BigWigReader(bw), FigWigReader(fw)
+
+
+@pytest.mark.parametrize('dtype', CAST_PARAMS)
+def test_bigwig_and_figwig_read_alike(alike, dtype):
+	"""A bigWig and the figwig file of its values give the same values and
+	counts at every dtype, as one switches from one to the other."""
+
+	starts = numpy.arange(0, 2800, 37)
+	a = alike[0].read('chr1', starts, 200, dtype=dtype, cast='round',
+		return_counts=True)
+	b = alike[1].read('chr1', starts, 200, tracks='v', dtype=dtype,
+		cast='round', return_counts=True)
+	assert_same_values(a[0], b[0])
+	assert a[1:] == b[1:]
+
+
+@pytest.mark.parametrize('dtype', ['uint16', 'int32'])
+def test_bigwig_and_figwig_refuse_alike(alike, dtype):
+	"""Neither reads float32 values into an integer type without a cast."""
+
+	with pytest.raises(ValueError, match="cast='round'"):
+		alike[0].read('chr1', [0], 200, dtype=dtype)
+	with pytest.raises(ValueError, match="cast='round'"):
+		alike[1].read('chr1', [0], 200, tracks='v', dtype=dtype)

@@ -73,6 +73,10 @@ indexing, which runs several times slower.
 import numba
 import numpy
 
+from ._cast import _cast_row
+from ._cast import _cast_value
+from ._numba_cache import _check_cache_loads
+
 
 _ZERO, _DENSE, _SPARSE, _MATRIX, _RUNS = 0, 1, 2, 3, 4
 _U8, _U16, _U32, _I8, _I16, _I32, _F32, _ONE, _F64 = 0, 1, 2, 3, 4, 5, 6, 7, 8
@@ -2497,6 +2501,36 @@ def _copy_dense(dst, data, at, code, n, accumulate):
 
 
 @numba.njit(nogil=True, cache=True)
+def _cast_dense(dst, data, at, code, n, conv, ends, tallies, slot):
+	"""dst[:n] = the n values of element type `code` at `at` of `data`, each
+	stored as `_cast_value` says, counted in row `slot` of `tallies`."""
+
+	if code == _U8:
+		_cast_row(dst, data[at:at + n], n, conv, ends, tallies, slot)
+	elif code == _U16:
+		_cast_row(dst, data[at:at + 2 * n].view(numpy.uint16), n, conv, ends,
+			tallies, slot)
+	elif code == _U32:
+		_cast_row(dst, data[at:at + 4 * n].view(numpy.uint32), n, conv, ends,
+			tallies, slot)
+	elif code == _I8:
+		_cast_row(dst, data[at:at + n].view(numpy.int8), n, conv, ends, tallies,
+			slot)
+	elif code == _I16:
+		_cast_row(dst, data[at:at + 2 * n].view(numpy.int16), n, conv, ends,
+			tallies, slot)
+	elif code == _I32:
+		_cast_row(dst, data[at:at + 4 * n].view(numpy.int32), n, conv, ends,
+			tallies, slot)
+	elif code == _F64:
+		_cast_row(dst, data[at:at + 8 * n].view(numpy.float64), n, conv, ends,
+			tallies, slot)
+	else:
+		_cast_row(dst, data[at:at + 4 * n].view(numpy.float32), n, conv, ends,
+			tallies, slot)
+
+
+@numba.njit(nogil=True, cache=True)
 def _bin_dense(dst, data, at, code, n, offset, bins, nan_mode):
 	"""dst[(offset + p) // bins] += the p-th of n values of element type
 	`code` at `at` of `data`: a dense chunk's bases, binned into a window's
@@ -2640,7 +2674,7 @@ def _add_run_binned(dst, value, lo, hi, bins, nan_mode, integral):
 def _window_entries(kind, data, at, counts, tracks, ptr, offsets, slots,
 	selected, values, ones, base, a, b, start, channels, accumulate, fill, row,
 	k_out, out_rows, out_channels, out_offsets, out_values, bins, nan_mode,
-	integral):
+	integral, conv, ends, tallies):
 	"""One window's bases of one sparse, runs or matrix chunk: set or added
 	into the window's `channels`, (channels, width) of the output, when
 	`channels` has a row, or listed as entries from k_out on when `fill`,
@@ -2653,11 +2687,15 @@ def _window_entries(kind, data, at, counts, tracks, ptr, offsets, slots,
 	the group's tracks with a slot, ascending. `values` is the typed view of
 	the chunk's values, `integral` true when they are integers. With `bins`
 	above 1, which comes with `accumulate`, `channels` is the window's binned
-	row and each base is added into its bin.
+	row and each base is added into its bin. A value that is set is stored
+	as `_cast_value` says under `conv` and `ends`, counted in `tallies`.
 	"""
 
 	listing = channels.shape[0] == 0
 	plain = accumulate and bins == 1 and nan_mode == 0
+	cast = conv[0] != 0
+	mode, low, high, capping = conv[0], conv[1], conv[2], conv[3] != 0
+	low_out, high_out = ends[0], ends[1]
 	if kind == _SPARSE or kind == _RUNS:
 		# Entry d of the values is the d-th varint; the varints of tracks
 		# not read, and those after the window, are counted by their last
@@ -2699,6 +2737,19 @@ def _window_entries(kind, data, at, counts, tracks, ptr, offsets, slots,
 						if accumulate:
 							for q in range(lo, hi):
 								dst[q] += current
+						elif cast and hi > lo:
+							where, column, w = _cast_value(numpy.float64(current), mode,
+								low, high, capping)
+							if where == 1:
+								dst[lo] = high_out
+							elif where == 2:
+								dst[lo] = low_out
+							else:
+								dst[lo] = w
+							for q in range(lo + 1, hi):
+								dst[q] = dst[lo]
+							if column >= 0:
+								tallies[slot, column] += hi - lo
 						else:
 							for q in range(lo, hi):
 								dst[q] = current
@@ -2711,6 +2762,19 @@ def _window_entries(kind, data, at, counts, tracks, ptr, offsets, slots,
 					if accumulate:
 						for q in range(lo, hi):
 							dst[q] += current
+					elif cast and hi > lo:
+						where, column, w = _cast_value(numpy.float64(current), mode, low,
+							high, capping)
+						if where == 1:
+							dst[lo] = high_out
+						elif where == 2:
+							dst[lo] = low_out
+						else:
+							dst[lo] = w
+						for q in range(lo + 1, hi):
+							dst[q] = dst[lo]
+						if column >= 0:
+							tallies[slot, column] += hi - lo
 					else:
 						for q in range(lo, hi):
 							dst[q] = current
@@ -2784,6 +2848,17 @@ def _window_entries(kind, data, at, counts, tracks, ptr, offsets, slots,
 								k += 1
 								edge += bins
 							channels[slot, k] += _pick(_value(values, d, ones), nan_mode)
+						elif cast:
+							where, column, w = _cast_value(numpy.float64(_value(values, d,
+								ones)), mode, low, high, capping)
+							if where == 1:
+								channels[slot, here - start] = high_out
+							elif where == 2:
+								channels[slot, here - start] = low_out
+							else:
+								channels[slot, here - start] = w
+							if column >= 0:
+								tallies[slot, column] += 1
 						else:
 							channels[slot, here - start] = _value(values, d, ones)
 					d += 1
@@ -2841,6 +2916,17 @@ def _window_entries(kind, data, at, counts, tracks, ptr, offsets, slots,
 					kb += 1
 					edge += bins
 				channels[slot, kb] += _pick(_value(values, i, ones), nan_mode)
+			elif cast:
+				where, column, w = _cast_value(numpy.float64(_value(values, i, ones)),
+					mode, low, high, capping)
+				if where == 1:
+					channels[slot, here - start] = high_out
+				elif where == 2:
+					channels[slot, here - start] = low_out
+				else:
+					channels[slot, here - start] = w
+				if column >= 0:
+					tallies[slot, column] += 1
 			else:
 				channels[slot, here - start] = _value(values, i, ones)
 
@@ -2867,11 +2953,14 @@ def _dense_entries(data, at, code, n, row, slot, a, start, fill, k_out,
 @numba.njit(nogil=True, cache=True)
 def _window_of_chunk(tile, data, position, kind, code, n_tracks, slots,
 	selected, base, start, a, b, channels, accumulate, fill, row, k_out,
-	out_rows, out_channels, out_offsets, out_values, bins, nan_mode):
+	out_rows, out_channels, out_offsets, out_values, bins, nan_mode, conv,
+	ends, tallies):
 	"""The bases of one window in one chunk, set or added into `channels`
 	or listed as entries, by the chunk's kind and element type, or, with
 	`bins` above 1, added per bin into `channels`, the window's binned
-	row. Returns the entries in the window, for a listing."""
+	row. A value set is stored as `_cast_value` says under `conv` and
+	`ends`, counted in `tallies`. Returns the entries in the window, for a
+	listing."""
 
 	w = _WIDTHS[code]
 	listing = channels.shape[0] == 0
@@ -2887,6 +2976,9 @@ def _window_of_chunk(tile, data, position, kind, code, n_tracks, slots,
 			elif bins > 1:
 				_bin_dense(channels[slot], data, at, code, b - a, a - start, bins,
 					nan_mode)
+			elif conv[0] != 0 and not accumulate:
+				_cast_dense(channels[slot, a - start:b - start], data, at, code,
+					b - a, conv, ends, tallies, slot)
 			else:
 				_copy_dense(channels[slot, a - start:b - start], data, at, code,
 					b - a, accumulate)
@@ -2912,53 +3004,53 @@ def _window_of_chunk(tile, data, position, kind, code, n_tracks, slots,
 		return _window_entries(kind, data, at, counts, tracks, ptr, offsets,
 			slots, selected, data[v0:v0 + total], bool(False), base, a, b, start,
 			channels, accumulate, fill, row, k_out, out_rows, out_channels,
-			out_offsets, out_values, bins, nan_mode, bool(True))
+			out_offsets, out_values, bins, nan_mode, bool(True), conv, ends, tallies)
 	elif code == _U16:
 		return _window_entries(kind, data, at, counts, tracks, ptr, offsets,
 			slots, selected, data[v0:v0 + 2 * total].view(numpy.uint16), bool(False),
 			base, a, b, start, channels, accumulate, fill, row, k_out, out_rows,
 			out_channels, out_offsets, out_values, bins, nan_mode,
-			bool(True))
+			bool(True), conv, ends, tallies)
 	elif code == _U32:
 		return _window_entries(kind, data, at, counts, tracks, ptr, offsets,
 			slots, selected, data[v0:v0 + 4 * total].view(numpy.uint32), bool(False),
 			base, a, b, start, channels, accumulate, fill, row, k_out, out_rows,
 			out_channels, out_offsets, out_values, bins, nan_mode,
-			bool(True))
+			bool(True), conv, ends, tallies)
 	elif code == _I8:
 		return _window_entries(kind, data, at, counts, tracks, ptr, offsets,
 			slots, selected, data[v0:v0 + total].view(numpy.int8), bool(False),
 			base, a, b, start, channels, accumulate, fill, row, k_out, out_rows,
 			out_channels, out_offsets, out_values, bins, nan_mode,
-			bool(True))
+			bool(True), conv, ends, tallies)
 	elif code == _I16:
 		return _window_entries(kind, data, at, counts, tracks, ptr, offsets,
 			slots, selected, data[v0:v0 + 2 * total].view(numpy.int16), bool(False),
 			base, a, b, start, channels, accumulate, fill, row, k_out, out_rows,
 			out_channels, out_offsets, out_values, bins, nan_mode,
-			bool(True))
+			bool(True), conv, ends, tallies)
 	elif code == _I32:
 		return _window_entries(kind, data, at, counts, tracks, ptr, offsets,
 			slots, selected, data[v0:v0 + 4 * total].view(numpy.int32), bool(False),
 			base, a, b, start, channels, accumulate, fill, row, k_out, out_rows,
 			out_channels, out_offsets, out_values, bins, nan_mode,
-			bool(True))
+			bool(True), conv, ends, tallies)
 	elif code == _F32:
 		return _window_entries(kind, data, at, counts, tracks, ptr, offsets,
 			slots, selected, data[v0:v0 + 4 * total].view(numpy.float32), bool(False),
 			base, a, b, start, channels, accumulate, fill, row, k_out, out_rows,
 			out_channels, out_offsets, out_values, bins, nan_mode,
-			bool(False))
+			bool(False), conv, ends, tallies)
 	elif code == _F64:
 		return _window_entries(kind, data, at, counts, tracks, ptr, offsets,
 			slots, selected, data[v0:v0 + 8 * total].view(numpy.float64), bool(False),
 			base, a, b, start, channels, accumulate, fill, row, k_out, out_rows,
 			out_channels, out_offsets, out_values, bins, nan_mode,
-			bool(False))
+			bool(False), conv, ends, tallies)
 	return _window_entries(kind, data, at, counts, tracks, ptr, offsets, slots,
 		selected, data[v0:v0], bool(True), base, a, b, start, channels,
 		accumulate, fill, row, k_out, out_rows, out_channels, out_offsets,
-		out_values, bins, nan_mode, bool(True))
+		out_values, bins, nan_mode, bool(True), conv, ends, tallies)
 
 
 @numba.njit(nogil=True, cache=True)
@@ -2985,7 +3077,7 @@ def _bin_into(dst, src, src0, s0, s1, bins, nan_mode):
 @numba.njit(nogil=True, cache=True)
 def _read_tiles(tile, data, positions, kinds, n_tracks, slots, pair_chunks,
 	pair_bases, pair_starts, pair_rows, out, accumulate, scratch, bins,
-	pair_stops, nan_mode, pair_tracks=None):
+	pair_stops, nan_mode, conv, ends, tallies, pair_tracks=None):
 	"""Copy the parts of windows that fall in a batch of chunks into `out`.
 
 	Pair q is a window and one tile it overlaps: the tile starts at base
@@ -3018,9 +3110,16 @@ def _read_tiles(tile, data, positions, kinds, n_tracks, slots, pair_chunks,
 
 	With `pair_tracks`, pair q reads track pair_tracks[q] of the chunk alone
 	into channel 0 of its row, as `sums(..., paired=True)` does.
+
+	A value set, without `accumulate`, is stored as `_cast_value` says
+	under `conv` and `ends`, counted in row c of `tallies` for channel c;
+	in a mode other than as it is, `scratch` is float64, decoded as it is
+	and stored from there.
 	"""
 
 	width = out.shape[2] * bins
+	plain = numpy.zeros(4, dtype=numpy.float64)
+	cast = conv[0] != 0 and not accumulate
 	empty = numpy.zeros(0, dtype=numpy.int64)
 	empty_values = numpy.zeros(0, dtype=numpy.float64)
 	selected = numpy.flatnonzero(slots >= 0)
@@ -3069,7 +3168,7 @@ def _read_tiles(tile, data, positions, kinds, n_tracks, slots, pair_chunks,
 			_window_of_chunk(tile, data, positions[chunk], kind, code, n_tracks,
 				slots, selected, base, base, base, base + tile, scratch, accumulate,
 				bool(False), int(0), int(0), empty, empty, empty, empty_values,
-				int(1), int(0))
+				int(1), int(0), plain, ends, tallies)
 			decoded = chunk
 
 		for r in range(q, q1):
@@ -3088,20 +3187,23 @@ def _read_tiles(tile, data, positions, kinds, n_tracks, slots, pair_chunks,
 				_window_of_chunk(tile, data, positions[chunk], kind, code, n_tracks,
 					alone, only, base, start, a, b, out[row], accumulate or bins > 1,
 					bool(False), row, int(0), empty, empty, empty, empty_values, bins,
-					nan_mode)
+					nan_mode, conv, ends, tallies)
 				alone[t] = -1
 				continue
 			if not via_scratch:
 				_window_of_chunk(tile, data, positions[chunk], kind, code, n_tracks,
 					slots, selected, base, start, a, b, out[row], accumulate or bins
 					> 1, bool(False), row, int(0), empty, empty, empty, empty_values, bins,
-					nan_mode)
+					nan_mode, conv, ends, tallies)
 				continue
 			for j in range(targets.shape[0]):
 				slot = targets[j]
 				if bins > 1:
 					_bin_into(out[row, slot], scratch[slot], a - base, a - start,
 						b - start, bins, nan_mode)
+				elif cast:
+					_cast_row(out[row, slot, a - start:b - start], scratch[slot,
+						a - base:b - base], b - a, conv, ends, tallies, slot)
 				else:
 					_copy_row(out[row, slot, a - start:b - start], scratch[slot,
 						a - base:b - base], b - a, accumulate)
@@ -3122,6 +3224,9 @@ def _read_groups(tile, data, positions, lengths, kinds, chunk_at, n_tracks_of,
 	first group a chunk of which fails its check, or -1."""
 
 	empty = numpy.zeros(0, dtype=numpy.int64)
+	plain = numpy.zeros(4, dtype=numpy.float64)
+	ends = numpy.zeros(2, dtype=out.dtype)
+	tallies = numpy.zeros((1, 3), dtype=numpy.int64)
 	for j in range(n_tracks_of.shape[0]):
 		c0, c1 = chunk_at[j], chunk_at[j + 1]
 		mine = slots[slots_at[j]:slots_at[j + 1]]
@@ -3130,7 +3235,7 @@ def _read_groups(tile, data, positions, lengths, kinds, chunk_at, n_tracks_of,
 			return j
 		_read_tiles(tile, data, positions[c0:c1], kinds[c0:c1], n_tracks_of[j],
 			mine, pair_chunks[j], pair_bases, pair_starts, pair_rows, out,
-			bool(True), scratch, bins, empty, int(0))
+			bool(True), scratch, bins, empty, int(0), plain, ends, tallies)
 	return -1
 
 
@@ -3149,6 +3254,9 @@ def _list_tiles(tile, data, positions, kinds, n_tracks, slots, pair_chunks,
 
 	k_out = int(0)
 	no_channels = numpy.zeros((0, 0), dtype=numpy.float64)
+	plain = numpy.zeros(4, dtype=numpy.float64)
+	ends = numpy.zeros(2, dtype=numpy.float64)
+	tallies = numpy.zeros((1, 3), dtype=numpy.int64)
 	selected = numpy.flatnonzero(slots >= 0)
 	for q in range(pair_chunks.shape[0]):
 		base = pair_bases[q]
@@ -3163,7 +3271,8 @@ def _list_tiles(tile, data, positions, kinds, n_tracks, slots, pair_chunks,
 		k_out = _window_of_chunk(tile, data, positions[chunk], _kind_of(kinds[
 			chunk]), _code_in(kinds[chunk]), n_tracks, slots, selected, base,
 			start, a, b, no_channels, bool(False), fill, row, k_out, out_rows,
-			out_channels, out_offsets, out_values, int(1), int(0))
+			out_channels, out_offsets, out_values, int(1), int(0), plain, ends,
+			tallies)
 
 	return k_out
 
@@ -3171,10 +3280,12 @@ def _list_tiles(tile, data, positions, kinds, n_tracks, slots, pair_chunks,
 @numba.njit(nogil=True, cache=True)
 def _block_window(view, values, ones, n, start, end, row, slot, dst,
 	accumulate, list_entries, fill, k_out, out_rows, out_channels, out_offsets,
-	out_values):
+	out_values, conv, ends, tallies):
 	"""One window's entries of one block, whose positions are `view` and
-	values the typed view `values`; see `_read_blocks`."""
+	values the typed view `values`; see `_read_blocks`. A value set is
+	stored as `_cast_value` says, counted in row 0 of `tallies`."""
 
+	mode, low, high, capping = conv[0], conv[1], conv[2], conv[3] != 0
 	lo, hi = 0, n
 	while lo < hi:
 		mid = (lo + hi) // 2
@@ -3196,6 +3307,17 @@ def _block_window(view, values, ones, n, start, end, row, slot, dst,
 			k_out += 1
 		elif accumulate:
 			dst[at - start] += v
+		elif mode != 0:
+			where, column, w = _cast_value(numpy.float64(v), mode, low, high,
+				capping)
+			if where == 1:
+				dst[at - start] = ends[1]
+			elif where == 2:
+				dst[at - start] = ends[0]
+			else:
+				dst[at - start] = w
+			if column >= 0:
+				tallies[0, column] += 1
 		else:
 			dst[at - start] = v
 	return k_out
@@ -3203,52 +3325,53 @@ def _block_window(view, values, ones, n, start, end, row, slot, dst,
 
 @numba.njit(nogil=True, cache=True)
 def _block_into(code, view, data, v0, n, start, end, row, slot, dst, adding,
-	list_entries, fill, k_out, out_rows, out_channels, out_offsets, out_values):
+	list_entries, fill, k_out, out_rows, out_channels, out_offsets, out_values,
+	conv, ends, tallies):
 	"""`_block_window` with the block's values as the typed view its element
 	code says."""
 
 	if code == _U8:
 		return _block_window(view, data[v0:v0 + n], bool(False), n, start, end, row,
 			slot, dst, adding, list_entries, fill, k_out, out_rows, out_channels,
-			out_offsets, out_values)
+			out_offsets, out_values, conv, ends, tallies)
 	elif code == _U16:
 		return _block_window(view, data[v0:v0 + 2 * n].view(numpy.uint16),
 			bool(False), n, start, end, row, slot, dst, adding, list_entries, fill,
-			k_out, out_rows, out_channels, out_offsets, out_values)
+			k_out, out_rows, out_channels, out_offsets, out_values, conv, ends, tallies)
 	elif code == _U32:
 		return _block_window(view, data[v0:v0 + 4 * n].view(numpy.uint32),
 			bool(False), n, start, end, row, slot, dst, adding, list_entries, fill,
-			k_out, out_rows, out_channels, out_offsets, out_values)
+			k_out, out_rows, out_channels, out_offsets, out_values, conv, ends, tallies)
 	elif code == _I8:
 		return _block_window(view, data[v0:v0 + n].view(numpy.int8), bool(False), n,
 			start, end, row, slot, dst, adding, list_entries, fill, k_out,
-			out_rows, out_channels, out_offsets, out_values)
+			out_rows, out_channels, out_offsets, out_values, conv, ends, tallies)
 	elif code == _I16:
 		return _block_window(view, data[v0:v0 + 2 * n].view(numpy.int16), bool(False),
 			n, start, end, row, slot, dst, adding, list_entries, fill, k_out,
-			out_rows, out_channels, out_offsets, out_values)
+			out_rows, out_channels, out_offsets, out_values, conv, ends, tallies)
 	elif code == _I32:
 		return _block_window(view, data[v0:v0 + 4 * n].view(numpy.int32), bool(False),
 			n, start, end, row, slot, dst, adding, list_entries, fill, k_out,
-			out_rows, out_channels, out_offsets, out_values)
+			out_rows, out_channels, out_offsets, out_values, conv, ends, tallies)
 	elif code == _F32:
 		return _block_window(view, data[v0:v0 + 4 * n].view(numpy.float32),
 			bool(False), n, start, end, row, slot, dst, adding, list_entries, fill,
-			k_out, out_rows, out_channels, out_offsets, out_values)
+			k_out, out_rows, out_channels, out_offsets, out_values, conv, ends, tallies)
 	elif code == _F64:
 		return _block_window(view, data[v0:v0 + 8 * n].view(numpy.float64),
 			bool(False), n, start, end, row, slot, dst, adding, list_entries, fill,
-			k_out, out_rows, out_channels, out_offsets, out_values)
+			k_out, out_rows, out_channels, out_offsets, out_values, conv, ends, tallies)
 	return _block_window(view, data[v0:v0], bool(True), n, start, end, row, slot,
 		dst, adding, list_entries, fill, k_out, out_rows, out_channels, out_offsets,
-		out_values)
+		out_values, conv, ends, tallies)
 
 
 @numba.njit(nogil=True, cache=True)
 def _read_blocks(data, positions, kinds, n_entries, pair_blocks, pair_slots,
 	pair_starts, pair_rows, width, out, accumulate, list_entries, fill,
 	out_rows, out_channels, out_offsets, out_values, scratch, bins, pair_stops,
-	nan_mode):
+	nan_mode, conv, ends, tallies):
 	"""Windows out of a batch of track-order blocks.
 
 	Pair q is a window and one block of one track that may hold its bases:
@@ -3262,10 +3385,13 @@ def _read_blocks(data, positions, kinds, n_entries, pair_blocks, pair_slots,
 	as entries, and written to the output arrays when `fill`. With `bins`
 	above 1 the window's bases are summed per bin of `bins` bases into
 	`out`, through `scratch`, a float64 row of `width`. `out` is zero on
-	entry in every mode. Returns the number of entries.
+	entry in every mode. Returns the number of entries. A value set, neither
+	added nor binned, is stored as `_cast_value` says under `conv` and
+	`ends`, counted in row c of `tallies` for channel c.
 	"""
 
 	k_out = int(0)
+	plain = numpy.zeros(4, dtype=numpy.float64)
 	for q in range(pair_blocks.shape[0]):
 		block = pair_blocks[q]
 		n = n_entries[block]
@@ -3279,17 +3405,17 @@ def _read_blocks(data, positions, kinds, n_entries, pair_blocks, pair_slots,
 		if list_entries:
 			k_out = _block_into(code, view, data, v0, n, start, end, row, slot,
 				out[0, 0], bool(False), bool(True), fill, k_out, out_rows, out_channels,
-				out_offsets, out_values)
+				out_offsets, out_values, plain, ends, tallies[:1])
 		elif bins > 1:
 			scratch[:] = 0
 			_block_into(code, view, data, v0, n, start, end, row, slot, scratch,
 				bool(True), bool(False), fill, k_out, out_rows, out_channels, out_offsets,
-				out_values)
+				out_values, plain, ends, tallies[:1])
 			_bin_into(out[row, slot], scratch, int(0), int(0), width, bins, nan_mode)
 		else:
 			_block_into(code, view, data, v0, n, start, end, row, slot, out[row,
 				slot], accumulate, bool(False), fill, k_out, out_rows, out_channels,
-				out_offsets, out_values)
+				out_offsets, out_values, conv, ends, tallies[slot:slot + 1])
 
 	return k_out
 
@@ -3600,3 +3726,6 @@ def _batch_cuts(bounds, live, cap, most, continues, binned):
 		a = b
 	return numpy.array(firsts, dtype=numpy.int64), numpy.array(totals,
 		dtype=numpy.int64), cut_inside
+
+
+_check_cache_loads(globals())

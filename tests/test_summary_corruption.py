@@ -79,11 +79,6 @@ def fix_catalog(data, index, g=0):
 
 
 ##
-# A byte changed, no checksum repaired
-##
-
-
-##
 # Rules refused with every checksum correct
 ##
 
@@ -139,11 +134,6 @@ def ids_inside_the_sums(data, index):
 	first = min(level.windows.values(), key=lambda w: w.sums_offset)
 	patch(data, window.at + 8, '<I', first.sums_offset + 4)
 	repair_page(data, level, window.at)
-
-
-# What each case above is refused for. Several are refused by the first rule
-# they break, which is why a few names read as another rule: the size of a stream
-# and the offset of the next are one check of where the record ends.
 
 
 def fragment_case(which, raw_of):
