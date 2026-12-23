@@ -45,9 +45,8 @@ figwig bam2bw fragments.tsv.gz -s hg38.chrom.sizes -n sample -p 8 -f -u   # samp
 
 - Names must end in `.bam`, `.sam`, `.tsv`, `.tsv.gz`, `.bed` or `.bed.gz`
   (rename `.txt.gz` to `.tsv.gz`). Several inputs are pooled into one track.
-- BED/tsv lines on chromosomes missing from `-s` are dropped with a warning
-  that gives their number and percentage; a BAM's reads there silently
-  unless `-v`.
+- Reads and BED/tsv lines on chromosomes missing from `-s` are dropped with
+  a warning on stderr that gives their number and percentage.
   A BAM whose header gives a chromosome another length than `-s`, or
   shares no chromosome with it, gets a warning on stderr first (another
   assembly's or naming's sizes); `bam2fw` refuses it.

@@ -1886,10 +1886,11 @@ def test_summary_index_is_written_for_cells_too(tmp_path, fragments, sizes,
 	assert used and regions == read_regions(plain, watched)[0]
 
 
-# The lines of a BED/tsv file on chromosomes the sizes do not name are left
-# out, as bam2bw 0.5.1 leaves them out, and every reader counts them so that
-# they are reported on stderr. bam2fw refuses a file with no line kept;
-# bam2bw, a drop-in for bam2bw 0.5.1, says so and goes on.
+# The lines of a BED/tsv file, and the mapped reads of a BAM or SAM file, on
+# chromosomes the sizes do not name are left out, as bam2bw 0.5.1 leaves them
+# out, and every reader counts them so that they are reported on stderr.
+# bam2fw refuses a file with nothing kept; bam2bw, a drop-in for bam2bw 0.5.1,
+# says so and goes on.
 
 # FRAGMENTS with Ensembl's names, and one line on a chromosome that both name
 # alike, as a 10x file and Ensembl's sizes share the GenBank contigs.
@@ -2044,4 +2045,118 @@ def test_files_without_lines_left_out_say_nothing(tmp_path, sizes, bam, capsys):
 	bam2fw(tmp_path / "tsv", [path], sizes, "-f", "-u")
 	bam2fw(tmp_path / "cells", [path], sizes, "-f", "--barcode-column", "4")
 	bam2bw(tmp_path / "bw", path, sizes, "-f", "-u")
+	kept = str(write_bam(tmp_path / "kept.bam", BAM_CHROM_SIZES, READS[:-1],
+		unmapped=UNMAPPED))
+	bam2fw(tmp_path / "bam", [kept], sizes)
+	bam2bw(tmp_path / "bw", kept, sizes)
 	assert "warning" not in capsys.readouterr().err
+
+
+# A header with the main chromosomes named the other way and a contig named as
+# the sizes name it, as a 10x BAM has against Ensembl's sizes, and one
+# read on that contig.
+OTHER_NAMES = [("1", 1000), ("2", 500), ("chr3", 200)]
+BAM_READS = [("1", 10 * i, 30, bool(i % 2)) for i in range(20)] + [("2", 10 *
+	i, 30, False) for i in range(5)]
+CONTIG_READ = ("chr3", 50, 30, False)
+
+
+@pytest.mark.parametrize("command", ["bam2bw", "bam2fw"])
+@pytest.mark.parametrize("route", ["one thread", "threads", "pysam", "sam",
+	"mate pairs", "coverage", "indexed"])
+def test_reads_left_out_of_a_bam(tmp_path, sizes, command, route, capsys,
+		monkeypatch):
+	"""Every reader of BAM and SAM files counts the mapped reads on
+	chromosomes the sizes do not name, and not the unmapped ones. With one
+	read kept the file is converted with a warning; with none, though the
+	header shares a chromosome, bam2fw refuses it and bam2bw warns."""
+
+	import pysam
+	import figwig._indexed
+
+	flags = {"one thread": ["-p", "1"], "threads": ["-p", "4"], "mate pairs":
+		["-mp"], "coverage": ["-c"], "indexed": ["-c"]}.get(route, [])
+	indexed = []
+	original = figwig._indexed._indexed_coverage
+	monkeypatch.setattr(figwig._indexed, "_indexed_coverage", lambda *args,
+		**kwargs: indexed.append(1) or original(*args, **kwargs))
+	if route == "pysam":
+		monkeypatch.setattr(figwig.bam2bw, "count_bam_reads", lambda *args: None)
+
+	for name, reads, share in (("one", BAM_READS + [CONTIG_READ], "25 of the 26 "
+			"mapped reads of {} (96.15%)"), ("none", BAM_READS, "25 of the 25 mapped "
+			"reads of {} (100%)")):
+		folder = tmp_path / name
+		folder.mkdir()
+		path = sorted_indexed(folder / "reads.bam", OTHER_NAMES, reads,
+			unmapped=[("1", 500, 20), ("chr3", 60, 20)])
+		if route != "indexed":
+			path = str(folder / "unsorted" / "reads.bam")
+		if route == "sam":
+			with pysam.AlignmentFile(path) as source, pysam.AlignmentFile(path[:-3] +
+					"sam", "w", template=source) as target:
+				for read in source:
+					target.write(read)
+			path = path[:-3] + "sam"
+		message = ("figwig {}: {}{} are on chromosomes not in {}, and were left "
+			"out: 1 (20), 2 (5). The sizes name these chromosomes differently ('1' "
+			"is 'chr1', '2' is 'chr2'): give sizes that name the chromosomes as the "
+			"file does.").format(command, "{}", share.format(path), sizes)
+		capsys.readouterr()
+		if command == "bam2bw":
+			assert os.path.exists(bam2bw(folder, path, sizes, "-u", *flags)[0])
+		elif name == "none":
+			with pytest.raises(SystemExit) as refused:
+				bam2fw(folder, [path], sizes, "-u", *flags)
+			assert str(refused.value) == message.format("")
+			assert not os.path.exists(folder / "out.fw")
+			assert len(indexed) == (route == "indexed")
+			continue
+		else:
+			out = bam2fw(folder, [path], sizes, "-u", *flags)
+			assert FigWigReader(out).stats["sum"].sum() == {"mate pairs": 0,
+				"coverage": 30, "indexed": 30}.get(route, 1)
+		assert capsys.readouterr().err == message.format("warning: ") + "\n"
+	assert bool(indexed) == (route == "indexed")
+
+
+@pytest.mark.parametrize("threads", ["1", "4"])
+def test_reads_left_out_across_batches(tmp_path, sizes, capsys, monkeypatch,
+		threads):
+	"""The counts add up over the batches of blocks a BAM is read in."""
+
+	monkeypatch.setattr(figwig.bam2bw, "_BGZF_BATCH", 1)
+	reads = [("1" if i % 3 else "chr3", i % 150, 40, False) for i in range(6000)]
+	path = str(write_bam(tmp_path / "long.bam", OTHER_NAMES, reads, seed=1))
+	assert os.path.getsize(path) > 1 << 16
+	bam2bw(tmp_path, path, sizes, "-p", threads)
+	assert ("4,000 of the 6,000 mapped reads of {} (66.67%)".format(path) in
+		capsys.readouterr().err)
+
+
+def test_reads_mapped_to_no_chromosome_are_left_out(tmp_path, sizes, capsys,
+		monkeypatch):
+	"""A read flagged as mapped with no reference is counted under SAM's name
+	for none, by the block reader and by the pysam loop."""
+
+	import pysam
+
+	path = str(tmp_path / "none.bam")
+	with pysam.AlignmentFile(path, "wb", header={"HD": {"VN": "1.6"}, "SQ": [
+			{"SN": "chr1", "LN": 1000}]}) as handle:
+		for tid in (0, -1, -1):
+			read = pysam.AlignedSegment()
+			read.query_name, read.query_sequence = "r", "A" * 10
+			read.reference_id, read.reference_start = tid, 5 if tid == 0 else -1
+			read.cigartuples = [(0, 10)]
+			read.flag = 0
+			handle.write(read)
+	errors = []
+	for loop in (False, True):
+		if loop:
+			monkeypatch.setattr(figwig.bam2bw, "count_bam_reads", lambda *args: None)
+		bam2bw(tmp_path, path, sizes)
+		errors.append(capsys.readouterr().err)
+	assert errors[0] == errors[1] == ("figwig bam2bw: warning: 2 of the 3 mapped "
+		"reads of {} (66.67%) are on chromosomes not in {}, and were left out: * "
+		"(2).\n".format(path, sizes))

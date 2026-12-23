@@ -485,20 +485,16 @@ def _cells_main(args, prog, cores, chrom_sizes):
 		raise _exit(prog, e)
 
 
-def _report_left_out(args, prog, chrom_sizes, lines):
-	"""Say, on stderr, how many lines of each BED/tsv file are on chromosomes
-	not in the sizes, given `lines` per file as read_files gives them, and
-	refuse a file when none of its lines is kept (see bam2bw._left_out), as
-	_check_bam_headers refuses a BAM that shares no chromosome with them."""
+def _refuse_left_out(args, chrom_sizes, lines):
+	"""Raise ValueError for the first file of which nothing is on a chromosome
+	of the sizes, given `lines` per file as bam2bw.read_files gives them."""
 
 	from .bam2bw import _left_out
 
 	for filename, file_lines in zip(args.filename, lines):
 		message, refuse = _left_out(filename, args.sizes, chrom_sizes, file_lines)
 		if refuse:
-			raise _exit(prog, ValueError(message))
-		if message is not None:
-			print("{}: warning: {}".format(prog, message), file=sys.stderr)
+			raise ValueError(message)
 
 
 def _check_bam_headers(filenames, chrom_sizes):
@@ -552,6 +548,7 @@ def main(argv=None, prog='figwig bam2fw'):
 	from .bam2bw import _REQUIRED
 	from .bam2bw import _tqdm
 	from .bam2bw import read_chrom_sizes
+	from .bam2bw import _warn_left_out
 	from .bam2bw import read_files
 
 	args = _parser(prog).parse_args(argv)
@@ -593,7 +590,9 @@ def main(argv=None, prog='figwig bam2fw'):
 	if args.coverage:
 		from ._indexed import _bam2fw_coverage
 		try:
-			if _bam2fw_coverage(args, chrom_sizes, cores, tracks, groups):
+			lines = _bam2fw_coverage(args, chrom_sizes, cores, tracks, groups)
+			if lines is not None:
+				_warn_left_out(args, prog, chrom_sizes, lines)
 				return
 		except (ValueError, TypeError, OSError) as e:
 			raise _exit(prog, e)
@@ -602,11 +601,12 @@ def main(argv=None, prog='figwig bam2fw'):
 	# scanners do for a bad fragments file: a message, not a traceback.
 	try:
 		reads, lines = read_files(args, chrom_sizes, cores)
+		_refuse_left_out(args, chrom_sizes, lines)
 	except (ValueError, TypeError, OSError) as e:
 		raise _exit(prog, e)
 	if args.verbose:
 		print("\n" * len(args.filename))
-	_report_left_out(args, prog, chrom_sizes, lines)
+	_warn_left_out(args, prog, chrom_sizes, lines)
 
 	files, discarded = _trim_counts(reads, chrom_sizes, args.unstranded,
 		args.coverage)

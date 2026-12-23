@@ -79,9 +79,10 @@ divides by each file's own depth. Counts are written as entries at level 1
 own group. Each BAM's header is checked against `-s` first: a chromosome
 both name must have one length and the BAM must share a chromosome with
 the sizes, or the file is refused as another assembly's or naming's
-(`figwig bam2bw` warns and goes on, as bam2bw does). A BED/tsv file's lines
-on chromosomes not in `-s` are left out with a warning on stderr that gives
-their number and percentage; a file with no line kept is refused. Read the
+(`figwig bam2bw` warns and goes on, as bam2bw does). Mapped reads and
+BED/tsv lines on chromosomes not in `-s` are left out with a warning on
+stderr that gives their number and percentage; a file with nothing kept is
+refused. Read the
 warning: exit status 0 does not mean most of the file was kept. Needs the
 `bam2bw` extra; Linux and macOS.
 
