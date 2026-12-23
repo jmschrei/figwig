@@ -49,7 +49,8 @@ def _add_keys(keys, i, ring, bits, far, n_far, lo, size, slot, shift, bias,
 
 	The keys are taken `step` at a time. Nothing still to come lies far below
 	the least position of the keys at hand, in a sorted file, so a slice that
-	ends `margin` bases below it is done: the loop stops before counting them
+	ends `margin` bases below it is done. A shorter step says nothing, since a
+	few keys may all lie far ahead, as one read's last block does: the loop stops before counting them
 	with that limit in `ready`, which is -1 otherwise.
 
 	Returns (i, n_far, lost, behind, high, ready): the next key, the keys in
@@ -75,7 +76,7 @@ def _add_keys(keys, i, ring, bits, far, n_far, lo, size, slot, shift, bias,
 			break
 
 		limit = min(least, size) - margin
-		if limit >= lo + slice_size:
+		if end - i == step and limit >= lo + slice_size:
 			return i, n_far, lost, False, high, limit
 
 		while i < end:
@@ -167,7 +168,7 @@ def _add_events(keys, i, ring, bits, far, n_far, lo, size, slot, shift, bias,
 			break
 
 		limit = min(least, size) - margin
-		if limit >= lo + slice_size:
+		if end - i == step and limit >= lo + slice_size:
 			return i, n_far, lost, False, high, limit
 
 		while i < end:
@@ -448,7 +449,8 @@ class _CoverageWindow(_Window):
 			range(3))
 
 	def _positions(self, keys):
-		return super()._positions(keys) >> 2
+		# An event outside the chromosome is counted at its nearer end.
+		return numpy.clip(super()._positions(keys) >> 2, 0, self.sizes[self.slot])
 
 	def _open(self):
 		return any(self.depth)
