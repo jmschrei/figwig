@@ -925,11 +925,11 @@ def _bam2bw_coverage(args, chrom_sizes, cores):
 def _bam2fw_coverage(args, chrom_sizes, cores, tracks, groups):
 	"""`figwig bam2fw -c` through this reader, file by file:
 	`_mapped_and_missing` once the file is written, None when the files are
-	not ones it takes or the record kernel sends one to pysam, with nothing
-	written then. Raises ValueError, before reading, for a file with no read
-	on a chromosome of the sizes."""
+	not ones it takes, the index of one has no read on a chromosome of the
+	sizes or the record kernel sends one to pysam, with nothing written
+	then."""
 
-	from .bam2fw import _refuse_left_out
+	from .bam2bw import _left_out
 	from .bam2fw import _write_coverage
 	from .bam2fw import _write_runs
 	from .figwig import FigWigWriter
@@ -942,7 +942,11 @@ def _bam2fw_coverage(args, chrom_sizes, cores, tracks, groups):
 	if files is None:
 		return None
 	lines = _mapped_and_missing(files, chrom_sizes)
-	_refuse_left_out(args, chrom_sizes, lines)
+	# The whole-file reader decides on a refusal, since an index may be of
+	# another BAM.
+	if any(_left_out(name, args.sizes, chrom_sizes, file_lines)[1] for name,
+			file_lines in zip(args.filename, lines)):
+		return None
 	per_file = len(groups) // len(files)
 
 	def writer_for(n_jobs=cores):

@@ -1887,8 +1887,8 @@ def test_summary_index_is_written_for_cells_too(tmp_path, fragments, sizes,
 	assert used and regions == read_regions(plain, watched)[0]
 
 
-# The lines of a BED/tsv file, and the mapped reads of a BAM or SAM file, on
-# chromosomes the sizes do not name are left out, as bam2bw 0.5.1 leaves them
+# The lines of a BED/tsv file, and the mapped reads of a BAM, SAM or CRAM file,
+# on chromosomes the sizes do not name are left out, as bam2bw 0.5.1 leaves them
 # out, and every reader counts them so that they are reported on stderr.
 # bam2fw refuses a file with nothing kept; bam2bw, a drop-in for bam2bw 0.5.1,
 # says so and goes on.
@@ -2087,7 +2087,7 @@ def as_cram(path):
 	"cram", "mate pairs", "coverage", "indexed"])
 def test_reads_left_out_of_a_bam(tmp_path, sizes, command, route, capsys,
 		monkeypatch):
-	"""Every reader of BAM and SAM files counts the mapped reads on
+	"""Every reader of BAM, SAM and CRAM files counts the mapped reads on
 	chromosomes the sizes do not name, and not the unmapped ones. With one
 	read kept the file is converted with a warning; with none, though the
 	header shares a chromosome, bam2fw refuses it and bam2bw warns."""
@@ -2141,6 +2141,21 @@ def test_reads_left_out_of_a_bam(tmp_path, sizes, command, route, capsys,
 				"coverage": 30, "indexed": 30}.get(route, 1)
 		assert capsys.readouterr().err == message.format("warning: ") + "\n"
 	assert bool(indexed) == (route == "indexed")
+
+
+def test_index_of_another_bam_does_not_refuse(tmp_path, sizes, capsys):
+	"""An index whose reads are all on chromosomes the sizes do not name is
+	not enough to refuse a file: its reads are counted from the file."""
+
+	import shutil
+
+	path = sorted_indexed(tmp_path / "reads.bam", OTHER_NAMES, [("chr3", 50, 30,
+		False)] * 3)
+	other = sorted_indexed(tmp_path / "other.bam", OTHER_NAMES, BAM_READS[:3])
+	shutil.copy(other + ".bai", path + ".bai")
+	out = bam2fw(tmp_path, [path], sizes, "-c", "-u")
+	assert FigWigReader(out).stats["sum"].tolist() == [90]
+	assert "warning" not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("threads", ["1", "4"])

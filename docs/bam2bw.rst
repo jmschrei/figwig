@@ -1,8 +1,8 @@
 figwig bam2bw
 =============
 
-``figwig bam2bw`` turns SAM/BAM/CRAM files of reads, or BED/tsv files of fragments,
-into bigWigs of per-base counts. It is `bam2bw
+``figwig bam2bw`` turns SAM/BAM/CRAM files of reads, or BED/tsv files of
+fragments, into bigWigs of per-base counts. It is `bam2bw
 <https://github.com/jmschrei/bam2bw>`_ 0.5.1 with the same arguments, the same
 output files and the same messages, except that ``-p`` is a number of cores,
 ``-c`` is new, and a BAM whose header disagrees with the sizes is reported
@@ -30,8 +30,8 @@ BAM whose header gives a chromosome another length than the sizes, or
 shares no chromosome with them, is reported on stderr first, since that
 is what another assembly's or another naming's sizes look like
 (``figwig bam2fw`` refuses it instead). The mapped reads of a BAM, SAM
-or CRAM file, or the lines of a BED/tsv file, on chromosomes the sizes do not list
-are left out and reported on stderr, with their number, their share of the
+or CRAM file, or the lines of a BED/tsv file, on chromosomes the sizes do
+not list are left out and reported on stderr, with their number, their share of the
 file and the chromosomes that have the most of them, and the report says
 when the sizes name those the other way (``1`` against ``chr1``, ``MT``
 against ``chrM``); ``figwig bam2fw`` refuses a file with nothing kept.
@@ -99,8 +99,7 @@ bigWig 10 times larger, 20.4 MB against 2.0 MB.
                             instead of counting each mate independently: buffer
                             reads by name, and once both mates of a pair are seen,
                             record one jointly-determined position (see --rna5 and
-                            --opposite_strand). BAM/SAM/CRAM input
-                            only.
+                            --opposite_strand). BAM/SAM/CRAM input only.
       --rna5 {read1,read2}  Which mate carries the 5' end of the RNA/fragment. The
                             other mate's own 5' end is used as the RNA's 3' end.
                             Only used with --mate_pairs.

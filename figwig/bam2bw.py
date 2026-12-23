@@ -2387,17 +2387,19 @@ def extract_reads(args, chrom_sizes, idx, threads=1):
 
 
 # The fields of a CRAM's records that are decoded, as the SAM_* bits of htslib:
-# the name, flag, chromosome, position and CIGAR. The sequence is the only one
-# that needs the reference genome, so a CRAM is read without it, and nothing
-# looks for it or downloads it. The threads that decode a CRAM beside the one
-# that runs the loop over its reads, which more do not speed up.
+# the name, flag, chromosome, position and CIGAR. None of them needs the
+# reference genome, as the sequence does, so nothing looks for it or downloads
+# it.
 _CRAM_FIELDS = b'required_fields=0x2f'
+
+# The most threads that decode a CRAM beside the one that runs the loop over
+# its reads, which more do not speed up.
 _CRAM_THREADS = 4
 
 def _extract_reads(args, chrom_sizes, idx, threads=1):
 	"""extract_reads' (pos_reads, neg_reads), and (total, missing): the lines
-	of a BED/tsv file, or the mapped reads of a BAM, SAM or CRAM file, and a dict
-	from each chromosome not in the sizes to the ones on it (see
+	of a BED/tsv file, or the mapped reads of a BAM, SAM or CRAM file, and a
+	dict from each chromosome not in the sizes to the ones on it (see
 	_left_out)."""
 
 	tqdm = _tqdm(args.verbose)
