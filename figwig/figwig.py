@@ -183,7 +183,7 @@ _MAX_CHROM_LENGTH = 2 ** 32 - 1
 # scratch a read task decodes a chunk into.
 _BATCH_BYTES = 1 << 25
 _BATCH_CHUNKS = 256
-_MIN_BATCH_CHUNKS = 16
+_MIN_BATCH_CHUNKS = 4
 _BATCHES_PER_THREAD = 8
 # Batches per thread a read of few large chunks is cut into, and the bytes
 # of dense tiles one task of a write call takes: enough tasks for every
@@ -196,6 +196,7 @@ _READ_BATCHES_PER_THREAD = 2
 _WRITE_TASK_BYTES = 1 << 22
 _ENTRIES_PER_BATCH = 1 << 20
 _CHUNKS_PER_THREAD = 64
+_THREAD_CHUNK_BYTES = 1 << 17
 # A position-order read takes no more threads than one per _THREAD_READ_BYTES
 # of its chunks and per _THREAD_OUT_BYTES of a dense output, but at least
 # _MIN_READ_THREADS where it asked for that many.
@@ -4514,12 +4515,20 @@ class FigWigReader:
 			raise ValueError("{} has been truncated since this reader opened it."
 				.format(self.path))
 
-	def _threads(self, n_jobs, n_chunks):
-		"""The threads a read of n_chunks chunks or blocks uses: one per
-		_CHUNKS_PER_THREAD of them, up to n_jobs, since a small read gains
-		nothing from threads and pays for waking them."""
+	def _chunk_bytes(self, groups, tiles):
+		"""The bytes before compression of the chunks of `tiles` in `groups`."""
 
-		return max(1, min(n_jobs, n_chunks // _CHUNKS_PER_THREAD))
+		return sum(int(self._group_index(g)[2][tiles].sum()) for g in groups)
+
+	def _threads(self, n_jobs, n_chunks, n_bytes=0):
+		"""The threads a read of n_chunks chunks or blocks uses, up to n_jobs:
+		one per _CHUNKS_PER_THREAD of them, or, for chunks large enough that
+		fewer are worth a thread, one per _THREAD_CHUNK_BYTES of their
+		`n_bytes` before compression. A small read gains nothing from threads
+		and pays for waking them."""
+
+		return max(1, min(n_jobs, n_chunks, max(n_chunks // _CHUNKS_PER_THREAD,
+			n_bytes // _THREAD_CHUNK_BYTES)))
 
 	def _pool_for(self, n_threads):
 		"""A thread pool of at least n_threads threads, kept between reads,
@@ -5981,12 +5990,17 @@ class FigWigReader:
 			groups_read = numpy.unique(self._group_of[read_ids]).tolist()
 			tiles = _window_tiles(self.tile, self._tile_offsets, tids, starts,
 				lengths, width, stops)
-			n_threads = asked = self._threads(n_jobs, len(tiles[2]) * len(
-				groups_read))
+			n_chunks = len(tiles[2]) * len(groups_read)
 			# Each group's index is read on first use, on threads whatever the
 			# read takes when the indexes are large: a few milliseconds each,
 			# which were most of a reader's first small read.
 			self._load_indexes(groups_read, n_jobs)
+			# The chunks' bytes are summed, a pass over the groups, only where
+			# the number of chunks alone does not call for every thread.
+			chunk_bytes = None
+			if n_chunks < n_jobs * _CHUNKS_PER_THREAD:
+				chunk_bytes = self._chunk_bytes(groups_read, tiles[2])
+			n_threads = asked = self._threads(n_jobs, n_chunks, chunk_bytes or 0)
 			read_bytes = None
 			if n_threads > _MIN_READ_THREADS and (bins is None or stops is not
 					None or n >= n_threads):
@@ -5994,8 +6008,8 @@ class FigWigReader:
 				# than its work keeps busy; more only add tasks to dispatch. A
 				# few windows summed per bin are a task per group each, which
 				# only a split over every thread cuts finer, so they keep them.
-				read_bytes = sum(int(self._group_index(g)[2][tiles[2]].sum()) for g
-					in groups_read) + 8 * len(tiles[2]) * len(groups_read)
+				read_bytes = (self._chunk_bytes(groups_read, tiles[2]) if
+					chunk_bytes is None else chunk_bytes) + 8 * n_chunks
 				out_bytes = n * n_channels * out_width * dtype.itemsize if mode == \
 					'dense' else 0
 				n_threads = min(n_threads, max(_MIN_READ_THREADS, read_bytes //
