@@ -17,7 +17,6 @@ import sys
 from ._tables import _exit
 from .figwig import _VERSION
 from .figwig import FigWigReader
-from .view_index import _index_bytes
 
 
 def _parser(prog):
@@ -62,15 +61,12 @@ def _describe(reader, count_bytes=False):
 				live += int(reader._runs[g]['bytes'].astype('int64').sum())
 		tables = int(reader._file_size) - int(reader._tables_at)
 		summary_index = reader._summary_index_bytes()
-		view_index = _index_bytes(reader)
 		lines.append("chunk bytes\t{}".format(live))
 		lines.append("table and index bytes\t{}".format(tables))
 		if summary_index:
 			lines.append("summary index bytes\t{}".format(summary_index))
-		if view_index:
-			lines.append("view index bytes\t{}".format(view_index))
 		lines.append("unused bytes\t{}".format(int(reader._file_size) - 128 - live
-			- tables - summary_index - view_index))
+			- tables - summary_index))
 		if size > reader._file_size:
 			lines.append("bytes past the end\t{}".format(size - int(
 				reader._file_size)))

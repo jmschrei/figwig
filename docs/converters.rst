@@ -375,7 +375,7 @@ bases are not counted), sum and every attribute. A control character in a
 name or attribute is escaped and a nested attribute is printed as JSON, so
 every value takes one line. ``-b`` also counts the
 bytes its chunks take, its tables and index take, those of its regional summary
-index and of its view index, the bytes nothing uses, which an append in place leaves behind (an
+index, the bytes nothing uses, which an append in place leaves behind (an
 index it could not use, stale or damaged, among them) and ``merge`` drops, and any bytes
 past the end the header names, which a killed append leaves and the next
 append writes over; it reads every group's index, a few milliseconds per
@@ -391,58 +391,62 @@ figwig view-index
     figwig bw2fw atac.bw -o atac.fw --groups 1 -p 8
     figwig view-index atac.fw -p 8                    # writes atac.fw.fwi
     figwig view-index *.fw -p 32                      # an index beside each file
-    figwig view-index atac.fw -o atac.view.fw -p 8    # or a copy that holds the index
 
 ``figwig view-index`` writes the view index of a figwig file in position order,
 for viewers such as genome browsers that draw one region at a time and read by
-ranges, over HTTP or from a disk. A request for the index's first 6 KB brings the
+ranges, over HTTP or from a disk. A request for the index's first 8 KB brings the
 chromosomes and where every page of the index lies, a second brings the pages of
-a region, with its sums over bins, and a third, for a view of single bases, its
-chunks from the figwig file. Without the index a viewer reads most of a group's
-index to find one chunk, and has no sums between a base and a tile.
+a region, with what the tracks hold in bins, and a third, for a view of single
+bases, its chunks from the figwig file. Without the index a viewer reads most of a
+group's index to find one chunk, and has nothing between a base and a tile.
 
-By default the index is a small file beside the figwig file, at its path with
-``.fwi`` after it. The figwig file is only read, so one that is already on a server
-stays as it is, and the ``.fwi`` file is put next to it. With ``-o`` the
-command writes a copy of the figwig file with the index inside it, for one file
-to keep. figwig reads the copy as it reads the input, with the same values, and
-does not use the index itself. The output may be the input's own path; any other
-existing file, a ``.fwi`` file among them, is refused unless ``-f`` is given.
+The index is a small file beside the figwig file, at its path with ``.fwi`` after
+it. The figwig file is only read: one that is already on a server stays as it is,
+with the ``.fwi`` file put next to it, and every reader reads it with or without
+one. figwig itself does not use the index.
+
+A bin holds the sum and the largest of each track's values, the smallest where a
+track has values below 0, and the number of bases with data where it has NaN, so
+that a viewer can draw a mean over the bases with data and still show a narrow
+peak. For a track with data at few bases, such as methylation or the use of splice
+sites, write the figwig file with ``figwig bw2fw --missing nan``: without it the
+bases no interval covers are 0, and count as data.
 
 The bins are 1,024, 16,384 and 262,144 bases, or four times as many in a file
 whose bases take few bytes: there, reading the bases of a megabase costs a viewer
-less than fine bins would add to every file. A sum is kept to within 1/256, which
+less than fine bins would add to every file. A value is kept to within 1/256, which
 is enough to draw. Each page holds every track of a group, so a file for a viewer
 is best written with ``--groups 1``, and groups of more than 64 tracks are refused,
-as is a file in track order. After an append, a ``.fwi`` file is stale, which a
-viewer sees from the header it holds, and an index inside the file is dropped;
-``merge`` and ``reorder`` do not write one. Run the command again after them.
+as is a file in track order. After an append the ``.fwi`` file is stale, which a
+viewer sees from the header it holds; run the command again with ``-f``.
 
-The time a viewer that starts with nothing takes to draw a region of three
-hg38 tracks at the default tile, in Chromium with a reader in JavaScript, on a link
+The time a viewer that starts with nothing takes to draw a region of four hg38
+tracks at the default tile, in Chromium with a reader in JavaScript, on a link
 slowed to 250 ms a request and 350 KB/s, at the median of 5 regions of chr1: an
-ATAC-seq fold change from ``bw2fw`` (ENCFF093IIW, 975 MB), and the ends (147 MB)
-and the coverage (182 MB) of 114 million ATAC-seq fragments from ``bam2fw``.
-"Without" is the same viewer with the group's index as far as it is needed, and
-the tile sums for views of 5 Mb and more.
+ATAC-seq fold change (ENCFF093IIW, 975 MB), the ends (147 MB) and the coverage
+(182 MB) of 114 million ATAC-seq fragments from ``bam2fw``, and the methylation of 28
+million CpGs with NaN between them (GSM5649520, 165 MB). Each has the time without
+the index, where the viewer reads the group's index as far as it is needed, and the
+tile sums for views of 5 Mb and more, and then with it.
 
-=============  ===========  ===========  ===========  ===========  ===========  ===========
-view           fold change  with index   read ends    with index   coverage     with index
-=============  ===========  ===========  ===========  ===========  ===========  ===========
-40 kb          3.0 s        0.9 s        2.7 s        0.8 s        2.8 s        0.8 s
-250 kb         3.4 s        1.3 s        2.7 s        0.9 s        2.8 s        0.9 s
-1 Mb           4.3 s        0.5 s        2.9 s        0.5 s        3.0 s        0.5 s
-5 Mb           3.5 s        0.6 s        2.7 s        0.6 s        3.3 s        0.6 s
-50 Mb          3.5 s        0.5 s        2.7 s        0.6 s        3.3 s        0.6 s
-=============  ===========  ===========  ===========  ===========  ===========  ===========
+=============  ================  ================  ================  ================
+view           fold change       read ends         coverage          methylation
+=============  ================  ================  ================  ================
+40 kb          3.0 s, 0.9 s      2.7 s, 0.8 s      2.8 s, 0.8 s      2.7 s, 0.8 s
+250 kb         3.4 s, 1.3 s      2.7 s, 0.9 s      2.8 s, 0.9 s      2.8 s, 0.9 s
+1 Mb           4.3 s, 0.6 s      2.9 s, 0.6 s      3.0 s, 0.6 s      2.9 s, 0.6 s
+5 Mb           3.5 s, 0.6 s      2.7 s, 0.6 s      3.3 s, 0.6 s      3.5 s, 0.6 s
+50 Mb          3.5 s, 0.6 s      2.7 s, 0.6 s      3.3 s, 0.6 s      3.5 s, 0.6 s
+=============  ================  ================  ================  ================
 
-The viewer read 580 to 1,150 KB for a view without the index and 13 to 190 KB with
-it, in 3 or 4 requests and in 2, or 3 for bases. Of a hundredth of the fragments,
-a view took 2.0 to 2.8 s without and 0.5 to 0.8 s with it. A pan took as long with
-the index as without up to 250 kb, and no request at 1 Mb of the three tracks. At 5
-and 50 Mb it took 0.3 s, where a viewer without the index has read the sums of the
-whole genome by then and needs no request. From the same machine, with nothing
-slowed, a view took 2 to 6 ms with the index and 7 to 26 ms without.
+The viewer read 580 to 1,150 KB for a view without the index and 17 to 200 KB with
+it, in 3 or 4 requests and in 2, or 3 for bases. On a link of 850 ms a request and
+920 KB/s the same views took 4.1 to 4.7 s without, and with it 2.6 to 2.8 s for bases
+and 1.7 s for bins. A pan took as long with the index as without up to 250 kb, and no
+request at 1 Mb of these four tracks. At 5 and 50 Mb it took one request, where a viewer without
+the index has read the sums of the whole genome by then and needs none. From the
+same machine, with nothing slowed, a view took 2 to 9 ms with the index and 6 to 26 ms
+without.
 
 Many files drawn at once share the link, half of them of all the fragments and half
 of a hundredth, ends and coverage in turn, with a single run each without the index:
@@ -451,47 +455,42 @@ of a hundredth, ends and coverage in turn, with a single run each without the in
 files          40 kb, without        40 kb, with           1 Mb, without         1 Mb, with
 =============  ====================  ====================  ====================  ====================
 8              12 s                  1.1 s                 12 s                  1.1 s
-40             56 s                  2.2 s                 58 s                  2.2 s
-100            139 s                 4.9 s                 145 s                 4.8 s
+40             56 s                  2.5 s                 58 s                  2.5 s
+100            139 s                 5.8 s                 145 s                 5.8 s
 =============  ====================  ====================  ====================  ====================
 
-Tracks that are drawn together are best in one group of one file: eight coverage
-tracks took 3 requests in place of 24, and 0.8 s in place of 1.0 s at 40 kb.
-
-The index is a small part of a deep track, and a larger one of a shallow track,
-whose own file is small. Writing it, on 1 and 8 threads, with the peak memory:
+The size of an index follows the genome more than the file, so it is a small part of
+a deep track and a larger one of a shallow track: about 1 to 2 MB in wide bins and 6
+to 10 MB in fine ones for a human track. Writing it, on 1 and 8 threads, with the
+peak memory:
 
 =============================  ==========  ================  ================  ================
 file                           size        index             1 thread          8 threads
 =============================  ==========  ================  ================  ================
-ATAC-seq fold change           975 MB      4.9 MB (0.5%)     4.1 s, 136 MB     1.0 s, 214 MB
-coverage, 114M fragments       182 MB      5.0 MB (2.7%)     1.7 s, 128 MB     0.7 s, 136 MB
-read ends, 114M fragments      147 MB      4.3 MB (2.9%)     1.7 s, 126 MB     0.7 s, 132 MB
-coverage, 11M fragments        39 MB       1.4 MB (3.7%)     0.7 s, 116 MB     0.5 s, 118 MB
-read ends, 11M fragments       32 MB       1.1 MB (3.4%)     0.7 s, 120 MB     0.5 s, 118 MB
-coverage, 1.1M fragments       9.2 MB      1.2 MB (12.6%)    0.6 s, 120 MB     0.5 s, 118 MB
-read ends, 1.1M fragments      7.2 MB      0.5 MB (7.4%)     0.6 s, 116 MB     0.5 s, 116 MB
-stranded RNA-seq read ends     1.4 MB      0.3 MB (19.7%)    0.6 s, 116 MB     0.5 s, 114 MB
+ATAC-seq fold change           975 MB      8.5 MB (0.9%)     4.3 s, 145 MB     0.9 s, 228 MB
+coverage, 114M fragments       182 MB      8.1 MB (4.5%)     1.9 s, 134 MB     0.7 s, 138 MB
+methylation, 28M CpGs          165 MB      9.6 MB (5.8%)     5.5 s, 152 MB     1.1 s, 258 MB
+read ends, 114M fragments      147 MB      5.9 MB (4.0%)     1.8 s, 134 MB     0.7 s, 136 MB
+8 coverage tracks, 1.4M each   82 MB       11.9 MB (14.6%)   2.0 s, 158 MB     1.1 s, 152 MB
+coverage, 11M fragments        38 MB       2.0 MB (5.2%)     0.8 s, 124 MB     0.5 s, 124 MB
+RNA-seq coverage               38 MB       0.9 MB (2.3%)     0.7 s, 118 MB     0.5 s, 126 MB
+read ends, 11M fragments       31 MB       1.4 MB (4.5%)     0.7 s, 122 MB     0.4 s, 124 MB
+coverage, 1.1M fragments       8.9 MB      1.4 MB (15.8%)    0.5 s, 120 MB     0.4 s, 120 MB
+read ends, 1.1M fragments      7.0 MB      0.8 MB (11.7%)    0.6 s, 120 MB     0.4 s, 118 MB
+csRNA-seq, values below 0      6.9 MB      0.9 MB (12.4%)    0.5 s, 120 MB     0.5 s, 118 MB
 =============================  ==========  ================  ================  ================
 
-About 0.4 s of each is starting the command, so many files are best given to one:
-40 files of 7 to 39 MB took 2.7 s and 223 MB on 8 cores, and 1.1 s and 665 MB on 32,
-where a command for each took 23 s. With 8 cores or more it reads several files at a
+The first run after an installation also compiles, on one core whatever ``-p`` is,
+3 to 4 s here. About 0.4 s of each time is starting the command, so many files are
+best given to one: 40 files of 7 to 38 MB took 2.7 s and 230 MB on 8 cores, and 1.1 s
+and 680 MB on 32. With 8 cores or more it reads several files at a
 time, on a process for every 4 cores. A file that cannot have an index is named at
 the end, and the others get theirs, unless a process is killed for want of memory,
 which stops those not yet written and names them.
 
-A viewer gets the most from the index when it asks for the page on either side of
-a region along with the region's own, a few KB more in the same request, so that a
-pan needs no page of its own; when it draws the sums while the chunks of a view
-of bases are on their way; and when it keeps the pages it has read, or lets the
-browser's cache keep them.
-
-The layout is "The view index" of :doc:`format`, and ``docs/figwig.ksy`` parses it
-in both places. ``tests/view_reference.py`` in the repository is a reader of it
-written from that page, in about 200 lines of Python that take a function making a
-range request.
+The layout is on :doc:`view_index`, with what a viewer can do to read it fast, and in
+``docs/figwig_view_index.ksy`` for `Kaitai Struct <https://kaitai.io>`_.
 
 .. code-block:: text
 
-    usage: figwig view-index [-h] [-o OUTPUT] [-p PARALLEL] [-f] [-v] figwig [figwig ...]
+    usage: figwig view-index [-h] [-p PARALLEL] [-f] [-v] figwig [figwig ...]

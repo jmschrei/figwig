@@ -1,29 +1,34 @@
 # test_view_index.py
 # Contact: Jacob Schreiber <jmschreiber91@gmail.com>
 
-"""`figwig view-index`: the index it writes beside a file or in a copy of it
-says what "The view index" of docs/format.rst says, read by ranges with
-view_reference.py, the copy reads as its input does, and what cannot have an
-index is refused."""
+"""`figwig view-index`: the index it writes beside a file says what
+docs/view_index.rst says, read by ranges with view_reference.py, the file is
+only read, and what cannot have an index is refused."""
 
+import hashlib
 import os
 import struct
 import zlib
 
 import numpy
 import pytest
+from kaitaistruct import BytesIO
+from kaitaistruct import KaitaiStream
 
 from figwig import FigWigReader
 from figwig import FigWigWriter
+from figwig import view_index
 from figwig.__main__ import main
 from figwig.view_index import MAX_GROUP_TRACKS
+from figwig.view_index import _LIKE
+from figwig.view_index import _bins
 from figwig.view_index import _codes
-from figwig.view_index import _sum_chunks
-from figwig.view_index import _sums
+from figwig.view_index import _keep_chunks
 
 from . import format_reference
-from .kaitai_figwig import Figwig
+from .kaitai_view_index import FigwigViewIndex
 from .view_reference import View
+from .view_reference import parse_page
 
 
 # A chromosome of two pages of level 1, one shorter than a page that ends
@@ -35,11 +40,12 @@ WIDTH = 1 << 16
 
 
 def write(path, tile=16384, level=6, **kwargs):
-	"""Three groups whose chunks interleave, with counts, floats, NaN and
-	stretches of zeros."""
+	"""Three groups whose chunks interleave, with counts, values below 0, NaN,
+	stretches of zeros and, in 'c', bins of values below 0 and of NaN alone."""
 
 	rng = numpy.random.default_rng(0)
-	tracks = [{'name': name, 'dtype': 'float32' if name in ('b', 'gaps') else
+	tracks = [{'name': name, 'dtype': 'float32' if name in ('b', 'gaps', 'c')
+		else
 		None} for name in NAMES]
 	with FigWigWriter(path, CHROMS, tracks, genome='toy', tile=tile,
 			groups=GROUPS, level=level, zooms=2, n_jobs=2, **kwargs) as writer:
@@ -55,6 +61,8 @@ def write(path, tile=16384, level=6, **kwargs):
 				values[0, 2, ::7] = 0.25
 				values[0, 2, 100:3000] = numpy.nan
 				values[0, 3, width // 3:width // 2] = 40000
+				values[0, 3, width // 2:width * 3 // 4] = -2.5
+				values[0, 3, width * 3 // 4:] = numpy.nan
 				for rows, group in (([0, 1, 2], GROUPS[0]), ([3], GROUPS[1])):
 					writer.write(chrom, [start], values[:, rows], tracks=group)
 	return path
@@ -75,80 +83,64 @@ class Ranges:
 
 @pytest.fixture(scope='module', params=[(16384, 6), (1024, 0), (65536, 6)],
 	ids=['tile16384', 'stored', 'tile65536'])
-def pair(request, tmp_path_factory):
-	"""(a file, the copy `figwig view-index` writes of it); the index that it
-	writes beside the file is there too."""
+def path(request, tmp_path_factory):
+	"""A file with its index beside it."""
 
-	root = tmp_path_factory.mktemp('view')
-	path = write(root / 'plain.fw', *request.param)
+	path = write(tmp_path_factory.mktemp('view') / 'plain.fw', *request.param)
 	assert len(FigWigReader(path)._groups) == 3
-	out = root / 'view.fw'
-	main(['view-index', str(path), '-o', str(out), '-p', '2'])
 	main(['view-index', str(path), '-p', '2'])
-	return path, out
+	return path
 
 
 def beside(path):
 	return path.with_name(path.name + '.fwi')
 
 
-def views(pair, group=0):
-	"""The view of a group through the index beside the file, and through the
-	one in the copy, each with the file its chunks are in."""
-
-	return ((View(Ranges(beside(pair[0])), Ranges(pair[0]), group), pair[0]),
-		(View(Ranges(pair[1]), group=group), pair[1]))
+def view_of(path, group=0):
+	return View(Ranges(beside(path)), Ranges(path), group)
 
 
-def assert_reads_alike(a, b):
-	a, b = FigWigReader(a, verify=True), FigWigReader(b, verify=True)
-	assert a.tracks == b.tracks and a.chrom_sizes == b.chrom_sizes
-	assert a.genome == b.genome and a.attributes == b.attributes
-	assert a.stats.tobytes() == b.stats.tobytes() and a.zooms == b.zooms
-	for level in range(len(a.zooms) + 1):
-		assert numpy.array_equal(a.tile_sums(level=level), b.tile_sums(level=level))
-	for chrom in CHROMS:
-		x, y = (r.read_entries(chroms=[chrom]) for r in (a, b))
-		assert numpy.array_equal(x.positions, y.positions)
-		assert numpy.array_equal(x.tracks, y.tracks)
-		assert numpy.array_equal(x.values, y.values, equal_nan=True)
+def test_the_figwig_file_is_only_read(tmp_path):
+	"""Its bytes and its time stay as they are, it reads the same with the
+	index beside it, gone or damaged, and commands that read or write figwig
+	files take no notice of the index."""
 
-
-def test_the_file_reads_as_its_input(pair):
-	assert_reads_alike(*pair)
-	assert FigWigReader(pair[0])._optional == 1
-	assert FigWigReader(pair[1])._optional == 5
-
-
-def test_the_specifications_reader_reads_the_file(pair):
-	plain, view = (format_reference.File(path) for path in pair)
-	for g, (a, b) in enumerate(zip(plain.groups, view.groups)):
-		assert len(a.runs) == len(b.runs)
-		for field in a.live:
-			assert a.live[field].tolist() == b.live[field].tolist()
-		for k in range(len(a.live['tile'])):
-			assert plain.chunk(g, k) == view.chunk(g, k)
+	path = write(tmp_path / 'plain.fw')
+	before = path.read_bytes(), path.stat().st_mtime_ns
+	expected = FigWigReader(path).read(['chr1'], [0], 90_000)
+	main(['view-index', str(path), '-p', '2'])
+	for damage in (None, b'damaged', b''):
+		if damage is not None:
+			beside(path).write_bytes(damage)
+		assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+		reader = FigWigReader(path, verify=True)
+		assert numpy.array_equal(reader.read(['chr1'], [0], 90_000), expected,
+			equal_nan=True)
+		format_reference.File(path)
+	main(['merge', str(path), '-o', str(tmp_path / 'merged.fw')])
+	assert numpy.array_equal(FigWigReader(tmp_path / 'merged.fw').read(['chr1'],
+		[0], 90_000), expected, equal_nan=True)
 
 
 @pytest.mark.parametrize('g', range(3))
-def test_pages_find_every_chunk(pair, g):
+def test_pages_find_every_chunk(path, g):
 	"""The pages name the live tiles of each chromosome, with what the
 	group's record says of each chunk and where it lies."""
 
-	for view, path in views(pair, g):
-		reader = FigWigReader(path)
-		kinds, sizes, _, offsets, _ = reader._group_index(g)
-		assert view.chroms == CHROMS
-		assert view.header == path.read_bytes()[:128]
-		first = 0
-		for chrom, length in CHROMS.items():
-			n = -(-length // reader.tile)
-			live = numpy.flatnonzero(kinds[first:first + n])
-			found = view.chunks(chrom, 0, length)
-			assert [chunk.tile for chunk in found] == live.tolist()
-			assert [chunk[1:] for chunk in found] == list(zip(*(field[first + live
-				].tolist() for field in (kinds, offsets, sizes))))
-			first += n
+	reader, view = FigWigReader(path), view_of(path, g)
+	kinds, sizes, _, offsets, _ = reader._group_index(g)
+	assert view.chroms == CHROMS
+	assert view.header == path.read_bytes()[:128]
+	assert (view.tile, view.codec) == (reader.tile, reader._codec)
+	first = 0
+	for chrom, length in CHROMS.items():
+		n = -(-length // reader.tile)
+		live = numpy.flatnonzero(kinds[first:first + n])
+		found = view.chunks(chrom, 0, length)
+		assert [chunk.tile for chunk in found] == live.tolist()
+		assert [chunk[1:] for chunk in found] == list(zip(*(field[first + live
+			].tolist() for field in (kinds, offsets, sizes))))
+		first += n
 
 
 def test_a_page_whose_chunks_lie_apart_has_a_run_for_each(tmp_path):
@@ -161,7 +153,7 @@ def test_a_page_whose_chunks_lie_apart_has_a_run_for_each(tmp_path):
 				writer.write('chr1', [k * 16384], numpy.random.default_rng(k).poisson(
 					2, (1, 1, 16384)), tracks=[track])
 	main(['view-index', str(path)])
-	view = View(Ranges(beside(path)), Ranges(path))
+	view = view_of(path)
 	page = view.pages('chr1', 0, 1)[0]
 	assert page.run_firsts.tolist() == list(range(6))
 	assert numpy.array_equal(view.bases('chr1', 9000, 90_000), FigWigReader(path
@@ -169,23 +161,67 @@ def test_a_page_whose_chunks_lie_apart_has_a_run_for_each(tmp_path):
 
 
 @pytest.mark.parametrize('level', range(3))
-def test_sums_are_the_sums_of_the_bases(pair, level):
-	"""Every bin of every level holds the sum of its bases that are not NaN,
-	a chromosome's last bin those it has, to the 8 bits a sum keeps."""
+def test_bins_hold_what_their_bases_do(path, level):
+	"""Every bin of every level against its bases: the sum, largest and
+	smallest of those that are not NaN, to the 8 bits a value keeps, and their
+	number, a chromosome's last bin with the bases it has."""
 
-	reader = FigWigReader(pair[0])
+	reader = FigWigReader(path)
+	seen = set()
 	for g, group in enumerate(GROUPS):
-		for view, _ in views(pair, g):
-			size = view.bin_size(level)
-			assert size in [bins * 16 ** level for bins in (1024, 4096)]
-			for chrom, length in CHROMS.items():
-				first, sums = view.sums(chrom, 0, length, level)
-				starts = numpy.arange(0, length, size)
-				expected = reader.sums([chrom] * len(starts), starts, numpy.minimum(
-					starts + size, length), tracks=group, nan='skip', dtype='float64')
-				assert first == 0 and sums.shape == (len(group), len(starts))
-				numpy.testing.assert_allclose(sums, expected.T, rtol=2 ** -8,
-					atol=1e-9)
+		view = view_of(path, g)
+		size = view.bin_size(level)
+		assert size in [bins * 16 ** level for bins in (1024, 4096)]
+		for chrom, length in CHROMS.items():
+			bases = reader.read([chrom], [0], length, tracks=group,
+				dtype='float64')[0]
+			n = -(-length // size)
+			padded = numpy.full((len(group), n * size), numpy.nan)
+			padded[:, :length] = bases
+			padded = padded.reshape(len(group), n, size)
+			counts = (padded == padded).sum(axis=2)
+			first, bins = view.bins(chrom, 0, length, level)
+			assert first == 0 and bins.sums.shape == counts.shape
+			assert numpy.array_equal(bins.counts, counts)
+			near = dict(rtol=2 ** -8, atol=1e-9)
+			numpy.testing.assert_allclose(bins.sums, numpy.nansum(padded, axis=2),
+				**near)
+			empty = counts == 0
+			largest = numpy.where(empty, 0, numpy.where(padded == padded, padded,
+				-numpy.inf).max(axis=2))
+			smallest = numpy.where(empty, 0, numpy.where(padded == padded, padded,
+				numpy.inf).min(axis=2))
+			numpy.testing.assert_allclose(bins.maxima, largest, **near)
+			# A page without minima says only that nothing is below 0.
+			numpy.testing.assert_allclose(numpy.minimum(bins.minima, 0),
+				numpy.minimum(smallest, 0), **near)
+			seen |= {name for name, any_of in (('empty', empty), ('below',
+				largest < 0), ('partial', ~empty & (counts < size))) if any_of.any()}
+			for page in view.pages(chrom, 0, length, level).values():
+				if page is not None and page.minima is not None:
+					seen.add('minima')
+	assert {'partial', 'minima'} <= seen
+	if level == 0:
+		assert {'empty', 'below'} <= seen
+
+
+def test_a_page_holds_minima_and_counts_only_where_they_say_something(tmp_path):
+	"""The first page has neither, the second values below 0, the third NaN."""
+
+	path = tmp_path / 'fields.fw'
+	with FigWigWriter(path, {'chr1': 3 << 20}, [{'name': 'a', 'dtype':
+			'float32'}]) as writer:
+		for k, value in enumerate((3, -3, numpy.nan)):
+			row = numpy.random.default_rng(k).normal(9, 1, (1, 1, 1 << 20))
+			row[0, 0, 5000] = value
+			writer.write('chr1', [k << 20], row)
+	main(['view-index', str(path)])
+	view = view_of(path)
+	pages = view.pages('chr1', 0, 3 << 20)
+	assert [(page.minima is not None, page.counts is not None) for page in
+		pages.values()] == [(False, False), (True, False), (False, True)]
+	assert pages[1].minima[0, 4] == -3 and pages[1].minima[0, 5] > 0
+	assert pages[2].counts[0, 3:6].tolist() == [1024, 1023, 1024]
 
 
 def test_codes_round_to_the_nearest():
@@ -214,198 +250,160 @@ def test_bins_are_wider_where_the_bases_take_few_bytes(tmp_path):
 		with FigWigWriter(path, {'chr1': 1 << 20}, ['a'], tile=tile) as writer:
 			writer.write('chr1', [0], values)
 		main(['view-index', str(path), '-f'])
-		return View(Ranges(beside(path)), Ranges(path)).bin
+		return view_of(path).bin
 
 	assert [bin_of(1), bin_of(0.0001), bin_of(0.0001, 64), bin_of(0.0001, 32),
 		bin_of(0.0001, 16)] == [1024, 4096, 4096, 2048, 1024]
 
 
-def test_a_viewer_reads_a_region_in_three_requests(pair):
-	"""The first 6 KB open the file, one request brings a region's pages and
+def test_a_viewer_reads_a_region_in_three_requests(path):
+	"""The first 8 KB open the file, one request brings a region's pages and
 	one its chunks, at any place: over a page's edge, a chromosome's end and
 	a stretch without values, which needs none."""
 
-	reader = FigWigReader(pair[0])
+	reader = FigWigReader(path)
 	for chrom, start, end, n_requests in (('chr1', 1000, 41_000, 3),
 			('chr1', (1 << 20) - 20_000, (1 << 20) + 20_000, 3),
 			('chr1', 9_000_000, 9_040_000, 1), ('chr2', 0, 70_000, 3),
 			('bare', 0, 40_000, 1), ('tiny', 0, 700, 3)):
 		expected = reader.read([chrom], [start], end - start, tracks=GROUPS[0])[0]
-		index, file, whole = Ranges(beside(pair[0])), Ranges(pair[0]), Ranges(
-			pair[1])
-		for view, requests in ((View(index, file), (index.requests,
-				file.requests)), (View(whole), (whole.requests,))):
-			assert requests[0] == [(0, 6144)]
-			assert numpy.array_equal(view.bases(chrom, start, end).astype('f4'),
-				expected.astype('f4'), equal_nan=True)
-			# A page that lies on past the region has chunks and none to read.
-			assert sum(map(len, requests)) in (n_requests, 2 if n_requests == 1 else
-				n_requests), (chrom, start)
+		index, file = Ranges(beside(path)), Ranges(path)
+		view = View(index, file)
+		assert index.requests == [(0, 8192)]
+		assert numpy.array_equal(view.bases(chrom, start, end).astype('f4'),
+			expected.astype('f4'), equal_nan=True)
+		# A page that lies on past the region has chunks and none to read.
+		assert len(index.requests) + len(file.requests) in (n_requests, 2 if
+			n_requests == 1 else n_requests), (chrom, start)
 
 
-def test_kaitai_parses_the_view_index(pair):
-	"""The same types parse the index of a copy, found from its header, and a
-	.fwi file, which is one from its first byte."""
+def test_kaitai_parses_the_view_index(path):
+	"""docs/figwig_view_index.ksy, through its compiled parser, against the
+	reference reader."""
 
-	parsed = Figwig.from_bytes(pair[1].read_bytes())
-	assert parsed.header.has_view_index
-	assert Figwig.from_bytes(pair[0].read_bytes()).view_index is None
-	alone = beside(pair[0]).read_bytes()
-	for index, data, chunks_offset in ((parsed.view_index, pair[1].read_bytes()[
-			128:128 + parsed.len_view_index], 128 + parsed.len_view_index), (
-			Figwig.ViewIndex.from_bytes(alone), alone, 128)):
-		assert index.len_index == len(data)
-		assert (index.version, index.len_fixed, index.chunks_offset) == (1, 64,
-			chunks_offset)
-		assert (index.n_levels, index.page_bins, index.factor) == (3, 1024, 16)
-		assert [(c.name, c.length) for c in index.chroms.entries] == list(CHROMS.items())
-		raw = data[:index.len_head]
-		assert zlib.crc32(raw[:12] + bytes(4) + raw[16:]) == index.crc
-		assert len(index.groups) == 3
-		for g, group in enumerate(index.groups):
-			view = views(pair, g)[chunks_offset != 128][0]
-			assert index.bin == view.bin
-			for field in view.group._fields:
-				assert getattr(group, field) == getattr(view.group, field), field
-			assert [length.value for length in
-				group.directory.lengths.values] == numpy.diff(view.starts).tolist()
-			pages = [page for level in (2, 1, 0) for chrom, length in CHROMS.items(
-				) for page in view.pages(chrom, 0, length, level).values()]
-			assert len(group.pages) == len(pages)
-			at = group.pages_offset
-			for length, page, other in zip(numpy.diff(view.starts).tolist(),
-					pages, group.pages):
-				if length > 0:
-					assert other.crc == zlib.crc32(data[at:at + length - 4])
-					body = other.body
-					for field in ('run_offsets', 'run_firsts', 'kinds'):
-						assert list(getattr(body, field)) == getattr(page, field).tolist()
-					assert [size.value for size in body.sizes.values] == page.sizes.tolist()
-					assert body.n_bins == page.sums.shape[1]
-					assert [struct.unpack('<f', struct.pack('<I', code << 16))[0] for
-						code in body.sums] == page.sums.ravel().tolist()
-				else:
-					assert page is None and not hasattr(other, 'body')
-				at += length
-
-
-def test_the_bytes_do_not_depend_on_threads(pair, tmp_path):
-	main(['view-index', str(pair[0]), '-o', str(tmp_path / 'one.fw')])
-	assert (tmp_path / 'one.fw').read_bytes() == pair[1].read_bytes()
-
-
-def test_the_index_beside_a_file_is_the_one_in_its_copy(pair):
-	"""Past the head they are the same bytes, and the file is only read."""
-
-	alone, copy = beside(pair[0]).read_bytes(), pair[1].read_bytes()
-	len_head = struct.unpack_from('<I', alone, 16)[0]
-	assert alone[len_head:] == copy[128 + len_head:128 + len(alone)]
-	plain = pair[0].read_bytes()
-	assert plain[128:struct.unpack_from('<Q', plain, 32)[0]] in copy
-	assert FigWigReader(pair[0])._optional == 1
+	data = beside(path).read_bytes()
+	index = FigwigViewIndex.from_bytes(data)
+	reader = FigWigReader(path)
+	assert (index.version, index.len_fixed, index.len_index) == (1, 64, len(data))
+	assert (index.n_levels, index.page_bins, index.factor) == (3, 1024, 16)
+	assert (index.tile, index.codec) == (reader.tile, reader._codec)
+	assert index.header == path.read_bytes()[:128]
+	assert [(c.name, c.length) for c in index.chroms.entries] == list(CHROMS.items())
+	raw = data[:index.len_head]
+	assert zlib.crc32(raw[:12] + bytes(4) + raw[16:]) == index.crc
+	assert len(index.groups) == index.n_groups == 3
+	present = set()
+	for g, group in enumerate(index.groups):
+		view = view_of(path, g)
+		assert index.bin == view.bin
+		for field in view.group._fields:
+			assert getattr(group, field) == getattr(view.group, field), field
+		lengths = numpy.diff(view.starts).tolist()
+		assert [length.value for length in group.directory.lengths.values] == lengths
+		pages = [page for level in (2, 1, 0) for chrom, length in CHROMS.items()
+			for page in view.pages(chrom, 0, length, level).values()]
+		assert len(group.pages) == len(pages)
+		at = group.pages_offset
+		for length, page, other in zip(lengths, pages, group.pages):
+			if length == 0:
+				assert page is None and not hasattr(other, 'body')
+				continue
+			assert other.crc == zlib.crc32(data[at:at + length - 4])
+			body = other.body
+			present.add(body.fields)
+			for field in ('run_offsets', 'run_firsts', 'kinds'):
+				assert list(getattr(body, field)) == getattr(page, field).tolist()
+			assert [size.value for size in body.sizes.values] == page.sizes.tolist()
+			assert body.n_bins == page.sums.shape[1]
+			assert body.has_minima == (page.minima is not None)
+			assert body.has_counts == (page.counts is not None)
+			for field in ('sums', 'maxima') + ('minima',) * body.has_minima:
+				assert [struct.unpack('<f', struct.pack('<I', code << 16))[0] for code
+					in getattr(body, field)] == getattr(page, field).ravel().tolist()
+			if body.has_counts:
+				assert [n.value for n in body.counts.values] == page.counts.ravel(
+					).tolist()
+			at += length
+	assert 3 in present
 
 
-def test_writing_again_in_place_gives_the_same_bytes(pair, tmp_path):
-	"""A file's own view index is left out of its copy, and the output may be
-	the input."""
+def test_a_reader_passes_over_fields_it_does_not_know():
+	"""A later writer adds a field under a new bit, after the others."""
 
-	path = tmp_path / 'again.fw'
-	path.write_bytes(pair[1].read_bytes())
-	main(['view-index', str(path), '-o', str(path)])
-	assert path.read_bytes() == pair[1].read_bytes()
+	def page(fields, tail):
+		body = struct.pack('<IIIIII', 1, 2, 0, 0, fields, 0) + numpy.array([
+			0x3f80, 0, 0x3f80, 0], '<u2').tobytes() + bytes(1) + tail
+		stream = zlib.compress(body)
+		return stream + struct.pack('<I', zlib.crc32(stream))
+
+	for parsed in (parse_page(page(4, b'later'), 1), parse_page(page(0, b''), 1)):
+		assert parsed.sums.tolist() == parsed.maxima.tolist() == [[1, 0]]
+		assert parsed.minima is None and parsed.counts is None
+	body = FigwigViewIndex.Page(len(page(4, b'later')), 1, KaitaiStream(BytesIO(
+		page(4, b'later')))).body
+	assert body.maxima == [0x3f80, 0] and not body.has_counts
+	with pytest.raises(format_reference.FormatError, match='longer'):
+		parse_page(page(0, b'later'), 1)
 
 
-def test_info_counts_the_view_index(pair, capsys):
-	main(['info', '-b', str(pair[1])])
-	fields = dict(line.split('\t')[:2] for line in capsys.readouterr(
-		).out.split('\n') if '\t' in line)
-	assert int(fields['view index bytes']) > 0
-	assert fields['unused bytes'] == '0'
-	main(['info', '-b', str(pair[0])])
-	assert 'view index' not in capsys.readouterr().out
+def test_the_bytes_do_not_depend_on_threads(path):
+	digests = set()
+	for cores in ('1', '2', '7'):
+		main(['view-index', str(path), '-f', '-p', cores])
+		digests.add(hashlib.sha256(beside(path).read_bytes()).digest())
+	assert len(digests) == 1
 
 
-def test_an_append_leaves_the_index_as_unused_bytes(pair, tmp_path, capsys):
-	path = tmp_path / 'grown.fw'
-	path.write_bytes(pair[1].read_bytes())
+def test_an_append_makes_the_index_stale(tmp_path):
+	"""The header it holds is no longer the file's, and the command writes a
+	new one."""
+
+	path = write(tmp_path / 'grown.fw')
+	main(['view-index', str(path)])
+	assert view_of(path).header == path.read_bytes()[:128]
 	with FigWigWriter(path, None, ['late'], append=True) as writer:
 		writer.write('tiny', [0], numpy.ones((1, 1, 700)))
-	reader = FigWigReader(path, verify=True)
-	assert reader._optional == 1 and len(reader.tracks) == 6
-	with pytest.raises(format_reference.FormatError, match='announces none'):
-		View(Ranges(path))
-	main(['info', '-b', str(path)])
-	assert 'view index' not in capsys.readouterr().out
-	main(['view-index', str(path)])
-	alone = View(Ranges(beside(path)), Ranges(path))
-	assert numpy.array_equal(alone.bases('chr1', 0, 70_000), View(Ranges(pair[1])
-		).bases('chr1', 0, 70_000), equal_nan=True)
-	size = path.stat().st_size
-	main(['view-index', str(path), '-o', str(path)])
-	# The index left behind by the append is not copied.
-	left = pair[1].stat().st_size - pair[0].stat().st_size
-	assert path.stat().st_size == size - left + beside(path).stat().st_size
-	assert View(Ranges(path), group=3).sums('tiny', 0, 700)[1].tolist() == [[700]]
-	assert numpy.array_equal(FigWigReader(path).stats, reader.stats)
+	assert view_of(path).header != path.read_bytes()[:128]
+	main(['view-index', str(path), '-f'])
+	assert view_of(path).header == path.read_bytes()[:128]
+	bins = view_of(path, 3).bins('tiny', 0, 700)[1]
+	assert [field.tolist() for field in bins] == [[[700]], [[1]], [[0]], [[700]]]
 
 
-def test_a_summary_index_is_left_out(tmp_path, summary_signal):
-	"""The offsets of a regional summary index are of the file it was written
-	in, so the copy announces none, and its summaries are read whole."""
+def test_a_damaged_index_is_refused(path):
+	"""A changed byte of the head, a directory or a page fails its checksum."""
 
-	path, out = summary_signal['positions'][1], tmp_path / 'view.fw'
-	assert FigWigReader(path)._optional == 3
-	main(['view-index', str(path), '-o', str(out)])
-	a, b = FigWigReader(path), FigWigReader(out)
-	assert b._optional == 5
-	assert numpy.array_equal(a.tile_sums(), b.tile_sums())
-
-
-def test_a_damaged_index_is_refused_and_not_counted(pair, tmp_path, capsys):
-	"""A changed byte of the head, a directory or a page fails its checksum,
-	and figwig reads the file all the same."""
-
-	data = pair[1].read_bytes()
-	view = View(Ranges(pair[1]))
-	path = tmp_path / 'damaged.fw'
-	for at, message in ((128 + 70, 'head'), (128 + view.group.directory_offset + 5,
-			'directory'), (128 + int(view.starts[view.first_page[0, 'chr1']]) + 5,
-			'page')):
-		damaged = bytearray(data)
-		damaged[at] ^= 255
-		path.write_bytes(damaged)
+	data, view = beside(path).read_bytes(), view_of(path)
+	for at, message in ((70, 'head'), (view.group.directory_offset + 5,
+			'directory'), (int(view.starts[view.first_page[0, 'chr1']]) + 5, 'page')):
+		damaged = Ranges(beside(path))
+		damaged.data = data[:at] + bytes([data[at] ^ 255]) + data[at + 1:]
 		with pytest.raises(format_reference.FormatError, match=message):
-			View(Ranges(path)).pages('chr1', 0, 1000)
-		assert_reads_alike(pair[0], path)
-	damaged = bytearray(data)
-	damaged[128 + 70] ^= 255
-	path.write_bytes(damaged)
-	main(['info', '-b', str(path)])
-	assert 'view index' not in capsys.readouterr().out
+			View(damaged, Ranges(path)).pages('chr1', 0, 1000)
 
 
 def test_a_head_past_the_first_request_is_fetched(tmp_path):
-	"""A genome of thousands of sequences has a head of more than 6 KB."""
+	"""A genome of thousands of sequences has a head of more than 8 KB."""
 
 	chroms = {'contig_{:05d}'.format(i): 2000 + i * 7919 % 9973 for i in
 		range(3000)}
 	path = tmp_path / 'contigs.fw'
 	with FigWigWriter(path, chroms, ['a'], tile=1024) as writer:
 		writer.write('contig_01200', [10], numpy.full((1, 1, 50), 3))
-	main(['view-index', str(path), '-o', str(path)])
-	ranges = Ranges(path)
-	view = View(ranges)
+	main(['view-index', str(path)])
+	ranges = Ranges(beside(path))
+	view = View(ranges, Ranges(path))
 	assert view.chroms == chroms and len(ranges.requests) > 1
-	assert view.sums('contig_01200', 0, 100)[1].tolist()[0][0] == 150
-	assert view.sums('contig_00003', 0, 100)[1].tolist()[0][0] == 0
+	assert view.bins('contig_01200', 0, 100)[1].sums[0, 0] == 150
+	assert view.bins('contig_00003', 0, 100)[1].sums[0, 0] == 0
 
 
 def test_what_cannot_have_a_view_index_is_refused(tmp_path):
-	path, out = str(tmp_path / 'in.fw'), str(tmp_path / 'out.fw')
+	path = str(tmp_path / 'in.fw')
 
 	def refused(match, *flags):
 		with pytest.raises(SystemExit, match=match):
-			main(['view-index', path, '-o', out, *flags])
+			main(['view-index', path, *flags])
 		assert sorted(os.listdir(tmp_path)) == present
 
 	present = []
@@ -420,26 +418,39 @@ def test_what_cannot_have_a_view_index_is_refused(tmp_path):
 	with FigWigWriter(path, {'chr1': 100}, names, groups=len(names) - 1):
 		pass
 	refused('-p must', '-p', '0')
-	main(['view-index', path, '-o', out])
-	present = ['in.fw', 'out.fw']
-	refused('exists; -f writes over it')
-	main(['view-index', path, '-o', out, '-f', '-v'])
-	main(['view-index', path])
-	present = ['in.fw', 'in.fw.fwi', 'out.fw']
-	with pytest.raises(SystemExit, match='in.fw.fwi exists; -f writes over it'):
-		main(['view-index', path])
+	main(['view-index', path, '-v'])
+	present = ['in.fw', 'in.fw.fwi']
+	refused('in.fw.fwi exists; -f writes over it')
 	main(['view-index', path, '-f'])
 	assert sorted(os.listdir(tmp_path)) == present
 
 
-def test_a_write_that_fails_leaves_nothing(pair, tmp_path, monkeypatch):
+def test_a_write_that_fails_leaves_the_index_that_was_there(path, monkeypatch):
 	def fail(*args):
 		raise OSError('the disk is full')
 
-	monkeypatch.setattr('figwig.view_index._copy', fail)
+	present, before = sorted(os.listdir(path.parent)), beside(path).read_bytes()
+	monkeypatch.setattr('figwig.view_index.os.replace', fail)
 	with pytest.raises(SystemExit, match='the disk is full'):
-		main(['view-index', str(pair[0]), '-o', str(tmp_path / 'out.fw')])
-	assert os.listdir(tmp_path) == []
+		main(['view-index', str(path), '-f'])
+	assert sorted(os.listdir(path.parent)) == present
+	assert beside(path).read_bytes() == before
+
+
+def test_a_file_written_again_meanwhile_is_refused(tmp_path, monkeypatch):
+	path = write(tmp_path / 'plain.fw')
+	pages = view_index._pages
+
+	def meanwhile(*args):
+		found = pages(*args)
+		with FigWigWriter(path, {'chr1': 100}, ['other']):
+			pass
+		return found
+
+	monkeypatch.setattr(view_index, '_pages', meanwhile)
+	with pytest.raises(SystemExit, match='was rewritten while it was read'):
+		main(['view-index', str(path)])
+	assert os.listdir(tmp_path) == ['plain.fw']
 
 
 def test_many_files_are_indexed_at_once(tmp_path, capfd):
@@ -463,8 +474,6 @@ def test_many_files_are_indexed_at_once(tmp_path, capfd):
 		main(['view-index', *paths])
 	with pytest.raises(SystemExit, match='0.fw.fwi exists; -f writes over it'):
 		main(['view-index', paths[0], paths[0] + '.fwi'])
-	with pytest.raises(SystemExit, match='-o writes the copy of one figwig file'):
-		main(['view-index', *paths, '-o', str(tmp_path / 'out.fw')])
 	for path in paths:
 		os.remove(path + '.fwi')
 	with open(paths[1], 'r+b') as handle:
@@ -521,8 +530,8 @@ def signal(kind, dtype, tracks, n):
 @pytest.mark.parametrize('dtype', ['uint8', 'uint16', 'uint32', 'int8', 'int16',
 	'int32', 'float32', 'float64'])
 @pytest.mark.parametrize('kind', KINDS)
-def test_sums_of_every_kind_and_type(tmp_path, kind, dtype):
-	"""The kernel's sums against numpy's over the values, with NaN left out,
+def test_bins_of_every_kind_and_type(tmp_path, kind, dtype):
+	"""What the kernels find against numpy over the values, with NaN left out,
 	for tiles longer and shorter than a bin."""
 
 	tracks, n = 48 if kind == 'matrix' else 2, 40_000
@@ -545,14 +554,39 @@ def test_sums_of_every_kind_and_type(tmp_path, kind, dtype):
 				kinds, sizes, raws, offsets, crcs = (field.astype('i8') for field in
 					reader._group_index(0))
 				live = numpy.flatnonzero(kinds)
-				sums = _sums(reader, fd, tracks, (live * tile, kinds[live].astype('u1'),
-					*(field[live] for field in (sizes, raws, offsets, crcs))), -(-n //
-					size), size)
-				padded = numpy.pad(numpy.nan_to_num(values), ((0, 0), (0, -n % size)))
-				numpy.testing.assert_allclose(sums, padded.reshape(tracks, -1, size
-					).sum(axis=2), rtol=1e-6, atol=1e-300)
+				widths = numpy.full(-(-n // size), size)
+				widths[-1] = n - size * (len(widths) - 1)
+				kept = _bins(reader, fd, tracks, (live * tile, kinds[live].astype(
+					'u1'), *(field[live] for field in (sizes, raws, offsets, crcs))),
+					widths, size)
+				padded = numpy.full((tracks, len(widths) * size), numpy.nan)
+				padded[:, :n] = values
+				padded = padded.reshape(tracks, -1, size)
+				there = padded == padded
+				for found, expected in zip(kept, (numpy.where(there, padded, 0).sum(
+						axis=2), numpy.where(there, padded, -numpy.inf).max(axis=2),
+						numpy.where(there, padded, numpy.inf).min(axis=2), widths -
+						there.sum(axis=2))):
+					numpy.testing.assert_allclose(found, expected, rtol=1e-6,
+						atol=1e-300)
 		finally:
 			os.close(fd)
+
+
+def test_a_chromosomes_end_is_no_data(tmp_path):
+	"""A dense last tile has zeros past the chromosome's end, which are not
+	among its values."""
+
+	path = tmp_path / 'end.fw'
+	values = -numpy.random.default_rng(0).integers(1, 100, 1010)
+	with FigWigWriter(path, {'chr1': 1010}, ['a'], tile=64) as writer:
+		writer.write('chr1', [0], values[None, None])
+	assert int(FigWigReader(path)._group_index(0)[0][-1]) & 7 == KINDS['dense']
+	main(['view-index', str(path)])
+	bins = view_of(path).bins('chr1', 0, 1010)[1]
+	assert bins.maxima.tolist() == [[values.max()]]
+	assert bins.minima.tolist() == [[values.min()]]
+	assert bins.counts.tolist() == [[1010]]
 
 
 def test_a_corrupt_chunk_is_refused(tmp_path, monkeypatch):
@@ -576,10 +610,11 @@ def test_a_corrupt_chunk_is_refused(tmp_path, monkeypatch):
 			data[rng.integers(0, 60 if k % 2 else len(chunk), 3)] = rng.integers(0,
 				256, 3)
 			length = len(chunk) if k % 3 else int(rng.integers(0, len(chunk)))
-			out = numpy.zeros((tracks, 16))
-			refused += _sum_chunks(16384, data, numpy.array([0]), numpy.array([length]),
-				kinds[:1], numpy.array([0]), tracks, 10, out) >= 0
+			out = numpy.zeros((tracks, 16, 5))
+			code = int(kinds[0]) >> 3 & 15
+			refused += _keep_chunks(_LIKE[code], code, 16384, data, numpy.array([0]), numpy.array([length]),
+				kinds[:1], numpy.array([0]), 16384, tracks, 10, out) >= 0
 	assert refused > 300
-	monkeypatch.setattr('figwig.view_index._sum_chunks', lambda *args: 0)
+	monkeypatch.setattr('figwig.view_index._keep_chunks', lambda *args: 0)
 	with pytest.raises(SystemExit, match='dense.fw holds a corrupt chunk'):
 		main(['view-index', str(path)])

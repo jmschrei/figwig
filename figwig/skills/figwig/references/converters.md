@@ -144,19 +144,21 @@ and 0.9 GB at 256.
   distinct track names; it drops the dead bytes an append left. `-g`
   records a genome where the files disagree; the output may be an input.
 - `info -b` counts chunk bytes, table and index bytes, a regional summary
-  index's and a view index's bytes, and the bytes nothing uses (an append's leftovers, which
+  index's bytes, and the bytes nothing uses (an append's leftovers, which
   `merge` drops, an appended file's old summary index among them) and any past
   the header's length (a killed append, written over by the next).
 
 ## view-index
 
-Writes the optional view index of position-order files, for a viewer that reads
-ranges over HTTP or from a disk: a small file beside each (`k562.fw.fwi`; the `.fw` is
-only read), or, with `-o` and one input, a copy of the file that holds the index.
-Give many files to one command: it reads several at a time from `-p 8` on.
-The index's first 6 KB open it, one request brings a region's pages (chunk
-locations, sums to within 1/256 over bins of 1,024 bp, or 4,096 in a sparse file,
-and coarser), one more its chunks. figwig itself does not use it. Write the input
+Writes a view index beside each position-order file (`k562.fw.fwi`), for a viewer
+that reads ranges over HTTP or from a disk. The `.fw` is only read, and reads the
+same with or without one; figwig itself does not use it. Give many files to one
+command: it reads several at a time from `-p 8` on. The first run after an
+installation compiles for some seconds on one core.
+The index's first 8 KB open it, one request brings a region's pages (chunk
+locations; each bin's sum and largest value to within 1/256, its smallest where
+values are below 0, its bases that are not NaN; bins of 1,024 bp, or 4,096 in a sparse
+file, and coarser), one more its chunks. For a mean over the bases with data
+(methylation, splice sites), convert with `bw2fw --missing nan`. Write the input
 with `--groups 1`; groups over 64 tracks and track order are refused. An append
-makes the `.fwi` stale and drops an index inside the file, and `merge` and `reorder`
-write none, so run it last.
+makes the `.fwi` stale: run it last, or again with `-f`.

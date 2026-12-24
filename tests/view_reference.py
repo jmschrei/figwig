@@ -1,14 +1,14 @@
 # view_reference.py
 # Contact: Jacob Schreiber <jmschreiber91@gmail.com>
 
-"""A reader of the view index, written from "The view index" of
-docs/format.rst with struct, zlib and numpy. It imports nothing from figwig
-and reads the file by ranges alone, through a function `fetch(offset, size)`
-that may be an HTTP range request, so it is a model for a viewer's reader.
+"""A reader of the view index, written from docs/view_index.rst with struct,
+zlib and numpy. It imports nothing from figwig and reads the files by ranges
+alone, through functions `fetch(offset, size)` that may be HTTP range
+requests, so it is a model for a viewer's reader.
 
-	view = View(fetch_index, fetch)   # track.fw.fwi and track.fw
-	view = View(fetch)                # a figwig file that holds its index
-	first_bin, sums = view.sums('chr1', 5_000_000, 6_000_000)   # (tracks, bins)
+	view = View(fetch_index, fetch_file)   # track.fw.fwi and track.fw
+	first_bin, bins = view.bins('chr1', 5_000_000, 6_000_000)
+	bins.sums, bins.maxima, bins.minima, bins.counts            # (tracks, bins)
 	values = view.bases('chr1', 5_000_000, 5_040_000)           # (tracks, bases)
 """
 
@@ -23,12 +23,14 @@ from .format_reference import decode_chunk
 from .format_reference import inflate
 
 
-FIRST_READ = 6144
-OPTIONAL_VIEW = 4
+FIRST_READ = 8192
+MINIMA, COUNTS = 1, 2
 
 Group = namedtuple('Group', 'directory_offset pages_offset len_pages '
 	'len_directory directory_crc n_pages n_tracks')
-Page = namedtuple('Page', 'run_offsets run_firsts sums kinds sizes')
+Page = namedtuple('Page', 'run_offsets run_firsts sums maxima minima kinds '
+	'sizes counts')
+Bins = namedtuple('Bins', 'sums maxima minima counts')
 Chunk = namedtuple('Chunk', 'tile kind offset size')
 
 
@@ -63,52 +65,52 @@ def parse_page(raw, n_tracks):
 	require(zlib.crc32(raw[:-4]) == struct.unpack('<I', raw[-4:])[0],
 		'a page does not match its checksum')
 	body = checked_inflate(raw[:-4])
-	n_tiles, n_bins, n_runs, n = struct.unpack_from('<IIII', body)
-	fields, at = [], 16
-	for dtype, count in (('<u8', n_runs), ('<u4', n_runs), ('<u2', n_tracks *
-			n_bins), ('u1', n_tiles), ('u1', 4 * n)):
+	n_tiles, n_bins, n_runs, n, present, _ = struct.unpack_from('<IIIIII', body)
+	cells = n_tracks * n_bins
+	at, fields = 24, []
+	for dtype, count in (('<u8', n_runs), ('<u4', n_runs), ('<u2', cells),
+			('<u2', cells), ('<u2', cells if present & MINIMA else 0), ('u1',
+			n_tiles), ('u1', 4 * n), ('u1', 4 * cells if present & COUNTS else 0)):
 		size = numpy.dtype(dtype).itemsize * count
 		require(at + size <= len(body), 'a page is shorter than its counts give')
 		fields.append(numpy.frombuffer(body, dtype, count, at))
 		at += size
-	require(at == len(body), 'a page is longer than its counts give')
-	# A sum is the upper half of a float32.
-	fields[2] = (fields[2].astype('<u4') << 16).view('<f4').reshape(n_tracks,
-		n_bins)
-	require(numpy.count_nonzero(fields[3]) == n, 'a page has another number of '
+	# Fields this reader does not know lie after those it does.
+	require(at == len(body) or present & ~(MINIMA | COUNTS), 'a page is longer '
+		'than its counts give')
+	# These are the upper halves of float32s.
+	for k in (2, 3, 4):
+		fields[k] = (fields[k].astype('<u4') << 16).view('<f4').reshape(n_tracks,
+			-1)
+	require(numpy.count_nonzero(fields[5]) == n, 'a page has another number of '
 		'chunks than its kinds give')
-	fields[4] = joined(fields[4])
+	fields[6] = joined(fields[6])
+	fields[7] = joined(fields[7]).reshape(n_tracks, -1)
+	if not present & MINIMA:
+		fields[4] = None
+	if not present & COUNTS:
+		fields[7] = None
 	return Page(*fields)
 
 
 class View:
-	def __init__(self, fetch, fetch_file=None, group=0):
+	def __init__(self, fetch, fetch_file, group=0):
 		"""The index of `group`: one request when the head and the group's
-		directory lie in the first 6 KB. `fetch` reads the .fwi file and
-		`fetch_file` the figwig file, or `fetch` a figwig file that holds its
-		index."""
+		directory lie in the first 8 KB. `fetch` reads the .fwi file and
+		`fetch_file` the figwig file."""
 
-		self._fetch, self._fetch_file = fetch, fetch_file or fetch
+		self._fetch, self._fetch_file = fetch, fetch_file
 		first = fetch(0, FIRST_READ)
-		# Offsets in the index count from its first byte.
-		self._at = 0
-		if fetch_file is None:
-			require(struct.unpack_from('<I', first, 100)[0] & OPTIONAL_VIEW,
-				'the header announces none')
-			self._at = 128
 		magic, version, len_fixed, crc, len_head, self.n_levels, self.len_index, \
-			self.chunks_offset, self.bin, self.page_bins, self.factor, \
-			len_chroms = struct.unpack_from('<8sHHIIIQQIIII', first, self._at)
-		require(magic == b'FWVIEW1\0' and version == 1 and len_fixed == 64,
+			self.bin, self.page_bins, self.factor, self.tile, self.codec, n_groups, \
+			n_chroms, len_chroms = struct.unpack_from('<8sHHIIIQIIIIIIII', first)
+		require(magic == b'FWINDEX\0' and version == 1 and len_fixed == 64,
 			'another version')
 		head = bytearray(self._from(first, 0, len_head))
 		head[12:16] = bytes(4)
 		require(zlib.crc32(head) == crc, 'the head does not match its checksum')
+		# A viewer that has the figwig file's header compares it with this one.
 		self.header = bytes(head[64:192])
-		require(fetch_file is not None or self.header == first[:128], 'the index '
-			'is of another state of this file')
-		self.tile, self.codec = struct.unpack_from('<IH', self.header, 8)
-		n_chroms, _, n_groups = struct.unpack_from('<III', self.header, 16)
 
 		self.group = Group(*struct.unpack_from('<QQQIIII', head, 192 + 40 *
 			group))
@@ -146,7 +148,6 @@ class View:
 		"""Bytes of the index from the first request, or from another when they
 		lie past it."""
 
-		offset += self._at
 		if offset + size <= len(first):
 			return first[offset:offset + size]
 		return self._fetch(offset, size)
@@ -166,28 +167,37 @@ class View:
 		a, b = start // self.span(level), (end - 1) // self.span(level)
 		i = self.first_page[level, chrom]
 		at = self.starts[i + a:i + b + 2].tolist()
-		raw = self._fetch(self._at + at[0], at[-1] - at[0]) if at[-1] > at[0] else \
-			b''
+		raw = self._fetch(at[0], at[-1] - at[0]) if at[-1] > at[0] else b''
 		return {a + k: parse_page(raw[x - at[0]:y - at[0]], self.group.n_tracks) if
 			y > x else None for k, (x, y) in enumerate(zip(at, at[1:]))}
 
-	def sums(self, chrom, start, end, level=0):
-		"""(the first bin's number, the (tracks, bins) sums) of the bins of
-		`level` that [start, end) touches."""
+	def bins(self, chrom, start, end, level=0):
+		"""(the first bin's number, the Bins of `level` that [start, end)
+		touches). A page without minima has no value below 0, and gives 0 for
+		them."""
 
-		size = self.bin_size(level)
-		n_bins = -(-self.chroms[chrom] // size)
+		size, bases = self.bin_size(level), self.chroms[chrom]
+		n_bins = -(-bases // size)
+		n_tracks = self.group.n_tracks
 		parts = []
 		for p, page in self.pages(chrom, start, end, level).items():
-			n = min(self.page_bins, n_bins - p * self.page_bins)
-			require(page is None or page.sums.shape[1] == n, 'a page has another '
-				'number of bins')
-			parts.append(numpy.zeros((self.group.n_tracks, n), 'f4') if page is None
-				else page.sums)
+			first = p * self.page_bins
+			n = min(self.page_bins, n_bins - first)
+			zeros = numpy.zeros((n_tracks, n), 'f4')
+			# The bases of each bin, fewer in the chromosome's last.
+			whole = numpy.broadcast_to(numpy.minimum(size, bases - (first +
+				numpy.arange(n)) * size), (n_tracks, n))
+			if page is None:
+				parts.append((zeros, zeros, zeros, whole))
+				continue
+			require(page.sums.shape[1] == n, 'a page has another number of bins')
+			parts.append((page.sums, page.maxima, zeros if page.minima is None else
+				page.minima, whole if page.counts is None else page.counts))
 		a = start // size
 		skipped = a % self.page_bins
-		return a, numpy.concatenate(parts, axis=1)[:, skipped:skipped + (end - 1
-			) // size - a + 1]
+		stop = skipped + (end - 1) // size - a + 1
+		return a, Bins(*(numpy.concatenate(field, axis=1)[:, skipped:stop] for
+			field in zip(*parts)))
 
 	def chunks(self, chrom, start, end):
 		"""The chunks of the live tiles that [start, end) touches; `tile` is
@@ -202,8 +212,7 @@ class View:
 			before = numpy.cumsum(sizes) - sizes
 			run = numpy.searchsorted(page.run_firsts, numpy.arange(len(sizes)),
 				side='right') - 1
-			offsets = self.chunks_offset + page.run_offsets.astype(numpy.int64)[
-				run] + before - before[page.run_firsts[run]]
+			offsets = page.run_offsets.astype(numpy.int64)[run] + before - before[page.run_firsts[run]]
 			live = numpy.flatnonzero(page.kinds)
 			tiles = live + p * (self.span(0) // self.tile)
 			for k in numpy.flatnonzero((tiles >= start // self.tile) & (tiles <=

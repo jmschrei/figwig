@@ -16,18 +16,17 @@ class Figwig(KaitaiStruct):
 	repository, which is the normative specification; it parses the header,
 	every table, the index with its runs, live tiles, block records,
 	summaries and zoom levels, and the bytes of every chunk and block, and
-	the optional regional summary index and view index of a file that has
-	them. The chunk and block payload types take the parameters the index does not
+	the optional regional summary index of a file that has one. The
+	chunk and block payload types take the parameters the index does not
 	hold by itself: a chunk's kind byte and its group's number of tracks,
 	which come from the metadata's track records (JSON, outside Kaitai's
 	reach), and the tile size from the header. The optional regional
 	summary index is found through an offset in the metadata (JSON again),
 	so summary_index takes the root's offset as a parameter, and
 	summary_page takes the number of descriptors the page holds; docs/format.rst
-	says how to find both. The view index is parsed whole, and a .fwi file,
-	which holds a view index alone, is parsed as the type view_index.
-	tests/test_kaitai.py parses the test files with the parser compiled from
-	this file and compares them with the reference reader.
+	says how to find both. tests/test_kaitai.py parses
+	the test files with the parser compiled from this file and compares
+	them with the reference reader.
 	"""
 	def __init__(self, _io, _parent=None, _root=None):
 		self._io = _io
@@ -248,44 +247,6 @@ class Figwig(KaitaiStruct):
 
 
 
-	class ViewIndex(KaitaiStruct):
-		"""The optional view index, whose offsets count from its own first byte.
-		Inside a figwig file it is the root's view_index; a .fwi file beside
-		one holds nothing else, so parse its stream as this type.
-		"""
-		def __init__(self, _io, _parent=None, _root=None):
-			self._io = _io
-			self._parent = _parent
-			self._root = _root if _root else self
-			self._read()
-
-		def _read(self):
-			self.magic = self._io.read_bytes(8)
-			if not self.magic == b"\x46\x57\x56\x49\x45\x57\x31\x00":
-				raise kaitaistruct.ValidationNotEqualError(b"\x46\x57\x56\x49\x45\x57\x31\x00", self.magic, self._io, u"/types/view_index/seq/0")
-			self.version = self._io.read_u2le()
-			self.len_fixed = self._io.read_u2le()
-			self.crc = self._io.read_u4le()
-			self.len_head = self._io.read_u4le()
-			self.n_levels = self._io.read_u4le()
-			self.len_index = self._io.read_u8le()
-			self.chunks_offset = self._io.read_u8le()
-			self.bin = self._io.read_u4le()
-			self.page_bins = self._io.read_u4le()
-			self.factor = self._io.read_u4le()
-			self.len_chroms = self._io.read_u4le()
-			self.reserved = self._io.read_bytes(8)
-			self.header = Figwig.Header(self._io, self, self._root)
-			self.groups = []
-			for i in range(self.header.n_groups):
-				self.groups.append(Figwig.ViewGroup(self._io, self, self._root))
-
-			self._raw__raw_chroms = self._io.read_bytes(self.len_chroms)
-			self._raw_chroms = zlib.decompress(self._raw__raw_chroms)
-			_io__raw_chroms = KaitaiStream(BytesIO(self._raw_chroms))
-			self.chroms = Figwig.ViewChroms(self.header.n_chroms, _io__raw_chroms, self, self._root)
-
-
 	class SummaryWindow(KaitaiStruct):
 		"""One window's descriptor, all zero for a window with no rows."""
 		def __init__(self, _io, _parent=None, _root=None):
@@ -380,26 +341,6 @@ class Figwig(KaitaiStruct):
 			self.bytes = self._io.read_u8le()
 
 
-	class ViewPlaneValue(KaitaiStruct):
-		def __init__(self, k, _io, _parent=None, _root=None):
-			self._io = _io
-			self._parent = _parent
-			self._root = _root if _root else self
-			self.k = k
-			self._read()
-
-		def _read(self):
-			pass
-
-		@property
-		def value(self):
-			if hasattr(self, '_m_value'):
-				return self._m_value
-
-			self._m_value = (((self._parent.planes[self.k] | (self._parent.planes[(self.k + self._parent.n)] << 8)) | (self._parent.planes[(self.k + (2 * self._parent.n))] << 16)) | (self._parent.planes[(self.k + (3 * self._parent.n))] << 24))
-			return getattr(self, '_m_value', None)
-
-
 	class ZoomSection(KaitaiStruct):
 		def __init__(self, _io, _parent=None, _root=None):
 			self._io = _io
@@ -413,53 +354,6 @@ class Figwig(KaitaiStruct):
 			for i in range(self.n_zooms):
 				self.levels.append(Figwig.ZoomLevel(self._io, self, self._root))
 
-
-
-	class ViewGroup(KaitaiStruct):
-		"""A group's 40-byte entry in the head."""
-		def __init__(self, _io, _parent=None, _root=None):
-			self._io = _io
-			self._parent = _parent
-			self._root = _root if _root else self
-			self._read()
-
-		def _read(self):
-			self.directory_offset = self._io.read_u8le()
-			self.pages_offset = self._io.read_u8le()
-			self.len_pages = self._io.read_u8le()
-			self.len_directory = self._io.read_u4le()
-			self.directory_crc = self._io.read_u4le()
-			self.n_pages = self._io.read_u4le()
-			self.n_tracks = self._io.read_u4le()
-
-		@property
-		def directory(self):
-			if hasattr(self, '_m_directory'):
-				return self._m_directory
-
-			_pos = self._io.pos()
-			self._io.seek(self.directory_offset)
-			self._raw__raw__m_directory = self._io.read_bytes(self.len_directory)
-			self._raw__m_directory = zlib.decompress(self._raw__raw__m_directory)
-			_io__raw__m_directory = KaitaiStream(BytesIO(self._raw__m_directory))
-			self._m_directory = Figwig.ViewDirectory(self.n_pages, _io__raw__m_directory, self, self._root)
-			self._io.seek(_pos)
-			return getattr(self, '_m_directory', None)
-
-		@property
-		def pages(self):
-			"""Every page, from the coarsest level to level 0, by chromosome within a level, then along the chromosome."""
-			if hasattr(self, '_m_pages'):
-				return self._m_pages
-
-			_pos = self._io.pos()
-			self._io.seek(self.pages_offset)
-			self._m_pages = []
-			for i in range(self.n_pages):
-				self._m_pages.append(Figwig.ViewPage(self.directory.lengths.values[i].value, self.n_tracks, self._io, self, self._root))
-
-			self._io.seek(_pos)
-			return getattr(self, '_m_pages', None)
 
 
 	class Matrix(KaitaiStruct):
@@ -727,33 +621,6 @@ class Figwig(KaitaiStruct):
 			self.length = self._io.read_u8le()
 
 
-	class ViewDirectory(KaitaiStruct):
-		def __init__(self, n_pages, _io, _parent=None, _root=None):
-			self._io = _io
-			self._parent = _parent
-			self._root = _root if _root else self
-			self.n_pages = n_pages
-			self._read()
-
-		def _read(self):
-			self.lengths = Figwig.ViewPlanes(self.n_pages, self._io, self, self._root)
-
-
-	class ViewChroms(KaitaiStruct):
-		def __init__(self, n_chroms, _io, _parent=None, _root=None):
-			self._io = _io
-			self._parent = _parent
-			self._root = _root if _root else self
-			self.n_chroms = n_chroms
-			self._read()
-
-		def _read(self):
-			self.entries = []
-			for i in range(self.n_chroms):
-				self.entries.append(Figwig.Chrom(self._io, self, self._root))
-
-
-
 	class ChromTable(KaitaiStruct):
 		def __init__(self, _io, _parent=None, _root=None):
 			self._io = _io
@@ -874,14 +741,6 @@ class Figwig(KaitaiStruct):
 			self._m_has_summary_index = (self.optional & 2) != 0
 			return getattr(self, '_m_has_summary_index', None)
 
-		@property
-		def has_view_index(self):
-			if hasattr(self, '_m_has_view_index'):
-				return self._m_has_view_index
-
-			self._m_has_view_index = (self.optional & 4) != 0
-			return getattr(self, '_m_has_view_index', None)
-
 
 	class SummaryPage(KaitaiStruct):
 		"""A descriptor page, at index_offset + 4096 * p for page p. It holds
@@ -908,28 +767,6 @@ class Figwig(KaitaiStruct):
 
 
 
-	class ViewPage(KaitaiStruct):
-		"""A page, len_page bytes long by the directory, of a group of n_tracks tracks; empty where len_page is 0."""
-		def __init__(self, len_page, n_tracks, _io, _parent=None, _root=None):
-			self._io = _io
-			self._parent = _parent
-			self._root = _root if _root else self
-			self.len_page = len_page
-			self.n_tracks = n_tracks
-			self._read()
-
-		def _read(self):
-			if self.len_page > 0:
-				self._raw__raw_body = self._io.read_bytes((self.len_page - 4))
-				self._raw_body = zlib.decompress(self._raw__raw_body)
-				_io__raw_body = KaitaiStream(BytesIO(self._raw_body))
-				self.body = Figwig.ViewPageBody(self.n_tracks, _io__raw_body, self, self._root)
-
-			if self.len_page > 0:
-				self.crc = self._io.read_u4le()
-
-
-
 	class TrackOffsets(KaitaiStruct):
 		def __init__(self, _io, _parent=None, _root=None):
 			self._io = _io
@@ -944,40 +781,6 @@ class Figwig(KaitaiStruct):
 				self.deltas.append(Figwig.Varint(self._io, self, self._root))
 				i += 1
 
-
-
-	class ViewPageBody(KaitaiStruct):
-		def __init__(self, n_tracks, _io, _parent=None, _root=None):
-			self._io = _io
-			self._parent = _parent
-			self._root = _root if _root else self
-			self.n_tracks = n_tracks
-			self._read()
-
-		def _read(self):
-			self.n_tiles = self._io.read_u4le()
-			self.n_bins = self._io.read_u4le()
-			self.n_runs = self._io.read_u4le()
-			self.n_chunks = self._io.read_u4le()
-			self.run_offsets = []
-			for i in range(self.n_runs):
-				self.run_offsets.append(self._io.read_u8le())
-
-			self.run_firsts = []
-			for i in range(self.n_runs):
-				self.run_firsts.append(self._io.read_u4le())
-
-			self.sums = []
-			for i in range((self.n_tracks * self.n_bins)):
-				self.sums.append(self._io.read_u2le())
-
-			self.kinds = []
-			for i in range(self.n_tiles):
-				self.kinds.append(self._io.read_u1())
-
-			self._raw_sizes = self._io.read_bytes((4 * self.n_chunks))
-			_io__raw_sizes = KaitaiStream(BytesIO(self._raw_sizes))
-			self.sizes = Figwig.ViewPlanes(self.n_chunks, _io__raw_sizes, self, self._root)
 
 
 	class RunChunks(KaitaiStruct):
@@ -999,38 +802,6 @@ class Figwig(KaitaiStruct):
 				self.chunks.append(Figwig.ChunkBytes(self.g, (self.live_start + i), _io__raw_chunks, self, self._root))
 				i += 1
 
-
-
-	class ViewPlanes(KaitaiStruct):
-		"""n u4 with their bytes set apart: the lowest byte of every one, then the
-		next byte of each, and so on. "values" puts them together.
-		"""
-		def __init__(self, n, _io, _parent=None, _root=None):
-			self._io = _io
-			self._parent = _parent
-			self._root = _root if _root else self
-			self.n = n
-			self._read()
-
-		def _read(self):
-			self.planes = []
-			for i in range((4 * self.n)):
-				self.planes.append(self._io.read_u1())
-
-
-		@property
-		def values(self):
-			if hasattr(self, '_m_values'):
-				return self._m_values
-
-			_pos = self._io.pos()
-			self._io.seek(0)
-			self._m_values = []
-			for i in range(self.n):
-				self._m_values.append(Figwig.ViewPlaneValue(i, self._io, self, self._root))
-
-			self._io.seek(_pos)
-			return getattr(self, '_m_values', None)
 
 
 	class BlockRecord(KaitaiStruct):
@@ -1198,34 +969,16 @@ class Figwig(KaitaiStruct):
 
 
 	@property
-	def len_view_index(self):
-		"""The len_index of the view index, which follows the header."""
-		if hasattr(self, '_m_len_view_index'):
-			return self._m_len_view_index
+	def chrom_table(self):
+		"""The chromosome table, at the header's chroms offset."""
+		if hasattr(self, '_m_chrom_table'):
+			return self._m_chrom_table
 
-		if self.header.has_view_index:
-			_pos = self._io.pos()
-			self._io.seek(152)
-			self._m_len_view_index = self._io.read_u8le()
-			self._io.seek(_pos)
-
-		return getattr(self, '_m_len_view_index', None)
-
-	@property
-	def view_index(self):
-		"""The optional view index, announced by header optional bit 2."""
-		if hasattr(self, '_m_view_index'):
-			return self._m_view_index
-
-		if self.header.has_view_index:
-			_pos = self._io.pos()
-			self._io.seek(128)
-			self._raw__m_view_index = self._io.read_bytes(self.len_view_index)
-			_io__raw__m_view_index = KaitaiStream(BytesIO(self._raw__m_view_index))
-			self._m_view_index = Figwig.ViewIndex(_io__raw__m_view_index, self, self._root)
-			self._io.seek(_pos)
-
-		return getattr(self, '_m_view_index', None)
+		_pos = self._io.pos()
+		self._io.seek(self.header.chroms_offset)
+		self._m_chrom_table = Figwig.ChromTable(self._io, self, self._root)
+		self._io.seek(_pos)
+		return getattr(self, '_m_chrom_table', None)
 
 	@property
 	def stats_table(self):
@@ -1265,17 +1018,5 @@ class Figwig(KaitaiStruct):
 		self._m_index = Figwig.Index(self._io, self, self._root)
 		self._io.seek(_pos)
 		return getattr(self, '_m_index', None)
-
-	@property
-	def chrom_table(self):
-		"""The chromosome table, at the header's chroms offset."""
-		if hasattr(self, '_m_chrom_table'):
-			return self._m_chrom_table
-
-		_pos = self._io.pos()
-		self._io.seek(self.header.chroms_offset)
-		self._m_chrom_table = Figwig.ChromTable(self._io, self, self._root)
-		self._io.seek(_pos)
-		return getattr(self, '_m_chrom_table', None)
 
 
