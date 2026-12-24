@@ -966,12 +966,12 @@ def _scan(filename, args, wanted, tags):
 	each kept alignment starts and ends and its chromosome's id, (reads,
 	3), or None for other files."""
 
-	import pysam
+	from .bam2bw import _open_alignments
 
 	reads = []
 	skipped = dict(unmapped=0, secondary=0, supplementary=0, low_mapq=0, no_tags=0)
 	previous = (-1, -1)
-	with pysam.AlignmentFile(filename, check_sq=False, threads=args.cores) as handle:
+	with _open_alignments(filename, threads=args.cores) as handle:
 		header = list(zip(handle.references, handle.lengths))
 		sample = {}
 		for group in handle.header.to_dict().get('RG', []):

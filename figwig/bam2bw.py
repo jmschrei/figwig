@@ -2960,6 +2960,21 @@ def _corrupt_gzip(filenames, error):
 		len(names) == 1 else "one of " + ", ".join(names), error)
 
 
+def _open_alignments(filename, **options):
+	"""Open a BAM, SAM or CRAM file with pysam, which takes one compressed with
+	plain gzip for a BAM and then raises a NotImplementedError that names
+	neither the file nor what to do."""
+
+	import pysam
+
+	try:
+		return pysam.AlignmentFile(filename, check_sq=False, **options)
+	except NotImplementedError:
+		raise ValueError(("{} is compressed with gzip, and only BGZF is supported. "
+			"Recompress it with `gzip -dc FILE | bgzip > NEW`.").format(filename)
+			) from None
+
+
 @contextlib.contextmanager
 def _quiet_cram(filename):
 	"""Open a CRAM file without htslib's message that it has no index, which

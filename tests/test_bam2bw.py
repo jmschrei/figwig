@@ -888,6 +888,23 @@ def test_duplicate_chromosome_in_sizes_is_rejected(run, bam, tmp_path):
 	assert process.returncode != 0
 
 
+@pytest.mark.parametrize("command", ["bam2bw", "bam2fw", "fiberbam2fw"])
+def test_plain_gzipped_bam_is_rejected(bam, sizes, tmp_path, command):
+	"""pysam opens a BAM compressed with gzip rather than BGZF and then cannot
+	seek in it."""
+
+	path = tmp_path / "plain.bam"
+	with gzip.open(bam, "rb") as infile, gzip.open(path, "wb") as outfile:
+		outfile.write(infile.read())
+	flags = [] if command == "fiberbam2fw" else ["-s", str(sizes)]
+	done = run_in_process([command, str(path), "-n", str(tmp_path / "out")] + flags)
+	assert done.returncode == 1
+	assert "{} is compressed with gzip, and only BGZF is supported".format(path
+		) in done.stderr
+	assert "Traceback" not in done.stderr
+	assert os.listdir(tmp_path) == ["plain.bam"]
+
+
 def test_plain_gzipped_fasta_is_rejected(run, bam, fastas, tmp_path):
 	"""pyfaidx reads BGZF but not plain gzip, so a FASTA compressed with gzip
 	fails even though the extension is accepted."""

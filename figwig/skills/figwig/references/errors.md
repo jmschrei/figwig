@@ -86,6 +86,7 @@ partway, as on a full disk, closes it and leaves the path as it was.
 | `FigWigWriter(...) was never closed, and its values were not written.` (a `ResourceWarning`; the path is left as it was) | a `write` without `close` or a `with` block → use `with` |
 | `was written with order\|tile\|level ... where this writer has`, `was written with other chromosomes or lengths: it has ...` | `add_file` or `merge` of unlike files → `reorder` one, or `bw2fw -s` the same sizes |
 | `none of the chromosomes of x.bw is in the sizes file: it has chr1, chr2, ... and the sizes have 1, 2, ...` | `bw2fw -s` with another assembly's sizes, or names without `chr` → a sizes file naming the bigWig's chromosomes |
+| `X is compressed with gzip, and only BGZF is supported` | a BAM compressed with plain gzip → `gzip -dc x.bam \| bgzip > new.bam` |
 | `figwig bam2fw: file does not contain alignment data`, `no BGZF EOF marker; file may be truncated` (pysam's words, passed on), `x.bam is not a file.` | the input is not a BAM, is cut short, or the path is wrong |
 | `x.bam aligns to a chr1 of 249,250,621 bases, but the sizes give it 248,956,422: the reads and the sizes must be on one assembly`, `none of the chromosomes of x.bam is in the sizes` (`bam2fw` refuses; `figwig bam2bw: warning: ...` goes on, leaving the reads outside the sizes out) | `-s` is another assembly's sizes (hg19 reads, hg38 sizes) or another naming's → the assembly the BAM was aligned to |
 | `the dense output would take ... GiB` | → `sparse=True`, `labels=`, fewer windows or `out=` |
