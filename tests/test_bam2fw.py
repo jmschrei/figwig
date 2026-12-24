@@ -3197,3 +3197,59 @@ def test_files_counted_at_once_on_a_cold_start_use_the_window(tmp_path,
 	bam2fw(tmp_path, paths, stream_sizes, "-t", "64", "-p", "4", *flags)
 
 	assert used == [True]
+
+
+def test_entries_left_out_are_listed_in_the_order_first_met(tmp_path,
+		stream_sizes, capsys):
+	"""A BAM's chromosomes are listed by the first strand that lost an entry,
+	as the whole-file reader lists them, not in the order of the sizes."""
+
+	path = str(write_bam(tmp_path / "r.bam", STREAM_SIZES, [("chrB", 900, 50,
+		True, [(0, 50)]), ("chrA", 650, 50, False, [(0, 50)])]))
+	bam2fw(tmp_path, [path], stream_sizes, "-ps", "100", "-ns", "100")
+
+	assert "discarded (chrA: 1, chrB: 1)" in capsys.readouterr().out
+
+
+def test_coverage_bytes_do_not_depend_on_the_threads(tmp_path):
+	"""Slices of many runs are written as windows at -p 1 too. It takes two
+	strands and more than one slice for the two ways to lay out the file
+	differently."""
+
+	size = 3_000_000
+	rng = numpy.random.default_rng(0)
+	reads = [("chr1", int(start), 50, bool(reverse), [(0, 50)]) for start,
+		reverse in zip(numpy.sort(rng.integers(0, size - 100, 20000)),
+		rng.random(20000) < 0.5)]
+	path = str(write_bam(tmp_path / "r.bam", [("chr1", size)], reads))
+	sizes = tmp_path / "s.sizes"
+	sizes.write_text("chr1\t{}\n".format(size))
+	written = []
+	for cores in ("1", "4"):
+		out = bam2fw(tmp_path / "p{}".format(cores), [path], str(sizes), "-c",
+			"-p", cores)
+		with open(out, "rb") as handle:
+			written.append(handle.read())
+
+	assert written[0] == written[1]
+
+
+def test_a_value_refused_names_the_track_of_the_whole_chromosome(tmp_path,
+		stream_sizes, monkeypatch, capsys):
+	"""Counting a few tiles at a time, a value that does not fit --dtype is
+	reported for the first such track of the chromosome, not of the stretch."""
+
+	import figwig._cells
+
+	monkeypatch.setattr(figwig._cells, "_BUCKET_BITS", 7)
+	path = str(write_intervals(tmp_path / "f.tsv", [("chrD", start, start + 10,
+		cell, 1) for start, cell in [(100, "late")] * 3 + [(900, "early")] * 3]))
+	table = tmp_path / "cells.tsv"
+	table.write_text("barcode\nearly\nlate\n")
+
+	with pytest.raises(SystemExit) as error:
+		bam2fw(tmp_path, [path], stream_sizes, "--barcode-column", "4", "--cells",
+			str(table), "--dtype", "uint8", "-sf", "100", "-t", "64")
+
+	message = str(error.value) + capsys.readouterr().err
+	assert "early" in message and "late" not in message

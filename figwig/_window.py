@@ -22,7 +22,6 @@ of their own, beside each other, and then copied into the output.
 
 import collections
 import os
-import sys
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -73,7 +72,8 @@ def _add_keys(keys, i, ring, bits, far, n_far, lo, size, slot, shift, bias,
 	read's last block does.
 
 	Returns (i, n_far, lost, behind, high, ready): the next key, the keys in
-	`far`, those outside the chromosome, whether one fell before `lo`, the
+	`far`, those outside the chromosome (the first strand's in the low 32
+	bits), whether one fell before `lo`, the
 	highest base counted into the ring, and the limit."""
 
 	width = ring.shape[1]
@@ -102,7 +102,8 @@ def _add_keys(keys, i, ring, bits, far, n_far, lo, size, slot, shift, bias,
 			key = keys[i]
 			position = (key & low) - bias
 			if position < 0 or position >= size:
-				lost += 1
+				# The second strand's from bit 32 up.
+				lost += 1 << (32 * ((key >> shift) & stranded))
 			elif position < lo:
 				return i, n_far, lost, True, high, -1
 			elif position < lo + width:
@@ -333,7 +334,7 @@ class _Window:
 					raise _NotSorted(self.chroms[slot])
 				self.done.add(slot)
 				self.slot = slot
-				self.lost[self.chroms[slot]] = 0
+				self.lost[self.chroms[slot]] = [0, 0]
 				self.lo, self.high, self.total = 0, -1, 0
 
 			j, ready = self._add(keys, i, _MARGIN)
@@ -356,9 +357,15 @@ class _Window:
 			self.shift, self.bias, self.stranded, margin, _STEP, _SLICE)
 		if behind:
 			raise _NotSorted(self.chroms[self.slot])
-		self.lost[self.chroms[self.slot]] += lost
+		self._count_lost(self.lost[self.chroms[self.slot]], lost)
 		self.high = max(self.high, high)
 		return i, ready
+
+	def _count_lost(self, counts, lost):
+		"""Add what `_add_keys` left out to the two strands' `counts`."""
+
+		counts[0] += lost & 0xFFFFFFFF
+		counts[1] += lost >> 32
 
 	def _advance(self, position):
 		"""Write and drop every slice that ends at or before `position`."""
@@ -497,6 +504,10 @@ class _CoverageWindow(_Window):
 		self.room = tuple(numpy.empty(_SLICE + 1, dtype=numpy.int64) for _ in
 			range(3))
 
+	def _count_lost(self, counts, lost):
+		# Bases, of both strands together.
+		counts[0] += lost
+
 	def _positions(self, keys):
 		# An event outside the chromosome is counted at its nearer end.
 		return numpy.clip(super()._positions(keys) >> 2, 0, self.sizes[self.slot])
@@ -516,15 +527,16 @@ class _CoverageWindow(_Window):
 		self.lo += _SLICE
 
 	def _runs(self, strand, starts, ends, values):
-		"""Write one slice's runs of a strand, as `_write_runs` chooses: a
-		dense window on threads where they are many, else intervals."""
+		"""Write one slice's runs of a strand: a dense window where they are
+		many, else intervals."""
 
 		from .bam2fw import _RUN_SPACING
 		from .bam2fw import _dense_runs
 
 		# The event one past the chromosome's end opens no run inside it.
 		values = values.astype(numpy.float64) * self.scale
-		if self.writer.n_jobs == 1 or len(starts) * _RUN_SPACING < _SLICE:
+		# By the runs alone, so that the bytes do not depend on -p.
+		if len(starts) * _RUN_SPACING < _SLICE:
 			self.sparse[strand].append((starts, ends, values))
 			self.n_sparse[strand] += len(starts)
 			if self.n_sparse[strand] >= _BATCH:
@@ -767,10 +779,12 @@ def bam2fw_window(args, chrom_sizes, cores, tracks, groups):
 			if refuse:
 				raise ValueError(message)
 			lines.append(counted)
-			for chrom in chroms:
-				n = file_lost.get(chrom, 0)
-				if n != 0:
-					lost[chrom] = lost.get(chrom, 0) + n
+			# Strand by strand, the order the message lists chromosomes in.
+			for strand in (0, 1):
+				for chrom in chroms:
+					n = file_lost.get(chrom, (0, 0))[strand]
+					if n != 0:
+						lost[chrom] = lost.get(chrom, 0) + n
 
 	try:
 		# By size alone, so that the bytes do not depend on -p.
@@ -810,13 +824,9 @@ def bam2fw_window(args, chrom_sizes, cores, tracks, groups):
 					for part in parts:
 						writer.add_file(part)
 
-	except Exception as e:
+	except Exception:
 		# Whatever this raises that the other readers would raise too is raised
 		# again by them, with their message.
-		if args.verbose:
-			print("figwig bam2fw: the files cannot be counted as sorted ({}: {}); "
-				"counting them another way.".format(type(e).__name__, e),
-				file=sys.stderr)
 		return None
 
 	if args.verbose:
@@ -825,8 +835,10 @@ def bam2fw_window(args, chrom_sizes, cores, tracks, groups):
 				print("{} encountered in input but not in FASTA/chrom sizes.".format(
 					chrom))
 		print("\n" * len(args.filename))
-	lost = {chrom: lost[chrom] for chrom in chroms if chrom in lost and (
-		lost[chrom] > 0 or args.coverage)}
+	# The other readers list a BAM's chromosomes in the order first met, and
+	# those of fragments files alone, or with --coverage, in that of the sizes.
+	if args.coverage or not any(name.endswith('.bam') for name in args.filename):
+		lost = {chrom: lost[chrom] for chrom in chroms if chrom in lost}
 	if len(lost) > 0:
 		print("{} entries fell outside the provided chromosome sizes and were "
 			"discarded ({}).".format(sum(lost.values()), ", ".join(

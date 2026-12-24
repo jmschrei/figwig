@@ -870,6 +870,10 @@ def _lock_for_appending(handle, path):
 			path)) from None
 
 
+# Reading the umask means setting it, so one thread does it at a time.
+_UMASK_LOCK = _ForkLock()
+
+
 def _temporary_path(path):
 	"""A new file beside `path` to write into, renamed over `path` when the
 	writer closes, so that a reader of `path` never sees a part of a file
@@ -881,8 +885,9 @@ def _temporary_path(path):
 	os.close(fd)
 	# mkstemp makes the file readable by its owner alone; the file is for
 	# whoever the umask lets read a file, as open() would make it.
-	mask = os.umask(0)
-	os.umask(mask)
+	with _UMASK_LOCK:
+		mask = os.umask(0)
+		os.umask(mask)
 	try:
 		os.chmod(name, 0o666 & ~mask)
 	except OSError:
