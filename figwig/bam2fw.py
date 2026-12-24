@@ -398,9 +398,9 @@ def _cells_main(args, prog, cores, chrom_sizes):
 	"""`figwig bam2fw --barcode-column`: each fragments file as one track per
 	cell."""
 
+	from ._cells import _by_chromosome
 	from ._cells import _Held
 	from ._cells import _read_cells
-	from ._cells import _SpilledCounts
 	from .bam2bw import _left_out
 
 	try:
@@ -470,18 +470,14 @@ def _cells_main(args, prog, cores, chrom_sizes):
 					bool(numpy.isfinite(args.scale_factor))
 				read_depth = None
 				if args.read_depth:
-					read_depth = counts.total if isinstance(counts,
-						_SpilledCounts) else sum(int(values.sum()) for _, _, values in
-						counts.values())
+					read_depth = counts.total
 					if args.verbose:
 						print("Dividing {} through by a read depth of {}.".format(
 							tracks[offset]['name'] if len(barcodes) > 0 else '',
 							read_depth))
 
-				for chrom, _ in chrom_sizes:
-					if chrom not in counts:
-						continue
-					positions, cell_ids, values = counts[chrom]
+				for chrom, positions, cell_ids, values in (counts if
+						writer._sorted_entries else _by_chromosome(counts)):
 					if args.scale_factor != 1:
 						values *= args.scale_factor
 					if read_depth is not None:

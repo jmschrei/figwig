@@ -3131,3 +3131,35 @@ def test_files_counted_beside_each_other_give_the_same_bytes(tmp_path,
 	whole = whole_file_path(tmp_path / "whole", paths, stream_sizes, monkeypatch,
 		*flags, "-t", "64", "-p", "4")
 	assert_same_values(written[-1], whole)
+
+
+@pytest.mark.parametrize("groups", [(), ("--groups", "3")])
+@pytest.mark.parametrize("listed", [True, False])
+@pytest.mark.parametrize("held", [1 << 25, 100])
+def test_barcode_counts_a_stretch_at_a_time(tmp_path, stream_sizes, monkeypatch,
+		groups, listed, held):
+	"""Counting the cells a few tiles at a time, from memory or from disk,
+	writes the values that whole chromosomes at a time do."""
+
+	import figwig._cells
+
+	rng = numpy.random.default_rng(0)
+	rows = []
+	for chrom, size in STREAM_SIZES:
+		starts = numpy.sort(rng.integers(0, size - 20, 500))
+		rows.extend((chrom, int(start), int(start) + 10, "cell{}".format(cell), 1)
+			for start, cell in zip(starts, rng.integers(0, 8, len(starts))))
+	path = str(write_intervals(tmp_path / "f.tsv.gz", rows))
+
+	flags = ["-f", "--barcode-column", "4", "-t", "64", "-p", "3", *groups]
+	if listed:
+		table = tmp_path / "cells.tsv"
+		table.write_text("barcode\n" + "".join("cell{}\n".format(k) for k in
+			range(8)))
+		flags += ["--cells", str(table)]
+
+	whole = bam2fw(tmp_path / "whole", [path], stream_sizes, *flags)
+	monkeypatch.setattr(figwig._cells, "_BUCKET_BITS", 7)
+	monkeypatch.setattr(figwig._cells, "_HELD_KEYS", held)
+	parts = bam2fw(tmp_path / "parts", [path], stream_sizes, *flags)
+	assert_same_values(whole, parts)
