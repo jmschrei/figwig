@@ -1,4 +1,4 @@
-# Converting: bw2fw, fw2bw, bam2fw, fiberbam2fw, reorder, merge, info
+# Converting: bw2fw, fw2bw, bam2fw, fiberbam2fw, reorder, merge, info, view-index
 
 ```bash
 figwig bw2fw -o k562.fw -m tracks.tsv -g hg38 -p 8 atac.+.bw atac.-.bw dnase.bw   # bigWigs -> one file
@@ -11,6 +11,7 @@ figwig fiberbam2fw -n fibers -g hg38 -p 4 fibers.bam                            
 figwig reorder k562.fw by_track.fw --order tracks                                 # or positions, -t, --groups, -l
 figwig merge -o all.fw k562.fw hepg2.fw                                           # copy files' tracks into one
 figwig info k562.fw [-b]                                                          # genome, order, tile, chromosomes, size, a track table
+figwig view-index -p 8 k562.fw hepg2.fw                                           # k562.fw.fwi, hepg2.fw.fwi: indexes for genome browsers
 ```
 
 ## Common to every command
@@ -154,3 +155,18 @@ and 0.9 GB at 256.
   index's bytes, and the bytes nothing uses (an append's leftovers, which
   `merge` drops, an appended file's old summary index among them) and any past
   the header's length (a killed append, written over by the next).
+
+## view-index
+
+Writes a view index beside each position-order file (`k562.fw.fwi`), for a viewer
+that reads ranges over HTTP or from a disk. The `.fw` is only read, and reads the
+same with or without one; figwig itself does not use it. Give many files to one
+command: it reads several at a time from `-p 8` on. The first run after an
+installation compiles for some seconds on one core.
+The index's first 8 KB open it, one request brings a region's pages (chunk
+locations; each bin's sum and largest value to within 1/256, its smallest where
+values are below 0, its bases that are not NaN; bins of 1,024 bp, or 4,096 in a sparse
+file, and coarser), one more its chunks. For a mean over the bases with data
+(methylation, splice sites), convert with `bw2fw --missing nan`. Write the input
+with `--groups 1`; groups over 64 tracks and track order are refused. An append
+makes the `.fwi` stale: run it last, or again with `--force`.

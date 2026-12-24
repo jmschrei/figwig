@@ -147,6 +147,7 @@ uninstalled.
    writing
    figwig
    format
+   view_index
    threads
    benchmarks
 
