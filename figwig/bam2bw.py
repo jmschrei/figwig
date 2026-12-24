@@ -2176,10 +2176,9 @@ def _scan_units(filename, compressed, scan, table, mode, args, bar, threads):
 
 
 def _release_freed_memory():
-	"""Have glibc give the pages of freed memory back to the system. The
-	buffers libdeflate inflates into raise the size from which it maps a
-	block of its own, so the units' keys come from heaps that otherwise keep
-	their pages once freed: several GB over 200 million fragments."""
+	"""Have glibc give the pages of freed memory back to the system. It keeps
+	those of the units' freed keys, several GB over 200 million fragments read
+	at -p 2 or more with libdeflate inflating."""
 
 	if not sys.platform.startswith('linux'):
 		return
