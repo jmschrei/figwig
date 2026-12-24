@@ -336,7 +336,7 @@ def _write_view_index(path, n_jobs=1, verbose=False):
 		with open(path, 'rb') as source:
 			if source.read(_HEADER.itemsize) != reader._identity[2]:
 				raise ValueError("{} was rewritten while it was read.".format(path))
-		os.replace(partial, target)
+		os.replace(partial, os.path.realpath(target))
 	except BaseException:
 		os.remove(partial)
 		raise

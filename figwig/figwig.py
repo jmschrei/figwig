@@ -1055,6 +1055,7 @@ class FigWigWriter:
 		order: str | None = None, append: bool = False, zooms: int | None = None,
 		summary_index: bool = False):
 		self._file = None
+		self._process = os.getpid()
 		if not isinstance(summary_index, bool):
 			raise TypeError('summary_index must be a bool.')
 		if append and summary_index:
@@ -1262,7 +1263,9 @@ class FigWigWriter:
 			self._abandon()
 
 	def __del__(self):
-		if getattr(self, '_file', None) is not None:
+		# The file is the parent's to finish where a process was forked.
+		if getattr(self, '_file', None) is not None and self._process == \
+				os.getpid():
 			if self._written:
 				warnings.warn("FigWigWriter({!r}) was never closed, and its values "
 					"were not written.".format(self.path), ResourceWarning,

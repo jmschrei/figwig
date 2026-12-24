@@ -906,7 +906,7 @@ def _bam2bw_coverage(args, chrom_sizes, cores):
 		for writer in writers.values():
 			writer.close()
 		for key, name in names.items():
-			os.replace(partials[key], name)
+			os.replace(partials[key], os.path.realpath(name))
 	except BaseException as error:
 		for writer in writers.values():
 			writer.__exit__(type(error), error, error.__traceback__)

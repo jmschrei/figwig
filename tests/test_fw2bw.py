@@ -320,3 +320,26 @@ def test_every_track_gets_its_own_file(tmp_path):
 	assert len(written) == 3
 	assert sorted(read_bigwig(p, 'chr1', [0], 1)[0, 0] for p in written) == [1,
 		2, 3]
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason="symbolic links need a "
+	"privilege on Windows")
+def test_outputs_that_are_links_are_written_through(tmp_path):
+	"""A bigWig's and a view index's temporary file is beside the file the
+	link leads to, which may be on another disk, and takes that one's place."""
+
+	for name in ('far', 'near'):
+		(tmp_path / name).mkdir()
+	path = tmp_path / 'near' / 'a.fw'
+	with FigWigWriter(path, {'chr1': 100}, ['x'], groups=1) as writer:
+		writer.write('chr1', [5], [[[3.0]]])
+	links = [tmp_path / 'near' / name for name in ('x.bw', 'a.fw.fwi')]
+	for link in links:
+		(tmp_path / 'far' / link.name).write_bytes(b'old')
+		link.symlink_to(tmp_path / 'far' / link.name)
+	main(['fw2bw', str(path), '-o', str(tmp_path / 'near'), '--force'])
+	main(['view-index', str(path), '--force'])
+	for link in links:
+		assert link.is_symlink() and (tmp_path / 'far' / link.name).read_bytes(
+			) != b'old'
+	assert sorted(os.listdir(tmp_path / 'far')) == ['a.fw.fwi', 'x.bw']

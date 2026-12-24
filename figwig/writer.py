@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import functools
 import os
@@ -528,16 +529,24 @@ def _temporary_path(path):
 	directory, base = os.path.split(os.path.realpath(path))
 	if not os.path.isdir(directory):
 		raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), directory)
-	fd, name = tempfile.mkstemp(prefix=base + '.', suffix='.partial',
+	# A name is at most 255 bytes, and this one may be given another suffix.
+	prefix = base
+	while len(os.fsencode(prefix)) > 200:
+		prefix = prefix[:-1]
+	fd, name = tempfile.mkstemp(prefix=prefix + '.', suffix='.partial',
 		dir=directory)
 	os.close(fd)
 	# mkstemp makes the file readable by its owner alone; the file is for
-	# whoever the umask lets read a file, as open() would make it.
+	# whoever could read the one it replaces, or whoever the umask lets read
+	# a new file, as open() would make it.
 	with _UMASK_LOCK:
 		mask = os.umask(0)
 		os.umask(mask)
+	mode = 0o666 & ~mask
+	with contextlib.suppress(OSError):
+		mode = os.stat(os.path.join(directory, base)).st_mode & 0o777 | 0o600
 	try:
-		os.chmod(name, 0o666 & ~mask)
+		os.chmod(name, mode)
 	except OSError:
 		pass
 	return name
@@ -636,6 +645,7 @@ class BigWigWriter:
 		zooms: int = 10, level: int = 6, engine: str = 'auto', n_jobs: int = 8):
 		self._file = None
 		self._partial = None
+		self._process = os.getpid()
 		self._failed = False
 		self._mutating = False
 		self._pool = None
@@ -663,14 +673,14 @@ class BigWigWriter:
 		self._summary_offset = 64 + 24 * self.zooms
 		self._chrom_tree_offset = self._summary_offset + 40
 
-		self._target = os.path.realpath(path)
+		self._target = os.path.realpath(os.fsdecode(path))
 		exists = os.path.exists(self._target)
 		if exists and os.path.isfile(self._target) and not os.access(self._target,
 				os.W_OK):
 			raise PermissionError(errno.EACCES, os.strerror(errno.EACCES),
 				os.fspath(path))
 		if not exists or os.path.isfile(self._target):
-			self._partial = _temporary_path(path)
+			self._partial = _temporary_path(self._target)
 		try:
 			self._file = open(self._partial or path, 'w+b')
 			self._file.write(bytes(self._chrom_tree_offset))
@@ -718,7 +728,9 @@ class BigWigWriter:
 			self._abandon()
 
 	def __del__(self):
-		if getattr(self, '_file', None) is not None:
+		# The file is the parent's to finish where a process was forked.
+		if getattr(self, '_file', None) is not None and self._process == \
+				os.getpid():
 			warnings.warn("{!r} was never closed, and its values were not "
 				"written.".format(self), ResourceWarning, stacklevel=2)
 			# It may be finalized on one of its own threads, which cannot wait
