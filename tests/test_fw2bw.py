@@ -320,3 +320,49 @@ def test_every_track_gets_its_own_file(tmp_path):
 	assert len(written) == 3
 	assert sorted(read_bigwig(p, 'chr1', [0], 1)[0, 0] for p in written) == [1,
 		2, 3]
+
+
+@pytest.mark.parametrize('flags, message', [(['-l', '77'], "level must be"),
+	(['-z', '-1'], "zooms")])
+def test_a_writer_that_cannot_be_opened_gives_its_message(tmp_path, fw, flags,
+		message):
+	out = tmp_path / 'out'
+	with pytest.raises(SystemExit, match=message):
+		main(['fw2bw', fw, '-o', str(out)] + flags)
+	assert os.listdir(out) == []
+
+
+@pytest.mark.parametrize('threads', ['1', '3'])
+def test_a_large_group_is_read_a_part_at_a_time(tmp_path, monkeypatch, threads):
+	"""The pieces of a group shrink with its tracks, and a group of more
+	tracks than are written at once takes several passes, with the bytes one
+	pass of large pieces writes."""
+
+	length, n = 5000, 23
+	path = str(tmp_path / 'many.fw')
+	values = numpy.random.default_rng(0).poisson(0.05, (1, n, length))
+	with FigWigWriter(path, {'chr1': length, 'chr2': 300}, ['t{}'.format(i) for i
+			in range(n)], groups=n, tile=64) as writer:
+		writer.write('chr1', [0], values)
+	monkeypatch.setattr(figwig.fw2bw, '_WINDOW', 128)
+
+	written, shapes = [], []
+	read = FigWigReader.read
+
+	def watched(self, *args, **kwargs):
+		out = read(self, *args, **kwargs)
+		shapes.append(out.shape)
+		return out
+
+	monkeypatch.setattr(FigWigReader, 'read', watched)
+	for name, piece_bytes, at_once in (('whole', 1 << 28, 512), ('parts', 4 *
+			128 * 3 * 8, 8)):
+		monkeypatch.setattr(figwig.fw2bw, '_PIECE_BYTES', piece_bytes)
+		monkeypatch.setattr(figwig.fw2bw, '_TRACKS_AT_ONCE', at_once)
+		shapes.clear()
+		main(['fw2bw', path, '-o', str(tmp_path / name), '-p', threads])
+		written.append({f: (tmp_path / name / f).read_bytes() for f in
+			os.listdir(tmp_path / name)})
+	assert max(shape[1] for shape in shapes) == 8
+	assert max(numpy.prod(shape) * 4 for shape in shapes) <= 4 * 128 * 3 * 8
+	assert len(written[0]) == n + 1 and written[0] == written[1]

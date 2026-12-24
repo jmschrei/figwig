@@ -15,16 +15,17 @@ as one track per cell instead, named by its barcode, the cells listed by
 `--cells` with their attributes or every barcode in the file.
 """
 
-import argparse
 import collections
 import importlib.util
 import itertools
 import os
 import sys
 import tempfile
+import zlib
 
 import numpy
 
+from ._tables import _check_folder
 from ._tables import _exit
 from ._tables import _match_rows
 from ._tables import _read_table
@@ -44,8 +45,9 @@ _EXTENSIONS = ('.bam', '.sam', '.cram', '.tsv.gz', '.tsv', '.bed.gz', '.bed')
 
 def _parser(prog):
 	from .bam2bw import _input_arguments
+	from .bam2bw import _Parser
 
-	parser = argparse.ArgumentParser(prog=prog, description="Convert SAM/BAM/CRAM "
+	parser = _Parser(prog=prog, description="Convert SAM/BAM/CRAM "
 		"files of reads, or BED/tsv files of fragments, into one figwig file of "
 		"per-base counts, with a track per strand of each file.")
 	_input_arguments(parser)
@@ -520,6 +522,10 @@ def _refuse_chromosome(args, chrom_sizes, tracks, groups, piece, pieces):
 				in columns))
 
 
+def _not_written(args, error):
+	return "{}.fw could not be written: {}".format(args.name, error.strerror)
+
+
 def _refuse_left_out(args, chrom_sizes, lines):
 	"""Raise ValueError for the first file of which nothing is on a chromosome
 	of the sizes, given `lines` per file as bam2bw.read_files gives them."""
@@ -548,6 +554,7 @@ def _check_bam_headers(filenames, chrom_sizes):
 	"""
 
 	from .bam2bw import _ALIGNMENT_EXTENSIONS
+	from .bam2bw import _quiet_cram
 
 	lengths = dict(chrom_sizes)
 	problems = []
@@ -555,7 +562,8 @@ def _check_bam_headers(filenames, chrom_sizes):
 		if not filename.endswith(_ALIGNMENT_EXTENSIONS):
 			continue
 		import pysam
-		with pysam.AlignmentFile(filename, check_sq=False) as handle:
+		with _quiet_cram(filename), pysam.AlignmentFile(filename, check_sq=False
+				) as handle:
 			header = list(zip(handle.references, handle.lengths))
 		if len(header) == 0:
 			continue
@@ -581,7 +589,9 @@ def _check_bam_headers(filenames, chrom_sizes):
 
 def main(argv=None, prog='figwig bam2fw'):
 	from .bam2bw import _check_filenames
+	from .bam2bw import _corrupt_gzip
 	from .bam2bw import _cores
+	from .bam2bw import _losses
 	from .bam2bw import _REQUIRED
 	from .bam2bw import _tqdm
 	from .bam2bw import read_chrom_sizes
@@ -599,6 +609,7 @@ def main(argv=None, prog='figwig bam2fw'):
 	try:
 		if not args.force:
 			_refuse_existing(args.name + '.fw', '--force')
+		_check_folder(args.name)
 		_check_filenames(args)
 		for filename in args.filename:
 			if not os.path.isfile(filename):
@@ -638,7 +649,10 @@ def main(argv=None, prog='figwig bam2fw'):
 	# Sorted BAM and fragments files are counted in a window that slides along
 	# each chromosome, in memory that does not grow with the reads.
 	from ._window import bam2fw_window
-	lines = bam2fw_window(args, chrom_sizes, cores, tracks, groups)
+	try:
+		lines = bam2fw_window(args, chrom_sizes, cores, tracks, groups)
+	except OSError as e:
+		raise _exit(prog, _not_written(args, e))
 	if lines is not None:
 		_warn_left_out(args, prog, chrom_sizes, lines)
 		return
@@ -651,6 +665,8 @@ def main(argv=None, prog='figwig bam2fw'):
 		lines = bam2fw_counts(args, chrom_sizes, cores, tracks, groups)
 	except ValueError as e:
 		raise _exit(prog, e)
+	except OSError as e:
+		raise _exit(prog, _not_written(args, e))
 	if lines:
 		_warn_left_out(args, prog, chrom_sizes, lines)
 		return
@@ -662,6 +678,8 @@ def main(argv=None, prog='figwig bam2fw'):
 		_refuse_left_out(args, chrom_sizes, lines)
 	except (ValueError, TypeError, OSError, EOFError) as e:
 		raise _exit(prog, e)
+	except zlib.error as e:
+		raise _exit(prog, _corrupt_gzip(args.filename, e))
 	if args.verbose:
 		print("\n" * len(args.filename))
 	_warn_left_out(args, prog, chrom_sizes, lines)
@@ -669,6 +687,7 @@ def main(argv=None, prog='figwig bam2fw'):
 	files, discarded = _trim_counts(reads, chrom_sizes, args.unstranded,
 		args.coverage)
 	del reads
+	discarded = _losses(discarded)
 	if len(discarded) > 0:
 		print("{} entries fell outside the provided chromosome sizes and were "
 			"discarded ({}).".format(sum(discarded.values()), ", ".join(

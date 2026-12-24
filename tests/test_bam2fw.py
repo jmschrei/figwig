@@ -9,6 +9,7 @@ file alone, under the same options.
 """
 
 import argparse
+import errno
 import gzip
 import os
 import sys
@@ -3253,3 +3254,125 @@ def test_a_value_refused_names_the_track_of_the_whole_chromosome(tmp_path,
 
 	message = str(error.value) + capsys.readouterr().err
 	assert "early" in message and "late" not in message
+
+
+def both_commands(tmp_path, *flags):
+	"""The arguments of each counting command with `flags` and an output."""
+
+	return [[command, *flags, "-n", str(tmp_path / command)] for command in
+		("bam2bw", "bam2fw")]
+
+
+def run_command(argv):
+	if argv[0] == "bam2bw":
+		main_of = figwig.__main__.main
+		main_of(argv, fast_exit=False)
+	else:
+		main(argv)
+
+
+def test_a_shift_of_minus_three_is_a_value(tmp_path, sizes):
+	path = str(write_bam(tmp_path / "r.bam", BAM_CHROM_SIZES, READS))
+	spaced = bam2fw(tmp_path / "spaced", [path], sizes, "-ps", "-3", "-ns", "-3")
+	joined = bam2fw(tmp_path / "joined", [path], sizes, "-ps=-3", "-ns=-3")
+	for chrom, length in CHROM_SIZES:
+		numpy.testing.assert_array_equal(FigWigReader(spaced).read(chrom, [0],
+			length), FigWigReader(joined).read(chrom, [0], length))
+
+
+@pytest.mark.parametrize("flags", [[], ["-c"]])
+def test_a_fragments_file_cut_between_blocks_is_warned_of(tmp_path, sizes,
+		capsys, flags):
+	"""Each block before the cut reads as a whole file of its own, so nothing
+	but the missing end block tells that the rest is gone."""
+
+	import pysam
+
+	lines = "".join("chr1\t{}\t{}\n".format(a, a + 40) for a in range(0, 900, 3))
+	path = str(tmp_path / "f.tsv.gz")
+	with pysam.BGZFile(path, "wb") as handle:
+		handle.write(lines.encode())
+	whole = Path(path).read_bytes()
+	for command in both_commands(tmp_path, path, "-s", sizes, "-u", *flags):
+		run_command(command)
+	assert "cut short" not in capsys.readouterr().err
+
+	Path(path).write_bytes(whole[:-28])
+	for command in both_commands(tmp_path / "cut", path, "-s", sizes, "-u",
+			*flags):
+		(tmp_path / "cut").mkdir(exist_ok=True)
+		run_command(command)
+		err = capsys.readouterr().err
+		assert "warning: {} ends without the empty block".format(path) in err
+
+
+def test_a_corrupt_gzip_file_is_a_message(tmp_path, sizes):
+	import pysam
+
+	rng = numpy.random.default_rng(0)
+	path = str(tmp_path / "f.tsv.gz")
+	with pysam.BGZFile(path, "wb") as handle:
+		for a in rng.integers(0, 900, 20_000):
+			handle.write("chr1\t{}\t{}\n".format(a, a + 40).encode())
+	data = bytearray(Path(path).read_bytes())
+	for at in range(30, 60):
+		data[at] ^= 0xFF
+	Path(path).write_bytes(bytes(data))
+	for command in both_commands(tmp_path, path, "-s", sizes, "-u"):
+		with pytest.raises(SystemExit) as info:
+			run_command(command)
+		assert "f.tsv.gz" in str(info.value)
+
+
+def test_coverage_that_loses_nothing_says_nothing(tmp_path, sizes, capsys):
+	path = str(write_bam(tmp_path / "r.bam", CHROM_SIZES, [("chr1", 100, 20,
+		False), ("chr2", 100, 20, False)]))
+	for command in both_commands(tmp_path, path, "-s", sizes, "-c"):
+		run_command(command)
+		assert "fell outside" not in capsys.readouterr().out
+
+
+def test_a_cram_without_an_index_prints_nothing(tmp_path, sizes):
+	path = as_cram(str(write_bam(tmp_path / "r.bam", BAM_CHROM_SIZES, READS)))
+	for command in both_commands(tmp_path, path, "-s", sizes):
+		result = subprocess.run([sys.executable, "-m", "figwig", *command],
+			env=ENV, capture_output=True, text=True, timeout=600)
+		assert result.returncode == 0 and "cram_index_load" not in result.stderr
+
+
+@pytest.mark.parametrize("kind", ["bam", "tsv"])
+def test_a_full_disk_is_not_tried_again(tmp_path, sizes, monkeypatch, kind):
+	"""The reader that meets it stops: another would read the files again, all
+	in memory, to fail on the same disk."""
+
+	if kind == "bam":
+		path = str(write_bam(tmp_path / "r.bam", BAM_CHROM_SIZES, READS))
+	else:
+		path = str(write_intervals(tmp_path / "r.tsv.gz", INTERVALS))
+
+	def full(self, *args, **kwargs):
+		self._abandon()
+		raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+	def read(*args, **kwargs):
+		raise AssertionError("the input was read again")
+
+	monkeypatch.setattr(figwig.bam2fw.FigWigWriter, "close", full)
+	monkeypatch.setattr(figwig.bam2bw, "read_files", read)
+	with pytest.raises(SystemExit, match="out.fw could not be written: No space"):
+		bam2fw(tmp_path, [path], sizes)
+	assert not list(tmp_path.glob("*.fw*"))
+
+
+def test_a_missing_output_folder_is_named_before_reading(tmp_path, sizes,
+		monkeypatch):
+	path = str(write_bam(tmp_path / "r.bam", BAM_CHROM_SIZES, READS))
+
+	def read(*args, **kwargs):
+		raise AssertionError("the input was read")
+
+	monkeypatch.setattr(figwig.bam2bw, "read_files", read)
+	for command in ("bam2bw", "bam2fw"):
+		with pytest.raises(SystemExit, match="absent does not exist"):
+			run_command([command, path, "-s", sizes, "-n", str(tmp_path / "absent"
+				/ "x")])

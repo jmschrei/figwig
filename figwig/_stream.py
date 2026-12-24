@@ -47,6 +47,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy
 
+from ._tables import _is_full
 from .bam2bw import _IV_KEY_OFFSET
 from .bam2bw import _IV_KEY_SHIFT
 from .bam2bw import _IV_KEY_STEP
@@ -56,6 +57,7 @@ from .bam2bw import _iter_blocks
 from .bam2bw import _iter_units
 from .bam2bw import _jit
 from .bam2bw import _left_out
+from .bam2bw import _losses
 from .bam2bw import _plan
 from .bam2bw import _tally
 from .bam2bw import _tqdm
@@ -670,6 +672,10 @@ def bam2fw_counts(args, chrom_sizes, cores, tracks, groups):
 		except _NothingKept:
 			raise
 		except Exception as e:
+			# Every reader writes the output to the same disk, but only this
+			# one spills to a temporary folder.
+			if not spill and _is_full(e):
+				raise
 			# Anything this raises that the per-line reader would raise too is
 			# raised again there, with its message.
 			if args.verbose:
@@ -688,6 +694,7 @@ def bam2fw_counts(args, chrom_sizes, cores, tracks, groups):
 				print("{} encountered in input but not in FASTA/chrom sizes.".format(
 					chrom))
 		print("\n" * len(args.filename))
+	lost = _losses(lost)
 	if len(lost) > 0:
 		print("{} entries fell outside the provided chromosome sizes and were "
 			"discarded ({}).".format(sum(lost.values()), ", ".join(

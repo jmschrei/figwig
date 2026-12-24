@@ -25,11 +25,13 @@ from .bam2bw import _cores
 from ._tables import _exit
 from ._tables import _refuse_existing
 from ._tables import _write_table
-from .figwig import _temporary_path
+from .writer import _temporary_path
 from .figwig import FigWigReader
 from .writer import BigWigWriter
 
 _PIECE = 1 << 22
+_PIECE_BYTES = 1 << 29  # a piece of a group of many tracks, about
+_TRACKS_AT_ONCE = 512  # bigWigs of a group open at once, at most
 _AHEAD = 2  # pieces of a group whose bigWigs are being written at once, at most
 _WINDOW = 1 << 16
 
@@ -150,7 +152,8 @@ def _convert(path, directory, ids, zooms=0, level=6, n_jobs=1, verbose=False,
 	# bigWig under a final name.
 	paths, partials = {}, {}
 	reading = ThreadPoolExecutor(1)
-	for g, members in by_group.items():
+	for g, members in [(g, every[k:k + _TRACKS_AT_ONCE]) for g, every
+			in by_group.items() for k in range(0, len(every), _TRACKS_AT_ONCE)]:
 		writers, lanes, ahead = {}, {}, collections.deque()
 		pool, threads = None, []
 		try:
@@ -185,9 +188,11 @@ def _convert(path, directory, ids, zooms=0, level=6, n_jobs=1, verbose=False,
 					dtype='float32', n_jobs=n_jobs)
 
 			# Each piece is read while the one before it is written.
-			pieces = [(chrom, numpy.arange(a, min(length, a + _PIECE), int(min(
+			size = min(_PIECE, max(1, _PIECE_BYTES // (4 * len(members) *
+				_WINDOW)) * _WINDOW)
+			pieces = [(chrom, numpy.arange(a, min(length, a + size), int(min(
 				_WINDOW, length))), int(min(_WINDOW, length))) for chrom, length in
-				chrom_sizes for a in range(0, length, _PIECE)]
+				chrom_sizes for a in range(0, length, size)]
 			future = reading.submit(read, pieces[0]) if pieces else None
 			told = False
 			for k, piece in enumerate(pieces):
@@ -209,16 +214,16 @@ def _convert(path, directory, ids, zooms=0, level=6, n_jobs=1, verbose=False,
 			for writer in writers.values():
 				writer.close()
 			for i in members:
-				os.replace(partials[i], paths[i])
+				os.replace(partials[i], os.path.realpath(paths[i]))
 		except BaseException as error:
 			reading.shutdown()
 			for lane in threads:
 				lane.shutdown(cancel_futures=True)
 			for writer in writers.values():
 				writer.__exit__(type(error), error, error.__traceback__)
-			for i in members:
+			for partial in partials.values():
 				try:
-					os.remove(partials[i])
+					os.remove(partial)
 				except OSError:
 					pass
 			raise

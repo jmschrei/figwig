@@ -25,6 +25,7 @@ from .bam2bw import _cores
 from ._tables import _exit
 from ._tables import _match_rows
 from ._tables import _refuse_existing
+from ._tables import _refuse_input
 from ._tables import _read_table
 from ._tables import _track_name
 from .bigwig import BigWigReader
@@ -137,7 +138,13 @@ def _shared_chrom_sizes(readers, sizes=None):
 	if sizes is not None:
 		if isinstance(sizes, (str, os.PathLike)):
 			from .bam2bw import read_chrom_sizes
-			chrom_sizes = read_chrom_sizes(sizes)
+			try:
+				chrom_sizes = read_chrom_sizes(sizes)
+			except ImportError:
+				raise ValueError("reading the sizes from a FASTA file needs "
+					"pyfaidx, from figwig's bam2bw extra: pip install "
+					"'figwig[bam2bw]'. A chrom.sizes or .fai file needs nothing "
+					"more.")
 		else:
 			chrom_sizes = list(dict(sizes).items())
 		lengths = dict(chrom_sizes)
@@ -300,6 +307,7 @@ def main(argv=None, prog='figwig bw2fw'):
 		else:
 			if args.missing is None:
 				args.missing = 0.0
+			_refuse_input(args.output, args.bigwig + [args.metadata, args.sizes])
 			if not args.force:
 				_refuse_existing(args.output, "--append adds tracks to it, and --force")
 			chrom_sizes = _shared_chrom_sizes(readers, args.sizes)

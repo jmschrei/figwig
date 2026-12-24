@@ -322,6 +322,27 @@ def test_a_base_named_twice_is_placed_once(tmp_path, capsys):
 	assert "names a base twice" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("block", ["C+21839?,0,0;", "C+76792.,0,0;", "N+17802,0,0;"])
+def test_a_numeric_code_is_one_code(tmp_path, capsys, block):
+	"""A ChEBI number names one modification, so its calls take one ML value
+	each and the blocks after it keep their own."""
+
+	read = Read("chebi", 0, 300, [(20, "M")], seed=2, molecule="CA" * 10,
+		write_mm=False)
+	read.mm = block + "A+a?,0,0,0,0;C+m?,3,0;"
+	read.ml = [1, 2, 200, 201, 202, 203, 11, 12]
+	path = tmp_path / "chebi.bam"
+	write_reads(path, [read])
+	with pysam.AlignmentFile(path) as handle:
+		calls = next(handle).modified_bases
+	reader = FigWigReader(convert(tmp_path, path))
+	assert track_values(reader, "chebi", "m6a") == {300 + s: p for s, p in
+		calls[("A", 0, "a")]} == {301: 200, 303: 201, 305: 202, 307: 203}
+	assert track_values(reader, "chebi", "cpg") == {300 + s: p for s, p in
+		calls[("C", 0, "m")]} == {306: 11, 308: 12}
+	assert "warning" not in capsys.readouterr().err
+
+
 def test_several_files_and_a_metadata_table(tmp_path, reads):
 	first, second = tmp_path / "a.bam", tmp_path / "b.bam"
 	write_reads(first, reads[:4])
@@ -393,6 +414,16 @@ def test_errors(tmp_path, bam, reads, capsys):
 	figwig.fiberbam2fw.main(["-n", str(tmp_path / "e"), str(bam)])
 	refused(bam, match="--force")
 	capsys.readouterr()
+
+
+@pytest.mark.parametrize("tile", ["0", "-1", "1000"])
+def test_a_bad_tile_is_refused_before_a_read_is_parsed(tmp_path, bam, monkeypatch, tile):
+	def scan(*args, **kwargs):
+		raise AssertionError("the BAM was read")
+
+	monkeypatch.setattr(figwig.fiberbam2fw, "_scan", scan)
+	with pytest.raises(SystemExit, match="tile must be a power of two"):
+		figwig.fiberbam2fw.main(["-n", str(tmp_path / "t"), "-t", tile, str(bam)])
 
 
 def test_command_line(tmp_path, bam, reads):

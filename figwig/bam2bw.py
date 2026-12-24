@@ -48,6 +48,7 @@ import collections
 import contextlib
 import importlib.util
 
+from ._tables import _check_folder
 from .bigwig import _cpu_count
 from .writer import BigWigWriter
 
@@ -2572,7 +2573,8 @@ def _extract_reads(args, chrom_sizes, idx, threads=1):
 		if mode == "rc":
 			options = dict(format_options=[_CRAM_FIELDS], threads=max(1, min(
 				threads - 1, _CRAM_THREADS)))
-		bam = pysam.AlignmentFile(filename, mode, **options)
+		with _quiet_cram(filename):
+			bam = pysam.AlignmentFile(filename, mode, **options)
 
 		if mode == "rb" and not args.mate_pairs:
 			mapped = count_bam_reads(bam, filename, chrom_sizes, pos_reads,
@@ -2944,11 +2946,57 @@ def _left_out(filename, sizes, chrom_sizes, lines):
 	return message, n == total
 
 
+def _losses(discarded):
+	"""The chromosomes that lost entries, of the numbers each lost."""
+
+	return {chrom: count for chrom, count in discarded.items() if count > 0}
+
+
+def _corrupt_gzip(filenames, error):
+	"""The message for a gzip file among `filenames` that zlib cannot inflate."""
+
+	names = [name for name in filenames if name.endswith(".gz")]
+	return "{} cannot be decompressed, so it is damaged: {}".format(names[0] if
+		len(names) == 1 else "one of " + ", ".join(names), error)
+
+
+@contextlib.contextmanager
+def _quiet_cram(filename):
+	"""Open a CRAM file without htslib's message that it has no index, which
+	reading it from its start does not need."""
+
+	if not filename.endswith(".cram"):
+		yield
+		return
+
+	import pysam
+
+	before = pysam.set_verbosity(0)
+	try:
+		yield
+	finally:
+		pysam.set_verbosity(before)
+
+
 def _warn_left_out(args, prog, chrom_sizes, lines):
 	"""Print _left_out's message for each file, given `lines` per file as
-	read_files gives them, as a warning on stderr."""
+	read_files gives them, as a warning on stderr, and one for each BGZF file
+	of intervals that lacks its end block, whose blocks up to a cut read as a
+	whole file does."""
+
+	from ._cells import _check_bgzf_end
+	from ._cells import _is_bgzf
 
 	for filename, file_lines in zip(args.filename, lines):
+		if filename.endswith((".tsv.gz", ".bed.gz")) and os.path.isfile(filename
+				) and _is_bgzf(filename):
+			try:
+				_check_bgzf_end(filename)
+			except ValueError as e:
+				# One that goes on as plain gzip members needs no end block.
+				if _is_bgzf(filename, throughout=True):
+					print("{}: warning: {}".format(prog, str(e).replace("so it was cut",
+						"so it may have been cut")), file=sys.stderr)
 		message, _ = _left_out(filename, args.sizes, chrom_sizes, file_lines)
 		if message is not None:
 			print("{}: warning: {}".format(prog, message), file=sys.stderr)
@@ -3069,6 +3117,7 @@ def main(argv=None, prog='figwig bam2bw', fast_exit=False):
 			"'figwig[bam2bw]'").format(prog, ', '.join(missing)))
 
 	_check_filenames(args)
+	_check_folder(args.name)
 	chrom_sizes = read_chrom_sizes(args.sizes)
 	tqdm = _tqdm(args.verbose)
 
@@ -3156,6 +3205,7 @@ def main(argv=None, prog='figwig bam2bw', fast_exit=False):
 			if read_depth is not None:
 				read_depth += int(reads_[chrom][1].sum())
 
+	discarded = _losses(discarded)
 	if len(discarded) > 0:
 		print("{} entries fell outside the provided chromosome sizes and were discarded ({}).".format(
 			sum(discarded.values()), ", ".join("{}: {}".format(chrom, count)

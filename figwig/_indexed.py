@@ -31,6 +31,7 @@ from .bam2bw import _bgzf_kernel
 from .bam2bw import _KEY_SHIFT
 from .bam2bw import _inflate_bgzf
 from .bam2bw import _inflate_engine
+from .bam2bw import _losses
 from .bam2fw import _RUN_SPACING
 
 
@@ -832,10 +833,12 @@ def _mapped_and_missing(files, chrom_sizes):
 		name not in named}) for f in files]
 
 
-def _discarded_line(discarded):
-	return ("{} entries fell outside the provided chromosome sizes and were "
-		"discarded ({}).".format(sum(discarded.values()), ", ".join("{}: {}"
-		.format(chrom, count) for chrom, count in discarded.items())))
+def _print_discarded(discarded):
+	discarded = _losses(discarded)
+	if len(discarded) > 0:
+		print("{} entries fell outside the provided chromosome sizes and were "
+			"discarded ({}).".format(sum(discarded.values()), ", ".join("{}: {}"
+			.format(chrom, count) for chrom, count in discarded.items())))
 
 
 def _shares(cores):
@@ -859,7 +862,7 @@ def _bam2bw_coverage(args, chrom_sizes, cores):
 
 	from .bam2bw import _LEVEL
 	from .bam2bw import write_counts
-	from .figwig import _temporary_path
+	from .writer import _temporary_path
 	from .writer import BigWigWriter
 
 	if cores < _MIN_CORES or not all(os.path.isfile(name) for name in
@@ -890,7 +893,7 @@ def _bam2bw_coverage(args, chrom_sizes, cores):
 			strands, discarded, read_depth = _indexed_coverage(files, chrom_sizes,
 				args, cores if cores > 1 else 0)
 			_report_missing(files, chrom_sizes, args)
-			print(_discarded_line(discarded))
+			_print_discarded(discarded)
 			open_bigwigs(cores)
 			if args.verbose:
 				print("Dividing through by a read depth of {}.".format(read_depth))
@@ -906,7 +909,7 @@ def _bam2bw_coverage(args, chrom_sizes, cores):
 		for writer in writers.values():
 			writer.close()
 		for key, name in names.items():
-			os.replace(partials[key], name)
+			os.replace(partials[key], os.path.realpath(name))
 	except BaseException as error:
 		for writer in writers.values():
 			writer.__exit__(type(error), error, error.__traceback__)
@@ -918,7 +921,7 @@ def _bam2bw_coverage(args, chrom_sizes, cores):
 		raise
 	if not args.read_depth:
 		_report_missing(files, chrom_sizes, args)
-		print(_discarded_line(discarded))
+		_print_discarded(discarded)
 	return _mapped_and_missing(files, chrom_sizes)
 
 
@@ -963,7 +966,7 @@ def _bam2fw_coverage(args, chrom_sizes, cores, tracks, groups):
 		discarded = {chrom: sum(r[1][chrom] for r in results) for chrom, _ in
 			chrom_sizes}
 		_report_missing(files, chrom_sizes, args)
-		print(_discarded_line(discarded))
+		_print_discarded(discarded)
 		with writer_for() as writer:
 			writer._copies = False
 			for k, (strands, _, depth) in enumerate(results):
@@ -1036,7 +1039,7 @@ def _bam2fw_coverage(args, chrom_sizes, cores, tracks, groups):
 	except _Fallback:
 		return None
 	_report_missing(files, chrom_sizes, args)
-	print(_discarded_line(discarded))
+	_print_discarded(discarded)
 	return lines
 
 

@@ -21,13 +21,15 @@ import os
 import sys
 import argparse
 import importlib.util
+import zlib
 
 
 def _parser():
 	from . import __version__
 
 	parser = argparse.ArgumentParser(prog='figwig',
-		description='The commands of figwig, a reader and writer of bigWig files.')
+		description='The commands of figwig, readers and writers of bigWig and '
+		'figwig files.')
 	parser.add_argument('--version', action='version',
 		version='figwig {}'.format(__version__))
 
@@ -58,7 +60,7 @@ def _parser():
 	install = commands.add_parser('install-skill', help="Install figwig's "
 		"Claude Code skill into a skills directory.", description="Copy "
 		"figwig's Claude Code skill, which teaches a coding agent how to read "
-		"and write bigWigs with figwig, into DIRECTORY/figwig.")
+		"and write bigWig and figwig files, into DIRECTORY/figwig.")
 	install.add_argument('-d', '--directory', default=None, help="The skills "
 		"directory to install into. Default is ~/.claude/skills.")
 	install.add_argument('--symlink', action='store_true', help="Link to the "
@@ -110,6 +112,9 @@ def _main(argv=None, fast_exit=True):
 		# gzip raises EOFError for a file that is cut short.
 		except (ValueError, TypeError, OSError, EOFError) as e:
 			raise SystemExit("figwig bam2bw: {}".format(e))
+		except zlib.error as e:
+			raise SystemExit("figwig bam2bw: {}".format(bam2bw._corrupt_gzip(
+				args.filename, e)))
 		return
 	if len(argv) > 0 and argv[0] == 'bam2fw':
 		from . import bam2fw
@@ -149,7 +154,7 @@ def _main(argv=None, fast_exit=True):
 		from . import install_skill
 		try:
 			install_skill.run(args)
-		except OSError as e:
+		except (ValueError, OSError) as e:
 			raise SystemExit("figwig install-skill: {}".format(e))
 
 
