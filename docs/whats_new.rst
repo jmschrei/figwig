@@ -50,6 +50,8 @@ Writing
 
 	- ``figwig bam2fw`` counts BED/tsv files of fragments whose lines are grouped by chromosome a chromosome at a time, with or without ``-c``, and ``--barcode-column`` keeps a large file's keys in ``TMPDIR``, where it held every fragment until the file ended, about 47 bytes each at the peak at ``-p 8``. On 200 million fragments at ``-p 8``, peak memory is 1.7 GB instead of 9.2 GB and the run takes 5.1 s instead of 7.3 s; with ``-c``, 2.3 GB instead of 9.8 GB in about the same time; with ``--barcode-column``, 4.2 GB instead of 14.7 GB, where memory still grows with the fragments. The file is the same bytes. Without ``--barcode-column``, a ``-s`` of more than 5,000 sequences is read as before, as are other inputs.
 
+	- ``figwig bam2fw`` counts BAM files and BED/tsv fragments files sorted by chromosome and start in a window that slides along each chromosome, counts several of them at once, and with ``--barcode-column`` counts and writes 4 Mb of the genome at a time, so that memory no longer grows with the reads. BGZF fragments files are inflated with libdeflate. A 12 GB BAM at ``-p 8`` peaks at 0.57 GB instead of 3.7 GB; six BAMs at ``-p 8`` take 3.8 s and 0.93 GB instead of 4.6 s and 2.3 GB; 200 million fragments with ``--barcode-column`` at ``-p 8`` peak at 0.82 GB instead of 4.3 GB. On one thread, six BAMs take 28 s instead of 25 s. The values and messages are the same; the files' bytes may differ.
+
 Converters and commands
 -----------------------
 

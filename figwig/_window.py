@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait
 
 import numpy
 
@@ -252,8 +253,9 @@ def _kernels():
 	"""_add_keys, _gather, _add_events and _gather_runs compiled with numba."""
 
 	if not _compiled:
-		_compiled.extend([_jit(func) for func in (_add_keys, _gather,
-			_add_events, _gather_runs)])
+		# Set at once: files counted beside each other may both come here.
+		_compiled[:] = [_jit(func) for func in (_add_keys, _gather,
+			_add_events, _gather_runs)]
 
 	return _compiled
 
@@ -623,7 +625,10 @@ def _count_fragments(filename, args, chrom_sizes, window, cores, bar):
 			missing, tables, chroms):
 		window.push(keys)
 
-	return _tally(tables)
+	# The names not in the sizes, in the order the file gives them, as the
+	# other readers list them.
+	total, left_out = _tally(tables)
+	return total, {chrom: left_out[chrom] for chrom in dict.fromkeys(missing)}
 
 
 def bam2fw_window(args, chrom_sizes, cores, tracks, groups):
@@ -756,7 +761,16 @@ def bam2fw_window(args, chrom_sizes, cores, tracks, groups):
 				order = sorted(range(n_files), key=lambda k: -os.path.getsize(
 					args.filename[k]))
 				with ThreadPoolExecutor(at_once) as pool:
-					pending = {k: pool.submit(count_part, k, parts[k]) for k in order}
+					try:
+						pending = {k: pool.submit(count_part, k, parts[k]) for k in
+							order}
+						wait(pending.values())
+					except BaseException:
+						# Ctrl-C reaches this thread alone: stop the others
+						# before their folder goes.
+						stop.set()
+						pool.shutdown(wait=True, cancel_futures=True)
+						raise
 				failed = [e for e in (pending[k].exception() for k in range(n_files))
 					if e is not None]
 				if failed:

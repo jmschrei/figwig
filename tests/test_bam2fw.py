@@ -12,6 +12,7 @@ import argparse
 import gzip
 import os
 import sys
+import time
 import subprocess
 
 from pathlib import Path
@@ -3163,3 +3164,34 @@ def test_barcode_counts_a_stretch_at_a_time(tmp_path, stream_sizes, monkeypatch,
 	monkeypatch.setattr(figwig._cells, "_HELD_KEYS", held)
 	parts = bam2fw(tmp_path / "parts", [path], stream_sizes, *flags)
 	assert_same_values(whole, parts)
+
+
+@pytest.mark.parametrize("flags", [(), ("-c",)])
+def test_files_counted_at_once_on_a_cold_start_use_the_window(tmp_path,
+		stream_sizes, monkeypatch, flags):
+	"""Two files whose threads both reach the kernels first are still counted
+	in the window."""
+
+	paths = [str(write_intervals(tmp_path / "f{}.bed".format(k), stream_rows(k)))
+		for k in range(2)]
+	monkeypatch.setattr(figwig._window, "_compiled", [])
+	jit = figwig._window._jit
+
+	def slow_jit(func):
+		time.sleep(0.05)
+		return jit(func)
+
+	monkeypatch.setattr(figwig._window, "_jit", slow_jit)
+
+	used = []
+	original = figwig._window.bam2fw_window
+
+	def spy_window(*args):
+		lines = original(*args)
+		used.append(lines is not None)
+		return lines
+
+	monkeypatch.setattr(figwig._window, "bam2fw_window", spy_window)
+	bam2fw(tmp_path, paths, stream_sizes, "-t", "64", "-p", "4", *flags)
+
+	assert used == [True]
