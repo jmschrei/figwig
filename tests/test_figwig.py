@@ -6064,3 +6064,343 @@ def test_a_writer_opened_by_a_relative_path_keeps_it_after_chdir(tmp_path,
 	writer.close()
 	assert os.path.exists(tmp_path / 'a.fw')
 	assert os.listdir(tmp_path / 'sub') == []
+
+
+def append_target(path):
+	"""A small file to append to, and its bytes."""
+
+	with FigWigWriter(path, {'chr1': 4096}, ['base'], tile=64) as writer:
+		writer.write('chr1', [0], numpy.arange(4096)[None, None])
+	with open(path, 'rb') as handle:
+		return handle.read()
+
+
+def test_an_append_that_starts_as_another_ends_loses_no_tracks(tmp_path,
+		monkeypatch):
+	"""A writer that read the file before another append closed would go on
+	from its old length, over the other's chunks and tables."""
+
+	path = str(tmp_path / 'a.fw')
+	append_target(path)
+	lock = figwig.figwig._lock_for_appending
+
+	def after_another(handle, given):
+		monkeypatch.setattr(figwig.figwig, '_lock_for_appending', lock)
+		with FigWigWriter(path, None, ['first'], append=True) as writer:
+			writer.write('chr1', [0], numpy.ones((1, 1, 4096)))
+		lock(handle, given)
+
+	monkeypatch.setattr(figwig.figwig, '_lock_for_appending', after_another)
+	with pytest.raises(ValueError, match="changed as this writer opened it"):
+		FigWigWriter(path, None, ['second'], append=True)
+	with FigWigWriter(path, None, ['second'], append=True) as writer:
+		writer.write('chr1', [0], numpy.full((1, 1, 4096), 2))
+
+	reader = FigWigReader(path, verify=True)
+	assert [track['name'] for track in reader.tracks] == ['base', 'first',
+		'second']
+	y = reader.read('chr1', [0], 4096)[0]
+	numpy.testing.assert_array_equal(y, [numpy.arange(4096), numpy.ones(4096),
+		numpy.full(4096, 2)])
+
+
+def test_a_refused_append_lets_go_of_the_file(tmp_path):
+	path = str(tmp_path / 'a.fw')
+	before = append_target(path)
+	with pytest.raises(ValueError, match="base") as info:
+		FigWigWriter(path, None, ['base'], append=True)
+	with FigWigWriter(path, None, ['other'], append=True) as writer:
+		writer.write('chr1', [0], numpy.ones((1, 1, 4096)))
+	assert info.value is not None and len(FigWigReader(path).tracks) == 2
+	assert len(before) < os.path.getsize(path)
+
+
+class FailingFile:
+	"""A file whose method `name` raises once `armed(self)` says so."""
+
+	def __init__(self, handle, name, armed):
+		self.handle, self.name, self.armed = handle, name, armed
+
+	def __getattr__(self, name):
+		method = getattr(self.handle, name)
+		if name != self.name:
+			return method
+
+		def failing(*args):
+			if self.armed(self.handle, *args):
+				raise OSError(28, "No space left on device")
+			return method(*args)
+		return failing
+
+
+@pytest.mark.parametrize('n_jobs', [1, 2])
+def test_an_append_whose_header_may_be_written_is_not_cut_back(tmp_path,
+		n_jobs):
+	"""Once the new header may be on disk, cutting the file to its old length
+	would leave a header over missing tables."""
+
+	path = str(tmp_path / 'a.fw')
+	append_target(path)
+	writer = FigWigWriter(path, None, ['more'], append=True, n_jobs=n_jobs)
+	writer.write('chr1', [0], numpy.ones((1, 1, 4096)))
+
+	def armed(handle):
+		# The flush after the header, which is 128 bytes, is written first.
+		if handle.tell() == 128:
+			handle.flush()
+			return True
+		return False
+
+	writer._file = FailingFile(writer._file, 'flush', armed)
+	with pytest.raises(OSError, match="No space left"):
+		writer.close()
+	y = FigWigReader(path, verify=True).read('chr1', [0], 4096, tracks='base')
+	numpy.testing.assert_array_equal(y[0], numpy.arange(4096))
+	with pytest.raises(ValueError, match="nothing was saved"):
+		writer.close()
+
+
+def test_a_failed_append_is_cut_back_though_its_last_bytes_cannot_be_written(
+		tmp_path):
+	"""truncate() flushes what is buffered first, which fails again on a full
+	disk, so the file is cut back past the buffer."""
+
+	path = str(tmp_path / 'a.fw')
+	before = append_target(path)
+	writer = FigWigWriter(path, None, ['more'], append=True, n_jobs=1)
+	writer.write('chr1', [0], numpy.random.default_rng(0).random((1, 1, 4096)))
+	writer._file.flush()
+	assert os.path.getsize(path) > len(before)
+	writer._file = FailingFile(writer._file, 'truncate', lambda *args: True)
+	writer._abandon()
+	with open(path, 'rb') as handle:
+		assert handle.read() == before
+
+
+@pytest.mark.parametrize('order', ['positions', 'tracks'])
+def test_values_that_float32_rounds_to_zero_are_zero(tmp_path, order):
+	"""A track kept as float32 holds 0 where float32 rounds a value to 0, and
+	a float64 track holds the value, in either order."""
+
+	path = str(tmp_path / 'a.fw')
+	tiny = [1e-60, 0.5, -1e-50, 2.0**-149]
+	with FigWigWriter(path, {'chr1': 100, 'chr2': 100}, ['a', {'name': 'b',
+			'dtype': 'float32'}, {'name': 'c', 'dtype': 'float64'}], order=order,
+			groups=1, tile=16) as writer:
+		writer.write('chr1', [0], numpy.array([[tiny] * 3]))
+		writer.write_sparse('chr2', numpy.tile(numpy.arange(4), 3), numpy.repeat(
+			numpy.arange(3), 4), numpy.array(tiny * 3))
+
+	reader = FigWigReader(path)
+	assert reader.stats['nonzero'].tolist() == [4, 4, 8]
+	assert reader.stats['min'].tolist() == [2.0**-149, 2.0**-149, -1e-50]
+	for t, n in enumerate([2, 2, 4]):
+		for chrom in ('chr1', 'chr2'):
+			found = reader.read(chrom, [0], 4, tracks=[t], sparse=True)
+			assert len(found.values) == n and (found.values != 0).all()
+
+
+@pytest.mark.parametrize('n_jobs', [1, 2])
+def test_tile_sums_beyond_float32_do_not_warn(tmp_path, n_jobs):
+	path = str(tmp_path / 'a.fw')
+	with FigWigWriter(path, {'chr1': 100_000}, ['a'], tile=1024, n_jobs=n_jobs
+			) as writer:
+		writer.write('chr1', [0, 50_000], numpy.array([[3e38], [1.0]]), ends=[
+			50_000, 100_000])
+	assert FigWigReader(path).read('chr1', [10], 5).tolist() == [[[3e38] * 5]]
+
+
+@pytest.mark.parametrize('order', ['positions', 'tracks'])
+def test_zoom_sums_are_the_sums_of_the_tile_sums(tmp_path, order):
+	"""Also where a tile was summed from several pieces."""
+
+	path = str(tmp_path / 'a.fw')
+	values = numpy.random.default_rng(0).random(200_000)
+	with FigWigWriter(path, {'chr1': 200_100}, ['a'], tile=16384, zooms=1,
+			order=order) as writer:
+		for a in range(0, 200_000, 5000):
+			writer.write('chr1', [a + 100], values[None, None, a:a + 5000])
+	reader = FigWigReader(path)
+	tiles = reader.tile_sums()[0].astype(numpy.float64)
+	assert reader.tile_sums(level=1)[0].tolist() == [tiles[a:a + 4].sum() for a
+		in range(0, len(tiles), 4)]
+
+
+def test_groups_of_names_must_be_lists(tmp_path):
+	with pytest.raises((TypeError, ValueError), match="list of lists"):
+		FigWigWriter(str(tmp_path / 'a.fw'), {'chr1': 100}, ['atac', 'dnase'],
+			groups=['atac', 'dnase'])
+
+
+def test_a_directory_is_refused_before_anything_is_written(tmp_path):
+	with pytest.raises(IsADirectoryError):
+		FigWigWriter(str(tmp_path), {'chr1': 100}, ['a'])
+	assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize('order', ['positions', 'tracks'])
+@pytest.mark.parametrize('dtype', [None, 'float32', 'float64', 'int32'])
+def test_a_repeated_track_is_summed_twice(tmp_path, order, dtype):
+	path = str(tmp_path / 'a.fw')
+	values = numpy.zeros((1, 2, 64))
+	values[0, 0], values[0, 1] = numpy.arange(64) % 5, numpy.arange(64) % 3
+	kind = 'uint8' if dtype == 'int32' else 'float32'
+	write_figwig(path, {'chr1': 64}, [{'name': 'a', 'dtype': kind},
+		{'name': 'b', 'dtype': kind}], 'chr1', [0], values, tile=16, order=order)
+	reader = FigWigReader(path)
+	got = reader.sums('chr1', [1, 5], [31, 60], tracks=['a', 'b', 'a'],
+		dtype=dtype)
+	want = [[values[0, i, a:b].sum() for i in (0, 1, 0)] for a, b in ((1, 31),
+		(5, 60))]
+	numpy.testing.assert_array_equal(got, want)
+	got = reader.read('chr1', [0], 40, tracks=['a', 'b', 'a'], bins=10,
+		dtype=dtype)
+	numpy.testing.assert_array_equal(got[0], values[0, [0, 1, 0], :40].reshape(3,
+		4, 10).sum(axis=-1))
+
+
+@pytest.mark.parametrize('order', ['positions', 'tracks'])
+@pytest.mark.parametrize('dtype', [None, 'float64'])
+def test_nan_modes_of_one_base_bins(tmp_path, order, dtype):
+	"""`nan=` holds where every bin, or every interval, is one base."""
+
+	path = str(tmp_path / 'a.fw')
+	values = numpy.zeros((1, 2, 64))
+	values[0, 0, :4] = [numpy.nan, 5, 0, 2]
+	values[0, 1, 1] = 7
+	write_figwig(path, {'chr1': 64}, [{'name': 'a', 'dtype': 'float32'},
+		{'name': 'b', 'dtype': 'uint8'}], 'chr1', [0], values, tile=16,
+		order=order)
+	reader = FigWigReader(path)
+	starts, ends = numpy.arange(4), numpy.arange(4) + 1
+	want = {'skip': [[0, 0], [5, 7], [0, 0], [2, 0]], 'count': [[0, 1], [1, 1],
+		[1, 1], [1, 1]], 'propagate': [[numpy.nan, 0], [5, 7], [0, 0], [2, 0]]}
+	for nan, sums in want.items():
+		numpy.testing.assert_array_equal(reader.sums('chr1', starts, ends, nan=nan,
+			dtype=dtype), sums)
+		numpy.testing.assert_array_equal(reader.read('chr1', [0], 4, bins=1,
+			nan=nan, dtype=dtype)[0].T, sums)
+		numpy.testing.assert_array_equal(reader.sums('chr1', starts, ends, nan=nan,
+			dtype=dtype, tracks=['a'] * 4, paired=True), numpy.array(sums)[:, 0])
+	# Bases past the chromosome's end are of no bin.
+	numpy.testing.assert_array_equal(reader.read('chr1', [62], 4, bins=1,
+		nan='count')[0], [[1, 1, 0, 0]] * 2)
+	numpy.testing.assert_array_equal(reader.sums('chr1', starts, ends,
+		nan='count', tracks='b', dtype='int32'), [1] * 4)
+
+
+@pytest.mark.parametrize('order', ['positions', 'tracks'])
+def test_paired_sums_take_a_dtype_that_holds_every_track(tmp_path, order):
+	"""Not that of the first tracks read alone."""
+
+	path = str(tmp_path / 'a.fw')
+	values = numpy.zeros((1, 2, 64))
+	values[0, 0, 0], values[0, 1, 0] = 0.5, 2 ** 24 + 1
+	write_figwig(path, {'chr1': 64}, [{'name': 'f', 'dtype': 'float32'},
+		{'name': 'i', 'dtype': 'uint32'}], 'chr1', [0], values, tile=16,
+		groups=1, order=order)
+	got = FigWigReader(path).sums('chr1', [0, 0], [1, 1], tracks=['f', 'i'],
+		paired=True)
+	assert got.dtype == numpy.float64
+	numpy.testing.assert_array_equal(got, [0.5, 2 ** 24 + 1])
+
+
+def test_a_repeated_offset_in_a_chunk_is_refused(tmp_path):
+	"""One changed byte of an uncompressed file makes a varint 0, an offset
+	named twice, for which sparse='csr' never returned."""
+
+	path = tmp_path / 'a.fw'
+	values = numpy.zeros((1, 2, 128))
+	values[0, :, [10, 20, 30]], values[0, :, [70, 80]] = 3, 2
+	write_figwig(str(path), {'chr1': 128}, [{'name': 'a', 'dtype': 'uint8'},
+		{'name': 'b', 'dtype': 'uint8'}], 'chr1', [0], values, tile=64, level=0)
+	data = bytearray(path.read_bytes())
+	data[data.index(bytes([10, 10, 10])) + 1] = 0
+	path.write_bytes(bytes(data))
+	reader = FigWigReader(str(path))
+	for flags in ({}, {'sparse': True}, {'sparse': 'csr'}, {'tracks': 'a'}):
+		if flags.get('sparse') == 'csr':
+			pytest.importorskip('scipy')
+		with pytest.raises(ValueError):
+			reader.read('chr1', [0], 128, **flags)
+
+
+@pytest.mark.parametrize('order', ['positions', 'tracks'])
+def test_float16_entries_of_windows_that_hold_none(tmp_path, order):
+	path = str(tmp_path / 'a.fw')
+	values = numpy.zeros((1, 1, 64))
+	values[0, 0, 5] = 2
+	write_figwig(path, {'chr1': 64}, ['a'], 'chr1', [0], values, tile=16,
+		order=order)
+	entries = FigWigReader(path).read('chr1', [32, 100], 10, sparse=True,
+		dtype='float16')
+	assert entries.values.dtype == numpy.float16 and len(entries.values) == 0
+
+
+def test_a_long_view_in_an_integer_type_checks_its_own_bins_alone(tmp_path,
+		monkeypatch):
+	"""The parts a long window is read in end past it, where a sum the type
+	does not hold is of no bin asked for."""
+
+	monkeypatch.setattr(figwig.figwig, '_SPLIT_TILES', 1)
+	monkeypatch.setattr(figwig.figwig, '_SPLIT_BYTES', 1)
+	path = str(tmp_path / 'a.fw')
+	values = numpy.ones((1, 1, 4096))
+	values[0, 0, 1040:] = 60000
+	write_figwig(path, {'chr1': 4096}, [{'name': 'a', 'dtype': 'uint16'}],
+		'chr1', [0], values, tile=64)
+	reader = FigWigReader(path)
+	for n_jobs in (1, 2, 3, 4, 7):
+		got = reader.read('chr1', [0], 1040, bins=16, dtype='int16',
+			n_jobs=n_jobs)
+		assert got.dtype == numpy.int16 and (got == 16).all()
+		with pytest.raises(ValueError, match="a sum lies outside"):
+			reader.read('chr1', [0], 2080, bins=16, dtype='int16', n_jobs=n_jobs)
+
+
+def test_absent_chromosomes_and_out_are_checked_as_other_reads(tmp_path):
+	path = str(tmp_path / 'a.fw')
+	write_figwig(path, {'chr1': 64}, ['a'], 'chr1', [0], numpy.ones((1, 1, 64)),
+		tile=16)
+	reader = FigWigReader(path)
+	chroms, starts = ['chr1', 'chrQ'], [0, 0]
+	out = numpy.full((2, 1, 8), 9, dtype=numpy.uint8)
+	assert reader.read(chroms, starts, 8, absent='zero', out=out) is out
+	numpy.testing.assert_array_equal(out[:, 0], [[1] * 8, [0] * 8])
+	with pytest.raises(TypeError, match="out must be a numpy array"):
+		reader.read(chroms, starts, 8, absent='zero', out=[0])
+	with pytest.raises(ValueError, match="C-contiguous"):
+		reader.read(chroms, starts, 8, absent='zero', out=numpy.zeros((2, 1, 16),
+			dtype=numpy.uint8)[..., ::2])
+	with pytest.raises(ValueError, match="out cannot be given with sparse"):
+		reader.read(chroms, starts, 8, absent='zero', out=out, sparse=True)
+	with pytest.raises(ValueError, match="before"):
+		reader.read(chroms, [0, -1], 8, absent='zero')
+
+
+def test_small_arguments_of_figwig_reads(tmp_path):
+	path = str(tmp_path / 'a.fw')
+	write_figwig(path, {'chr1': 64}, ['a', 'b'], 'chr1', [0], numpy.ones((1, 2,
+		64)), tile=16)
+	reader = FigWigReader(path)
+	with pytest.raises(ValueError, match="zoom level"):
+		reader.tile_sums(level=40)
+	other = numpy.dtype('f8').newbyteorder()
+	with pytest.raises(ValueError, match="byte order"):
+		reader.sums('chr1', [0], [8], dtype=other)
+	numpy.testing.assert_array_equal(reader.sums('chr1', [0], [8], tracks=(name
+		for name in 'ab')), [[8, 8]])
+	numpy.testing.assert_array_equal(reader.read('chr1', [0], 8, tracks=(name
+		for name in 'ab'), bins=8), [[[8], [8]]])
+
+
+@pytest.mark.parametrize('order', ['positions', 'tracks'])
+def test_tile_sums_past_float32_are_infinite_without_a_warning(tmp_path, order):
+	path = str(tmp_path / 'a.fw')
+	values = numpy.zeros((1, 1, 128))
+	values[0, 0, [0, 20]] = 1e200, -1e200
+	write_figwig(path, {'chr1': 128}, [{'name': 'a', 'dtype': 'float64'}],
+		'chr1', [0], values, tile=16, order=order, zooms=1)
+	reader = FigWigReader(path)
+	assert reader.tile_sums()[0, :2].tolist() == [numpy.inf, -numpy.inf]
+	assert_identical(reader.read('chr1', [0], 128), values)

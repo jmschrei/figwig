@@ -133,5 +133,5 @@ with FigWigWriter("pbmc.fw", chrom_sizes, tracks, groups=len(tracks), level=0) a
   after each track's last base.
 - `FigWigReader(path, verify=True)` checks every chunk's CRC-32 as it is
   read; compressed chunks are checksummed by zlib on every read anyway, so
-  it is for uncompressed files. The header, tables and index are checked
-  at open either way.
+  it is for uncompressed files. The header and tables are checked at open
+  either way, and each group's index when it is first read.

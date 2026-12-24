@@ -1859,3 +1859,30 @@ def test_a_dtype_in_the_other_byte_order_is_refused(tmp_path, dtype):
 	figwig.write_bigwig(path, {'chr1': 100}, ['chr1'], [0], numpy.ones((1, 10)))
 	with pytest.raises(ValueError, match='byte order'):
 		BigWigReader(path).read(['chr1'], [0], 10, dtype=dtype, cast='round')
+
+
+def test_files_that_number_chromosomes_differently_share_a_read(tmp_path):
+	"""The sorted order of the windows is kept from file to file only where
+	the files' chromosome ids are the same."""
+
+	rng = numpy.random.default_rng(1)
+	orders = (['chr1', 'chr2', 'chr3'], ['chr3', 'chr1', 'chr2'], ['chr3',
+		'chr1', 'chr2'], ['chr2'], ['chr1', 'chr2', 'chr3'])
+	paths, tracks = [], []
+	for k, names in enumerate(orders):
+		paths.append(str(tmp_path / '{}.bw'.format(k)))
+		tracks.append({name: rng.integers(1, 99, 3000).astype(numpy.float32) for
+			name in names})
+		with figwig.BigWigWriter(paths[-1], {name: 3000 for name in names}
+				) as writer:
+			for name in names:
+				writer.write(name, [0], tracks[-1][name][None])
+
+	chroms = rng.choice(['chr1', 'chr2', 'chr3'], 200)
+	starts = rng.integers(0, 2900, 200)
+	y = read_bigwig(paths, chroms, starts, 100, absent='zero', n_jobs=4)
+	for k, track in enumerate(tracks):
+		for j in range(200):
+			expected = track[chroms[j]][starts[j]:starts[j] + 100] if chroms[j] in \
+				track else numpy.zeros(100)
+			numpy.testing.assert_array_equal(y[j, k], expected)

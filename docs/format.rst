@@ -250,7 +250,7 @@ without a value, which the format cannot tell from a written 0, is no part
 of either. The writer
 accumulates ``sum`` with Neumaier's compensated summation, so its last
 bits may differ between writers, and between writes of the same values in
-different calls; a reader must not use it as an identity. The table ends
+different calls or on another number of threads; a reader must not use it as an identity. The table ends
 at ``metadata``.
 
 The metadata
@@ -289,9 +289,12 @@ that is not an object, whose ``attributes`` is not an object, or whose
 ``tracks`` does not describe ``n_tracks`` tracks as above.
 
 A track's ``dtype`` is the type a reader presents its values in, and
-every value stored for the track is exactly representable in it: an
-integer type holds no fraction and no NaN, ``float32`` holds binary32
-values. The element type of a chunk (below) is the storage type of one
+a reader converts what is stored to it. An integer type holds every value
+stored for the track exactly, with no fraction and no NaN, and so does
+``float64``. A ``float32`` track's fractions are stored as binary32, but an
+integer above 2**24 may be stored exactly, in an integer or ``f8`` chunk, and
+is then rounded to binary32 as it is read; the statistics are of the values
+stored. The element type of a chunk (below) is the storage type of one
 tile for every track of the group, chosen per tile, and may be narrower
 or wider than a track's ``dtype``: a ``uint8`` track's tile may lie in a
 ``u1`` chunk, in an ``f8`` chunk when a ``float64`` track of the group has
@@ -926,9 +929,7 @@ A reader of version 1:
 - checks a chunk's payload as it decodes it: the kind and code, the length
   against the formula of "Bytes in the file" (at least that long), each
   track's varints filling exactly its ``lengths`` bytes and adding up to
-  ``total``, offsets below ``tile`` (the package's reader checks that
-  sparse offsets ascend only through their sum staying below ``tile``,
-  and matrix offsets strictly), matrix slots ascending and in range with
+  ``total``, offsets strictly ascending and below ``tile``, matrix slots ascending and in range with
   pointers in range, and a block's positions strictly ascending and
   matching its record's ``first`` and ``last``;
 - treats every failure as a corrupt or unsupported file, never as a value.

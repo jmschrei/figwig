@@ -108,19 +108,17 @@ last item. A chromosome may be written over many calls.
 The order of ``chrom_sizes`` is the order the calls must follow. The
 ``chrom_sizes`` of an ENCODE or UCSC file is sorted by name (``chr1``,
 ``chr10``, ..., ``chr19``, ``chr2``), so writing ``chr1``, ``chr2``, ... in
-one call each, with those sizes, raises at ``chr10``. Loop over ``writer.chrom_sizes``, or build
-``chrom_sizes`` in the order the values come in.
+one call each, with those sizes, raises at ``chr10``. Loop over
+``writer.chrom_sizes``, or build ``chrom_sizes`` in the order the values come in.
 
 A call refused for its arguments writes nothing, and the writer can still be
-used. A write that fails partway, as on a full disk, closes the writer and
-saves nothing. The
-header, the index and the zoom levels are written when the writer is closed,
-at the end of the ``with`` block or by ``close()``, so the file is not a
-bigWig until then. An exception inside the ``with`` block leaves the file
-without a header, and a reader then says it is not a bigWig file.
+used. A write that fails partway, as on a full disk, closes the writer.
+The file is written beside its path and moved into place when the writer is
+closed, at the end of the ``with`` block or by ``close()``, so until then, and
+after an exception inside the ``with`` block, the path holds what it held before.
+A path that is a symbolic link stays one, and the file it leads to is replaced.
 ``write_bigwig`` writes several files one after another; if writing one
-fails, that one is left without a header and the files after it are not
-written.
+fails, it and the files after it are not written.
 
 Section types
 -------------
@@ -166,12 +164,10 @@ compressed 142 MB/s to zlib's 32 MB/s, into blocks 0.4% smaller.
 from 0 to 9 with zlib and 0 to 12 with libdeflate. ``figwig bam2bw`` writes
 at libdeflate's level 1, into files 3% larger than pyBigWig's.
 ``engine='isal'`` uses ISA-L, which takes levels 0 to 3 and is faster still
-at levels 1 to 3, but at levels 1 and 2 its output can differ from one run to the next on the same input, so
-its files are not reproducible byte for byte; their values are.
+at levels 1 to 3, but at levels 1 and 2 its files can differ from one run to the
+next on the same input; their values do not.
 
-With ``n_jobs`` above 1, blocks are compressed on ``n_jobs`` threads while
-another thread lays out the next batch of items; with 1, the calling thread
-does all of it. :doc:`threads` shows how the time falls with threads.
+:doc:`threads` says how many ``n_jobs`` to ask for.
 
 Files identical to pyBigWig's
 -----------------------------

@@ -1,6 +1,7 @@
 # test_writer.py
 # Contact: Jacob Schreiber <jmschreiber91@gmail.com>
 
+import gc
 import os
 import sys
 import time
@@ -9,6 +10,7 @@ import threading
 import pathlib
 import zlib
 import types
+import warnings
 
 import numpy
 import pytest
@@ -1505,9 +1507,9 @@ def test_write_bigwig_bad_arguments(tmp_path, kwargs, error, match):
 		figwig.write_bigwig(**arguments)
 
 
-def test_failure_leaves_no_header(tmp_path):
-	"""When writing fails inside the with block, the file is closed without a
-	header, so that no reader takes it for a bigWig, and the threads stop."""
+def test_failure_leaves_no_file(tmp_path):
+	"""When writing fails inside the with block, nothing is left of the file,
+	and the threads stop."""
 
 	with pytest.raises(ValueError):
 		with figwig.BigWigWriter(tmp_path / 'a.bw', CHROMS, n_jobs=4) as writer:
@@ -1515,8 +1517,62 @@ def test_failure_leaves_no_header(tmp_path):
 			writer.write('chr1', [4], [[1.0]])
 
 	assert writer._pool is None and writer._file is None
-	with pytest.raises(ValueError, match="not a bigWig"):
-		figwig.BigWigReader(str(tmp_path / 'a.bw'))
+	assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize('n_jobs', [1, 4])
+def test_a_path_keeps_its_file_until_the_writer_closes(tmp_path, n_jobs):
+	path = tmp_path / 'a.bw'
+	write_bigwig(path, CHROMS, 'chr1', [5], [[1.0]], n_jobs=n_jobs)
+	data = path.read_bytes()
+
+	with pytest.raises(ValueError, match="infinite"):
+		write_bigwig(path, CHROMS, 'chr1', [5], [[numpy.inf]], n_jobs=n_jobs)
+	assert path.read_bytes() == data and os.listdir(tmp_path) == ['a.bw']
+
+	with BigWigWriter(path, CHROMS, n_jobs=n_jobs) as writer:
+		writer.write('chr1', [5], [[2.0]])
+		assert path.read_bytes() == data
+	assert BigWigReader(str(path)).read('chr1', [5], 1).item() == 2
+	assert os.listdir(tmp_path) == ['a.bw']
+
+	writer = BigWigWriter(path, CHROMS, n_jobs=n_jobs)
+	with pytest.warns(ResourceWarning, match="was never closed"):
+		del writer
+		gc.collect()
+	assert os.listdir(tmp_path) == ['a.bw']
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason="symbolic links need a "
+	"privilege on Windows")
+@pytest.mark.parametrize('kind', ['bw', 'fw'])
+def test_a_symbolic_link_is_written_through(tmp_path, kind):
+	"""The link stays, and the file it leads to is replaced or made."""
+
+	(tmp_path / 'data').mkdir()
+	target, link = tmp_path / 'data' / ('a.' + kind), tmp_path / ('b.' + kind)
+	link.symlink_to(target)
+	for value in (1, 2):
+		if kind == 'bw':
+			write_bigwig(link, CHROMS, 'chr1', [5], [[value]])
+			reader = BigWigReader(str(target))
+		else:
+			with figwig.FigWigWriter(link, CHROMS, ['a']) as writer:
+				writer.write('chr1', [5], [[[value]]])
+			reader = figwig.FigWigReader(str(target))
+		assert link.is_symlink() and reader.read('chr1', [5], 1).item() == value
+	assert os.listdir(tmp_path / 'data') == ['a.' + kind]
+
+
+@pytest.mark.skipif(sys.platform == 'win32' or not hasattr(os, 'geteuid') or
+	os.geteuid() == 0, reason="needs file permissions that hold")
+def test_a_read_only_file_is_not_replaced(tmp_path):
+	path = tmp_path / 'a.bw'
+	path.write_bytes(b'kept')
+	path.chmod(0o444)
+	with pytest.raises(PermissionError):
+		BigWigWriter(path, CHROMS)
+	assert path.read_bytes() == b'kept' and os.listdir(tmp_path) == ['a.bw']
 
 
 def test_close(tmp_path):
@@ -1592,3 +1648,140 @@ def test_scattered_zeros_do_not_cut_windows_into_small_blocks(tmp_path):
 	assert len(reader._get_index()['starts']) < 200
 	numpy.testing.assert_array_equal(reader.read(['chr1'], [0], 200_000),
 		values)
+
+
+@pytest.mark.parametrize("failing", ["flush", "close"])
+def test_a_failed_last_write_raises_from_close(tmp_path, failing):
+	"""The file's last bytes leave Python's buffer when it is flushed, and a
+	network file system may report a failed write only when it is closed."""
+
+	class Failing:
+		def __init__(self, handle):
+			self.handle, self.armed = handle, True
+
+		def __getattr__(self, name):
+			return getattr(self.handle, name)
+
+		def fail(self, name):
+			if name == failing and self.armed:
+				self.armed = False
+				raise OSError(28, "No space left on device")
+			return getattr(self.handle, name)()
+
+		def flush(self):
+			return self.fail("flush")
+
+		def close(self):
+			return self.fail("close")
+
+	writer = BigWigWriter(str(tmp_path / "a.bw"), {"chr1": 1000}, zooms=0)
+	writer.write("chr1", [0], numpy.ones((1, 100)))
+	handle = writer._file
+	writer._file = Failing(handle)
+	with pytest.raises(OSError, match="No space left"):
+		writer.close()
+	with pytest.raises(ValueError, match="nothing was saved"):
+		writer.close()
+	handle.close()
+
+
+@pytest.mark.parametrize('n_jobs', [1, 4])
+@pytest.mark.parametrize('zooms', [0, 10])
+def test_a_window_of_many_runs_is_written_as_its_runs_are(tmp_path, n_jobs,
+	zooms):
+	"""A window with a few percent of its bases missing gives the bytes that
+	its runs give when each is written as a window by itself."""
+
+	rng = numpy.random.default_rng(4)
+	sizes = {'chr1': 400_000, 'chr2': 90_000}
+	values = {chrom: rng.normal(size=length).astype(numpy.float32) for chrom,
+		length in sizes.items()}
+	for chrom, length in sizes.items():
+		gaps = numpy.cumsum(rng.integers(150, 9000, length // 150))
+		values[chrom][gaps[gaps < length]] = numpy.nan
+
+	with BigWigWriter(tmp_path / 'windows.bw', sizes, n_jobs=n_jobs,
+			zooms=zooms) as writer:
+		for chrom, length in sizes.items():
+			writer.write(chrom, [0], values[chrom][None])
+	with BigWigWriter(tmp_path / 'runs.bw', sizes, n_jobs=n_jobs, zooms=zooms
+			) as writer:
+		for chrom, length in sizes.items():
+			gaps = numpy.flatnonzero(numpy.isnan(values[chrom]))
+			for a, b in zip([0, *(gaps + 1)], [*gaps, length]):
+				if b > a:
+					writer.write(chrom, [a], values[chrom][None, a:b])
+
+	assert (tmp_path / 'windows.bw').read_bytes() == (tmp_path / 'runs.bw'
+		).read_bytes()
+
+
+def write_value(path, value, kind):
+	"""One base of `value` at `path`, in a file of `kind`."""
+
+	if kind == 'bw':
+		write_bigwig(path, CHROMS, 'chr1', [5], [[value]])
+	else:
+		with figwig.FigWigWriter(path, CHROMS, ['a']) as writer:
+			writer.write('chr1', [5], [[[value]]])
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason="no file modes")
+@pytest.mark.parametrize('kind', ['bw', 'fw'])
+def test_a_rewritten_file_keeps_its_mode(tmp_path, kind):
+	path = tmp_path / ('a.' + kind)
+	write_value(path, 1, kind)
+	for mode in (0o600, 0o664):
+		path.chmod(mode)
+		write_value(path, 2, kind)
+		assert path.stat().st_mode & 0o777 == mode
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason="paths of 260 characters")
+@pytest.mark.parametrize('kind', ['bw', 'fw'])
+def test_the_longest_names_are_written(tmp_path, kind):
+	for name in ('a' * 252, '\u00e9' * 126):
+		path = tmp_path / (name + '.' + kind)
+		write_value(path, 1, kind)
+		assert path.exists()
+
+
+def test_a_path_in_bytes_is_written(tmp_path):
+	path = str(tmp_path / 'a.bw')
+	write = BigWigWriter(os.fsencode(path), CHROMS)
+	write.write('chr1', [5], [[1.0]])
+	write.close()
+	assert BigWigReader(path).read('chr1', [5], 1).item() == 1
+
+
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason="needs os.fork")
+@pytest.mark.filterwarnings('ignore::DeprecationWarning')
+@pytest.mark.parametrize('kind', ['bw', 'fw', 'append'])
+def test_a_forked_process_leaves_the_writer_to_its_parent(tmp_path, kind):
+	"""A child that drops its copy of a writer neither removes the file being
+	written nor cuts back the one appended to."""
+
+	path = tmp_path / 'a'
+	if kind == 'bw':
+		writer = BigWigWriter(path, CHROMS, n_jobs=1)
+		writer.write('chr1', [5], [[1.0]])
+	else:
+		if kind == 'append':
+			write_value(path, 1, 'fw')
+		writer = figwig.FigWigWriter(path, None if kind == 'append' else CHROMS,
+			['b'], append=kind == 'append', n_jobs=1)
+		writer.write('chr1', [5], [[[1.0]]])
+	pid = os.fork()
+	if pid == 0:
+		try:
+			with warnings.catch_warnings():
+				warnings.simplefilter('ignore')
+				writer.__del__()
+			os._exit(0)
+		finally:
+			os._exit(1)
+	assert os.waitpid(pid, 0)[1] == 0
+	writer.close()
+	reader = BigWigReader(str(path)) if kind == 'bw' else figwig.FigWigReader(
+		path)
+	assert (reader.read('chr1', [5], 1) == 1).all()

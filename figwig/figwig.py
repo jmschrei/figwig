@@ -32,7 +32,7 @@ record per group of tracks holding, in position order, the runs of tiles
 that lie back to back in the file and, deflated, the kind byte and the
 compressed and uncompressed sizes of every tile that holds values, and in
 track order the blocks of each track. `_figwig_kernels` describes the
-chunks and blocks; `docs/figwig.rst` gives every field.
+chunks and blocks; `docs/format.rst` gives every field.
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ import contextlib
 import bisect
 import collections
 import ctypes
+import errno
 import itertools
 import json
 import os
@@ -146,6 +147,7 @@ from .writer import _all_or_nothing
 from .writer import _check_chrom_sizes
 from .writer import _check_engine
 from .writer import _compress_blocks
+from .writer import _temporary_path
 from . import _summary_index
 from ._summary_index import _Layout
 from ._summary_index import _SummaryIndex
@@ -174,6 +176,9 @@ _DEFAULT_TILE = 16384
 _DEFAULT_GROUPS = 8
 _MAX_GROUP_BASES = (1 << 29) - 1
 _MAX_TILES = 1 << 26
+
+# The largest double that float32 rounds to 0: half its smallest subnormal.
+_FLOAT32_ZERO = 2.0**-150
 _MAX_NAME_BYTES = 65535
 _MAX_CHROM_LENGTH = 2 ** 32 - 1
 
@@ -563,8 +568,11 @@ def _check_groups(groups, tracks):
 
 	ids = {track['name']: i for i, track in enumerate(tracks)}
 	try:
-		members = [list(group) for group in groups]
+		members = [None if isinstance(group, str) else list(group) for group in
+			groups]
 	except TypeError:
+		members = [None]
+	if None in members:
 		raise TypeError("groups must be an integer or a list of lists of names.")
 
 	# Every member is looked up at once, and the first error in the order
@@ -870,31 +878,6 @@ def _lock_for_appending(handle, path):
 			path)) from None
 
 
-# Reading the umask means setting it, so one thread does it at a time.
-_UMASK_LOCK = _ForkLock()
-
-
-def _temporary_path(path):
-	"""A new file beside `path` to write into, renamed over `path` when the
-	writer closes, so that a reader of `path` never sees a part of a file
-	and a failed write leaves what was there."""
-
-	directory, base = os.path.split(os.path.abspath(path))
-	fd, name = tempfile.mkstemp(prefix=base + '.', suffix='.partial',
-		dir=directory)
-	os.close(fd)
-	# mkstemp makes the file readable by its owner alone; the file is for
-	# whoever the umask lets read a file, as open() would make it.
-	with _UMASK_LOCK:
-		mask = os.umask(0)
-		os.umask(mask)
-	try:
-		os.chmod(name, 0o666 & ~mask)
-	except OSError:
-		pass
-	return name
-
-
 class FigWigWriter:
 	"""Write a figwig file, a batch of windows, intervals or nonzero bases at
 	a time, on several threads.
@@ -907,7 +890,9 @@ class FigWigWriter:
 	Use it as a context manager, or call `close` when every value has been
 	written; the tables and the index are written there, and the file is
 	then moved into place: until `close` returns, the path holds what it
-	held before, and a writer that fails or is abandoned leaves it so.
+	held before, and a writer that fails or is abandoned leaves it so. A
+	path that is a symbolic link stays one, and the file it leads to is
+	replaced.
 
 	`order` decides the layout. In position order, the default, tracks are
 	written in groups whose tiles are stored together: a read of any track
@@ -960,8 +945,9 @@ class FigWigWriter:
 	copies its chunks rather than decoding them, and `append=True` adds
 	tracks to the file at `path` itself, in place: its chunks stay where
 	they are, the new ones go after its end, and new tables, index and
-	header are written at `close`, so that a file grows by a track at a
-	time at the cost of the new chunks alone. Each group keeps its tracks'
+	header are written at `close`. The old tables and index are left as
+	unused bytes, so many tracks take less space added in one append than
+	one at a time. Each group keeps its tracks'
 	sums over every tile, for `FigWigReader.tile_sums`, as long as the
 	group's sums take at most 256 MiB, the writer holding those past 1 GiB in
 	a temporary file beside `path` until `close`; and the file keeps a
@@ -1069,6 +1055,7 @@ class FigWigWriter:
 		order: str | None = None, append: bool = False, zooms: int | None = None,
 		summary_index: bool = False):
 		self._file = None
+		self._process = os.getpid()
 		if not isinstance(summary_index, bool):
 			raise TypeError('summary_index must be a bool.')
 		if append and summary_index:
@@ -1219,6 +1206,10 @@ class FigWigWriter:
 			for k in range(self.zooms)]
 
 		if source is None:
+			if os.path.isdir(self.path):
+				raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR),
+					self.path)
+			self._target = os.path.realpath(self.path)
 			self._partial = _temporary_path(self.path)
 			self._file = open(self._partial, 'w+b')
 			self._file.write(bytes(_HEADER.itemsize))
@@ -1231,6 +1222,13 @@ class FigWigWriter:
 			self._times = os.stat(self.path)
 			handle = open(self.path, 'r+b')
 			_lock_for_appending(handle, self.path)
+			try:
+				source._check_file()
+			except ValueError:
+				handle.close()
+				raise ValueError("{} changed as this writer opened it, as when "
+					"another writer's append ends; open the writer again.".format(
+					self.path)) from None
 			self._file = handle
 			self._file.seek(self._length)
 			self._end = self._length
@@ -1243,7 +1241,13 @@ class FigWigWriter:
 			self._spool = ThreadPoolExecutor(1, thread_name_prefix=_SPOOL_THREADS)
 
 		if source is not None:
-			self._adopt(source, first=True)
+			try:
+				self._adopt(source, first=True)
+			except BaseException:
+				# The lock goes with the file, not with this writer, which the
+				# exception's traceback may keep.
+				self._abandon()
+				raise
 
 	def __repr__(self):
 		return "FigWigWriter({!r}, {} tracks, {} order)".format(self.path,
@@ -1259,7 +1263,9 @@ class FigWigWriter:
 			self._abandon()
 
 	def __del__(self):
-		if getattr(self, '_file', None) is not None:
+		# The file is the parent's to finish where a process was forked.
+		if getattr(self, '_file', None) is not None and self._process == \
+				os.getpid():
 			if self._written:
 				warnings.warn("FigWigWriter({!r}) was never closed, and its values "
 					"were not written.".format(self.path), ResourceWarning,
@@ -1288,10 +1294,16 @@ class FigWigWriter:
 			if self._length is not None:
 				# Cut back to the file as it was, with its modification time,
 				# since its bytes are what they were and a reader open on it
-				# need not be told otherwise.
+				# need not be told otherwise. What is still buffered goes
+				# first, whether or not it can be written, as on a full disk.
 				try:
-					self._file.truncate(self._length)
-					self._file.close()
+					fd = os.dup(self._file.fileno())
+					try:
+						with contextlib.suppress(OSError):
+							self._file.close()
+						os.ftruncate(fd, self._length)
+					finally:
+						os.close(fd)
 					os.utime(self.path, ns=(self._times.st_atime_ns,
 						self._times.st_mtime_ns))
 				except OSError:
@@ -2965,8 +2977,9 @@ class FigWigWriter:
 			sizes[t:t + done] = numpy.diff(bounds[:done + 1])
 			parts.append(self._compress(tid, tiles[t:], done, out, bounds, kinds))
 			t += done
-		return _gather_parts(parts) + (stats, exact, folded, self._summary_of(
-			g, tid, tiles, exact.astype(numpy.float32)), sizes)
+		with numpy.errstate(over='ignore'):
+			summary = self._summary_of(g, tid, tiles, exact.astype(numpy.float32))
+		return _gather_parts(parts) + (stats, exact, folded, summary, sizes)
 
 	def _encode_here(self, g, tid, tiles, lo, hi, items, keep_last, batch=None):
 		"""Run the encoder on a batch of tiles of one group and chromosome,
@@ -3139,7 +3152,10 @@ class FigWigWriter:
 			tiles, sums = tiles[order], sums[order]
 			first = numpy.concatenate([[True], tiles[1:] != tiles[:-1]])
 			starts = numpy.flatnonzero(first)
-			sums = numpy.add.reduceat(sums, starts, axis=0)
+			# Rounded as the summary stores them, which the zoom levels sum.
+			with numpy.errstate(over='ignore'):
+				sums = numpy.add.reduceat(sums, starts, axis=0).astype(
+					numpy.float32).astype(numpy.float64)
 			tiles = tiles[starts]
 		stream = self._summary_stream(g, 0, tiles, sums, deflater)
 		return struct.pack('<III', len(tiles), len(stream), zlib.crc32(stream)) \
@@ -3169,7 +3185,9 @@ class FigWigWriter:
 				bins = self._zoom_grids[k][0][tids] + local // factor
 				first = numpy.flatnonzero(numpy.concatenate([[True], bins[1:] !=
 					bins[:-1]]))
-				zsums = numpy.add.reduceat(sums, first, axis=0)
+				# A tile's sum past float32's range is kept as infinite.
+				with numpy.errstate(invalid='ignore'):
+					zsums = numpy.add.reduceat(sums, first, axis=0)
 				bins = bins[first]
 			else:
 				bins, zsums = tiles, sums
@@ -3261,7 +3279,10 @@ class FigWigWriter:
 		if pending is None:
 			pending = self._pending[t] = [tid, [], [], 0]
 
-		keep = values != 0
+		if values.dtype.kind == 'f' and self._classes[t][0] != _FLOAT64:
+			keep = ~(numpy.abs(values) <= _FLOAT32_ZERO)  # NaN is kept
+		else:
+			keep = values != 0
 		if not keep.all():
 			positions, values = positions[keep], values[keep]
 		if len(positions) > 0:
@@ -3286,7 +3307,10 @@ class FigWigWriter:
 		# Zeros are left out, though each piece still counts as written; a
 		# piece with zeros keeps a copy of its other entries, as each track
 		# frees its own when it flushes, and the rest are views of the call's.
-		keep = values != 0
+		keep = ~(numpy.abs(values) <= _FLOAT32_ZERO)  # NaN is kept
+		if not keep.all():
+			keep |= (values != 0) & (numpy.concatenate(self._classes)[tracks] ==
+				_FLOAT64)
 		zeros = [False] * len(ts)
 		if not keep.all():
 			at = numpy.concatenate([[0], numpy.cumsum(keep)])
@@ -3434,8 +3458,10 @@ class FigWigWriter:
 			for j, job in enumerate(jobs):
 				a = cuts[j]
 				if self._keeps[job[0]]:
+					with numpy.errstate(over='ignore'):
+						kept = sums[a:a + found[j]].astype(numpy.float32)[:, None]
 					summaries[j] = (self._tile_offsets[job[1]] + tiles[a:a + found[j]],
-						sums[a:a + found[j]].astype(numpy.float32)[:, None])
+						kept)
 		# A copy, as the compressor's buffer holds about the blocks' raw bytes
 		# until the writing thread takes the task.
 		total = int(ends[-1]) if n else 0
@@ -3473,8 +3499,9 @@ class FigWigWriter:
 			for piece in batch.pieces:
 				if isinstance(piece, tuple):
 					tiles, stats, exact, folded, size = piece
-					summary = self._summary_of(batch.g, batch.tid, tiles, exact.astype(
-						numpy.float32))
+					with numpy.errstate(over='ignore'):
+						summary = self._summary_of(batch.g, batch.tid, tiles,
+							exact.astype(numpy.float32))
 				else:
 					stats, exact, folded, summary, size = piece.result()[6:]
 				flagged = _fold_exact(self._stats, rows, stats, exact, folded)
@@ -3859,16 +3886,21 @@ class FigWigWriter:
 				# everything it points to is on disk before it.
 				self._file.flush()
 				os.fsync(self._file.fileno())
+				# The new header may be on disk from here on, so a failure
+				# leaves the new bytes rather than cutting them off.
+				self._length = None
 			self._file.seek(0)
 			self._file.write(header.tobytes())
 			self._file.flush()
 			self._file.close()
 			self._file = None
-			self._length = None
 			if self._partial is not None:
-				os.replace(self._partial, self.path)
+				os.replace(self._partial, self._target)
 				self._partial = None
 			self._index_builder = None
+		except BaseException:
+			self._failed = True
+			raise
 		finally:
 			self._abandon()
 
@@ -4129,6 +4161,16 @@ def _open_read(path):
 	except OSError as e:
 		raise ValueError("{} cannot be read: {}".format(path, e.strerror or
 			e)) from None
+
+
+def _check_sums_fit(sums, dtype):
+	"""Raise where an integer `dtype` does not hold one of `sums`."""
+
+	if dtype.kind in 'iu':
+		info = numpy.iinfo(dtype)
+		if (sums < info.min).any() or (sums > info.max).any():
+			raise ValueError("a sum lies outside what {} holds; read the "
+				"sums as a wider type.".format(dtype))
 
 
 class FigWigReader:
@@ -4461,6 +4503,8 @@ class FigWigReader:
 		the whole file, and otherwise one id, when one name or index was
 		given, or an array of them."""
 
+		if hasattr(tracks, '__next__'):
+			tracks = list(tracks)
 		if self._view is None:
 			return tracks
 		if tracks is None:
@@ -4883,6 +4927,8 @@ class FigWigReader:
 			return self._summary_at[g][2] > 0
 		error = "The index of {} cannot be read".format(self.path)
 		offset = int(self._directory[g])
+		if not _HEADER.itemsize <= offset < self._file_size:
+			raise ValueError(error + ": a group's record lies outside the file.")
 		fd = _open_read(self.path)
 		try:
 			raw = _pread(fd, 4, offset)
@@ -5147,6 +5193,9 @@ class FigWigReader:
 		if level < 0:
 			raise ValueError("level must be 0 or a zoom level, not {}.".format(
 				level))
+		if level > _MAX_ZOOMS:
+			raise ValueError("level must be 0 or a zoom level, of which a file has "
+				"at most {}, not {}.".format(_MAX_ZOOMS, level))
 		ids, single = self._select(self._in_file(tracks))
 		if chroms is None:
 			names = list(self.chrom_sizes)
@@ -5295,7 +5344,8 @@ class FigWigReader:
 
 		n_jobs: int, optional
 			The most threads to use, or -1 for one per CPU; a read uses one
-			thread per 64 chunks it touches, up to this many. Default is 8.
+			thread per 64 chunks it touches, or per 128 KB of them where that
+			gives more, up to this many. Default is 8.
 
 		sparse: bool or str, optional
 			Whether to return the nonzero bases instead of a dense array: True
@@ -5424,6 +5474,15 @@ class FigWigReader:
 		if starts.shape != chroms.shape:
 			raise ValueError("starts must be one-dimensional: give one per window, "
 				"as a list or array.")
+		_Windows(chroms, starts, width).check_range()
+		if out is not None and sparse:
+			raise ValueError("out cannot be given with sparse=True.")
+		if out is not None and device is None:
+			if not isinstance(out, numpy.ndarray):
+				raise TypeError("out must be a numpy array, not {}.".format(
+					type(out).__name__))
+			if not out.flags['C_CONTIGUOUS'] or not out.flags['WRITEABLE']:
+				raise ValueError("out must be a writeable, C-contiguous array.")
 		rows = numpy.flatnonzero(kept)
 		y = self._read_any(chroms[rows], starts[rows], width, tracks, None, dtype,
 			n_jobs, sparse, labels, bins, nan, device, channels, items, cast,
@@ -5770,6 +5829,9 @@ class FigWigReader:
 				"{}.".format(starts.shape, ids.shape))
 		names, codes = _chrom_codes(chroms, len(starts))
 		chroms = numpy.array(names)[codes]
+		if len(ids) > 0:
+			# Every batch sums in the one type that holds all the tracks.
+			dtype = self._dtype(ids, dtype, True)
 
 		# Integer tracks whose sums stay below 2**53 sum exactly in any order,
 		# so all their intervals are read at once, each paired with its own
@@ -5963,12 +6025,17 @@ class FigWigReader:
 					parts)
 				part_starts = (windows.starts[:, None] + numpy.arange(parts) *
 					part).ravel()
+				# A part may end past the window, whose sums alone are checked
+				# against an integer type.
+				dtype = self._dtype(ids, dtype, True)
+				part_dtype = numpy.dtype(numpy.int64) if dtype.kind in 'iu' else \
+					dtype
 				pool = self._pool_for(n * parts)
 				futures = []
 				try:
 					for k in range(n * parts):
 						futures.append(pool.submit(self._read, part_chroms[k:k + 1],
-							part_starts[k:k + 1], part, tracks, None, dtype, 1, False,
+							part_starts[k:k + 1], part, tracks, None, part_dtype, 1, False,
 							labels, bins, None, nan))
 					wait(futures)
 				except BaseException:
@@ -5979,9 +6046,11 @@ class FigWigReader:
 				got = numpy.concatenate([future.result().reshape(1, -1, part //
 					bins) for future in futures])
 				got = got.reshape(n, parts, -1, part // bins)
-				return numpy.ascontiguousarray(got.transpose(0, 2, 1, 3).reshape(n,
-					got.shape[2], -1)[..., :out_width].reshape((n, out_width) if
-					single else (n, got.shape[2], out_width)))
+				got = got.transpose(0, 2, 1, 3).reshape(n, got.shape[2], -1)[...,
+					:out_width]
+				_check_sums_fit(got, dtype)
+				return numpy.ascontiguousarray(got.reshape((n, out_width) if single
+					else (n, got.shape[1], out_width)), dtype=dtype)
 
 		dtype = self._dtype(ids, dtype, summing, cast)
 		conversion = None if summing else self._conversion(ids, dtype, cast,
@@ -6237,6 +6306,16 @@ class FigWigReader:
 			self._settle_counts(conversion, cast, per_channel.sum(axis=0).tolist(),
 				counts)
 
+		if nan_mode and bins == 1:
+			# The kernels read bins of one base as bases.
+			if inner.dtype.kind != 'f':
+				absent = numpy.zeros(1, dtype=bool)
+			else:
+				absent = numpy.isnan(inner)
+			if nan_mode == 2:
+				inner[...] = absent
+			else:
+				inner[numpy.broadcast_to(absent, inner.shape)] = 0
 		if nan_mode == 2:
 			# The kernels count a bin's NaN bases, since the bases that are
 			# not stored are the zeros; the bases that are not NaN are the
@@ -6248,16 +6327,13 @@ class FigWigReader:
 			counted = inner.reshape(n, -1, out_width)
 			counted[...] = per_bin[:, None, :] - counted
 
-		if inner is not out:
-			if dtype.kind in 'iu':
-				info = numpy.iinfo(dtype)
-				if (inner < info.min).any() or (inner > info.max).any():
-					raise ValueError("a sum lies outside what {} holds; read the "
-						"sums as a wider type.".format(dtype))
-			out[...] = inner.reshape(out.shape)
-
+		# `out3` is a view of `inner` where the two differ.
 		for channel, source in copies:
 			out3[:, channel] = out3[:, source]
+
+		if inner is not out:
+			_check_sums_fit(inner, dtype)
+			out[...] = inner.reshape(out.shape)
 
 		# Bases past the end of a chromosome lie in no tile or block.
 		over = numpy.flatnonzero(starts + width > lengths)
@@ -6348,7 +6424,7 @@ class FigWigReader:
 				values = numpy.concatenate([p[3] for p in parts])
 			else:
 				rows = channels = offsets = numpy.zeros(0, dtype=numpy.int64)
-				values = numpy.zeros(0, dtype=dtype)
+				values = numpy.zeros(0, dtype=numpy.float64)
 			del parts
 
 			if copies:
@@ -6550,6 +6626,7 @@ class FigWigReader:
 					< 4):
 				raise ValueError("dtype must be an integer or float type of 32 "
 					"or 64 bits, not {}.".format(dtype))
+			dtype = _check_dtype(dtype)
 
 		if dtype.kind in 'iu' and (summing or cast == 'raise'):
 			info = numpy.iinfo(dtype)
@@ -7915,9 +7992,10 @@ def read_figwig(figwig: str | os.PathLike | FigWigReader, chroms: str |
 
 	Returns
 	-------
-	out: numpy.ndarray, cupy.ndarray or SparseWindows
+	out: numpy.ndarray, cupy.ndarray, SparseWindows or scipy.sparse.csr_array
 		The value of every base of every window in every track, or the
-		entries, or the sums per label or bin.
+		entries, as `SparseWindows` or with `sparse='csr'` a matrix, or the
+		sums per label or bin.
 
 	n_capped: int
 		The bases capped, given with `return_counts=True`.

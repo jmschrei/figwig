@@ -209,7 +209,7 @@ def _convert(path, directory, ids, zooms=0, level=6, n_jobs=1, verbose=False,
 			for writer in writers.values():
 				writer.close()
 			for i in members:
-				os.replace(partials[i], paths[i])
+				os.replace(partials[i], os.path.realpath(paths[i]))
 		except BaseException as error:
 			reading.shutdown()
 			for lane in threads:
