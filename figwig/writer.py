@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import errno
 import functools
 import os
 import sys
+import tempfile
+import warnings
 import zlib
 
 from typing import NamedTuple
@@ -33,6 +36,7 @@ from ._kernels import _zlib_uncompress
 from ._kernels import _zoom_records
 from .bigwig import _BIGWIG_MAGIC
 from .bigwig import _CHROM_TREE_MAGIC
+from .bigwig import _ForkLock
 from .bigwig import _INDEX_MAGIC
 from .bigwig import _check_missing
 from .bigwig import _check_n_jobs
@@ -82,7 +86,8 @@ _BLOCK_BYTES = 64
 # inflated on its own, for no smaller a file.
 _RUN_BYTES = 3 * _BLOCK_BYTES
 
-# The data blocks read back in one task to build the zoom levels, the most
+# The data blocks read back in one task to build the zoom levels, as full
+# blocks' bytes, so that a task of short blocks holds more of them; the most
 # of these chunks read past the one the slowest level is on, and the zoom
 # blocks compressed in one task.
 _ZOOM_CHUNK_BLOCKS = 64
@@ -464,6 +469,19 @@ class _Run:
 		return starts[:n], None if ends is None else ends[:n], values[:n]
 
 
+class _Runs(NamedTuple):
+	"""Consecutive whole runs, each of which starts a data block: the section
+	type, chromosome id and number of items of each, and all their items, of
+	which the starts and ends of fixedStep and varStep items are given too."""
+
+	kinds: numpy.ndarray
+	tids: numpy.ndarray
+	counts: numpy.ndarray
+	starts: numpy.ndarray
+	ends: numpy.ndarray
+	values: numpy.ndarray
+
+
 def _joined(arrays):
 	"""The arrays one after another, without a copy where there is one."""
 
@@ -497,6 +515,34 @@ _FAILED = ("an earlier write failed, so the writer is closed and nothing was "
 	"saved.")
 
 
+# Reading the umask means setting it, so one thread does it at a time.
+_UMASK_LOCK = _ForkLock()
+
+
+def _temporary_path(path):
+	"""A new file to write into, renamed over `path` when the writer closes,
+	so that a reader of `path` never sees a part of a file and a failed
+	write leaves what was there. It is beside the file that `path` leads to,
+	through any symbolic links, which `os.path.realpath(path)` names."""
+
+	directory, base = os.path.split(os.path.realpath(path))
+	if not os.path.isdir(directory):
+		raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), directory)
+	fd, name = tempfile.mkstemp(prefix=base + '.', suffix='.partial',
+		dir=directory)
+	os.close(fd)
+	# mkstemp makes the file readable by its owner alone; the file is for
+	# whoever the umask lets read a file, as open() would make it.
+	with _UMASK_LOCK:
+		mask = os.umask(0)
+		os.umask(mask)
+	try:
+		os.chmod(name, 0o666 & ~mask)
+	except OSError:
+		pass
+	return name
+
+
 class BigWigWriter:
 	"""Write a bigWig file, a batch of windows or intervals at a time, on
 	several threads.
@@ -507,7 +553,9 @@ class BigWigWriter:
 	written a batch at a time. Each call's items come after the last call's,
 	in the order of the chromosomes in `chrom_sizes`. Use it as a context
 	manager, or call `close` when every value has been written; the header,
-	the index and the zoom levels are written there.
+	the index and the zoom levels are written there, and the file is then
+	moved into place: until `close` returns, the path holds what it held
+	before, and a writer that fails or is abandoned leaves it so.
 
 	Each window, or each segment of 65,536 bases of a wider one, is written
 	as whichever section type takes it in the fewest bytes: fixedStep for
@@ -541,7 +589,9 @@ class BigWigWriter:
 	Parameters
 	----------
 	path: str or os.PathLike
-		The file to write. It is created, or emptied, when the writer is made.
+		The file to write. It is written beside this path and takes its place
+		when the writer closes. Where the path is a symbolic link, the file it
+		leads to is replaced; a device or a pipe is written directly.
 
 	chrom_sizes: dict or list of (str, int)
 		The chromosomes and their lengths, in the order their values will be
@@ -585,6 +635,7 @@ class BigWigWriter:
 	def __init__(self, path: str | os.PathLike, chrom_sizes: dict | list,
 		zooms: int = 10, level: int = 6, engine: str = 'auto', n_jobs: int = 8):
 		self._file = None
+		self._partial = None
 		self._failed = False
 		self._mutating = False
 		self._pool = None
@@ -612,11 +663,24 @@ class BigWigWriter:
 		self._summary_offset = 64 + 24 * self.zooms
 		self._chrom_tree_offset = self._summary_offset + 40
 
-		self._file = open(path, 'w+b')
-		self._file.write(bytes(self._chrom_tree_offset))
-		self._file.write(_chrom_tree(self._chrom_list, self._chrom_tree_offset))
-		self._data_offset = self._file.tell()
-		self._file.write(bytes(8))
+		self._target = os.path.realpath(path)
+		exists = os.path.exists(self._target)
+		if exists and os.path.isfile(self._target) and not os.access(self._target,
+				os.W_OK):
+			raise PermissionError(errno.EACCES, os.strerror(errno.EACCES),
+				os.fspath(path))
+		if not exists or os.path.isfile(self._target):
+			self._partial = _temporary_path(path)
+		try:
+			self._file = open(self._partial or path, 'w+b')
+			self._file.write(bytes(self._chrom_tree_offset))
+			self._file.write(_chrom_tree(self._chrom_list,
+				self._chrom_tree_offset))
+			self._data_offset = self._file.tell()
+			self._file.write(bytes(8))
+		except BaseException:
+			self._abandon()
+			raise
 
 		self._run = None
 		self._pending = []
@@ -653,19 +717,28 @@ class BigWigWriter:
 		else:
 			self._abandon()
 
-	def _abandon(self):
-		"""Stop without finishing the file, which is left without a header."""
+	def __del__(self):
+		if getattr(self, '_file', None) is not None:
+			warnings.warn("{!r} was never closed, and its values were not "
+				"written.".format(self), ResourceWarning, stacklevel=2)
+			# It may be finalized on one of its own threads, which cannot wait
+			# for itself.
+			self._abandon(wait=False)
+
+	def _abandon(self, wait=True):
+		"""Stop without finishing the file, and remove what was written of
+		it."""
 
 		# The planner and summarizer submit to the pool, so they stop first.
 		for executor in (self._planner, self._summarizer):
 			if executor is not None:
-				executor.shutdown(cancel_futures=True)
+				executor.shutdown(wait=wait, cancel_futures=True)
 		self._planner = self._summarizer = None
 		if self._pool is not None:
-			self._pool.shutdown(cancel_futures=True)
+			self._pool.shutdown(wait=wait, cancel_futures=True)
 			self._pool = None
-		self._inflight.clear()
-		self._pending.clear()
+		self._inflight = []
+		self._pending = []
 		self._run = None
 		if self._file is not None:
 			try:
@@ -673,6 +746,12 @@ class BigWigWriter:
 			except OSError:
 				pass
 			self._file = None
+		if self._partial is not None:
+			try:
+				os.remove(self._partial)
+			except OSError:
+				pass
+			self._partial = None
 
 	@_all_or_nothing
 	def write(self, chroms: str | list[str] | numpy.ndarray, starts: list[int] |
@@ -709,8 +788,7 @@ class BigWigWriter:
 		Intervals are written as bedGraph sections, as they are given.
 
 		A call refused for its arguments writes nothing. A write that fails
-		partway closes the writer and saves nothing.
-
+		partway closes the writer and leaves the path as it was.
 
 		Parameters
 		----------
@@ -917,9 +995,9 @@ class BigWigWriter:
 				item_ends = item_ends[:n_items].copy()
 				item_values = item_values[:n_items].copy()
 
-			bounds = parts[:n_parts, 0].tolist() + [n_items]
-			for p in range(n_parts):
-				i0, i1 = bounds[p], bounds[p + 1]
+			def append(p):
+				i0 = int(parts[p, 0])
+				i1 = int(parts[p + 1, 0]) if p + 1 < n_parts else n_items
 				kind, tid = int(parts[p, 1]), int(parts[p, 2])
 				if kind == _FIXEDSTEP:
 					self._append(kind, tid, int(item_starts[i0]), None, None,
@@ -927,6 +1005,22 @@ class BigWigWriter:
 				else:
 					self._append(kind, tid, int(item_starts[i0]), item_starts[i0:i1],
 						item_ends[i0:i1], item_values[i0:i1])
+
+			# The first part may continue the open run and the last may be
+			# continued. Those between are whole runs, added at once, since
+			# windows with a few bases missing have thousands.
+			if n_parts < 4:
+				for p in range(n_parts):
+					append(p)
+			else:
+				append(0)
+				self._close_run()
+				i0, i1 = int(parts[1, 0]), int(parts[n_parts - 1, 0])
+				self._pending.append(_Runs(parts[1:n_parts - 1, 1].copy(),
+					parts[1:n_parts - 1, 2].copy(), numpy.diff(parts[1:n_parts, 0]),
+					item_starts[i0:i1], item_ends[i0:i1], item_values[i0:i1]))
+				self._pending_n += i1 - i0
+				append(n_parts - 1)
 
 			self._flush_if_full()
 
@@ -996,6 +1090,15 @@ class BigWigWriter:
 
 		return positions.astype(numpy.int64, copy=False)
 
+	def _close_run(self):
+		"""Move the open run, if there is one, to those waiting to be laid
+		out."""
+
+		if self._run is not None:
+			self._pending.append(self._run)
+			self._pending_n += self._run.n
+			self._run = None
+
 	def _append(self, kind, tid, first, starts, ends, values):
 		"""Add one run of items, continuing the open run where libBigWig
 		would continue its open block."""
@@ -1003,10 +1106,7 @@ class BigWigWriter:
 		run = self._run
 		if run is None or run.kind != kind or run.tid != tid or (
 				kind == _FIXEDSTEP and first != run.end):
-			if run is not None:
-				self._pending.append(run)
-				self._pending_n += run.n
-
+			self._close_run()
 			run = self._run = _Run(kind, tid, first)
 
 		if kind != _FIXEDSTEP:
@@ -1030,7 +1130,8 @@ class BigWigWriter:
 
 		runs = []
 		for run in self._pending:
-			runs.append((run.kind, run.tid) + run.take(run.n))
+			runs.append(run if isinstance(run, _Runs) else (run.kind, run.tid) +
+				run.take(run.n))
 
 		self._pending = []
 		self._pending_n = 0
@@ -1179,6 +1280,15 @@ class BigWigWriter:
 			self._file.write(summary)
 			self._file.seek(self._data_offset)
 			self._file.write(numpy.uint64(self._n_blocks).tobytes())
+			# _abandon passes over an error, so the last bytes go out here.
+			self._file.flush()
+			self._file.close()
+			if self._partial is not None:
+				os.replace(self._partial, self._target)
+				self._partial = None
+		except BaseException:
+			self._failed = True
+			raise
 		finally:
 			self._abandon()
 
@@ -1198,11 +1308,16 @@ class BigWigWriter:
 		fd = self._file.fileno()
 		lengths = numpy.concatenate(self._sizes)
 
+		# The chunks' first blocks: a chunk ends with the block that reaches the
+		# next multiple of `_ZOOM_CHUNK_BLOCKS` full blocks' bytes.
+		chunk = (numpy.cumsum(lengths) - 1) // (_ZOOM_CHUNK_BLOCKS * _BUF_SIZE)
+		bounds = numpy.append(numpy.flatnonzero(numpy.diff(chunk, prepend=-1)),
+			blocks.size).tolist()
+
 		def read(k):
 			"""Start reading chunk `k` of the blocks."""
 
-			a = k * _ZOOM_CHUNK_BLOCKS
-			b = a + _ZOOM_CHUNK_BLOCKS
+			a, b = bounds[k], bounds[k + 1]
 			return self._task(_read_items, fd, blocks[a:b], lengths[a:b])
 
 		# The finest level is always kept, so it is written as its blocks are
@@ -1220,7 +1335,7 @@ class BigWigWriter:
 		# is on, and the zoom blocks the summaries complete are compressed on
 		# the pool meanwhile.
 		ahead = min(self.n_jobs, _ZOOM_READ_AHEAD)
-		n_chunks = -(-blocks.size // _ZOOM_CHUNK_BLOCKS)
+		n_chunks = len(bounds) - 1
 		chunks = {}
 		n_read = 0
 		positions = [0] * len(zooms)
@@ -1426,30 +1541,28 @@ class _Plan(NamedTuple):
 
 def _plan(runs):
 	"""Plan runs of items, (kind, chromosome id, starts, ends, values) in file
-	order, as a `_Plan`. A run is cut into blocks of as many items as fit,
-	the last of which may be short."""
+	order, or `_Runs` of several, as a `_Plan`. A run is cut into blocks of as
+	many items as fit, the last of which may be short."""
 
-	kinds = numpy.array([run[0] for run in runs], dtype=numpy.int64)
-	tids = numpy.array([run[1] for run in runs], dtype=numpy.int64)
-	counts = numpy.array([len(run[4]) for run in runs], dtype=numpy.int64)
+	runs = [run if isinstance(run, _Runs) else _Runs([run[0]], [run[1]], [len(
+		run[4])], run[2], run[2] if run[3] is None else run[3], run[4]) for run
+		in runs]
+	kinds = numpy.concatenate([run.kinds for run in runs]).astype(numpy.int64)
+	tids = numpy.concatenate([run.tids for run in runs]).astype(numpy.int64)
+	counts = numpy.concatenate([run.counts for run in runs]).astype(numpy.int64)
 	capacity = numpy.array([_BLOCK_ITEMS[kind] for kind in kinds.tolist()],
 		dtype=numpy.int64)
 
 	# A batch is often a single run, whose arrays are used as they are. Only
 	# bedGraph items have ends; the starts stand in for the others' ends,
 	# which are never read.
-	if len(runs) == 1:
-		starts, ends, values = runs[0][2:]
-		ends = starts if ends is None else ends
-	else:
-		starts = numpy.concatenate([run[2] for run in runs])
-		ends = numpy.concatenate([run[2] if run[3] is None else run[3] for run in
-			runs])
-		values = numpy.concatenate([run[4] for run in runs])
+	starts = _joined([run.starts for run in runs])
+	ends = _joined([run.ends for run in runs])
+	values = _joined([run.values for run in runs])
 
 	run_blocks = -(-counts // capacity)
 	n_blocks = int(run_blocks.sum())
-	block_run = numpy.repeat(numpy.arange(len(runs)), run_blocks)
+	block_run = numpy.repeat(numpy.arange(len(kinds)), run_blocks)
 	block_rank = numpy.arange(n_blocks) - numpy.repeat(numpy.cumsum(run_blocks)
 		- run_blocks, run_blocks)
 	run_first = numpy.cumsum(counts) - counts
@@ -1640,7 +1753,7 @@ def write_bigwig(paths: str | os.PathLike | list | tuple,
 	----------
 	paths: str, os.PathLike, or list or tuple of these
 		The file to write, or one file for each channel of `values`. Each is
-		created, or emptied.
+		created, or replaced once its values are written.
 
 	chrom_sizes: dict or list of (str, int)
 		The chromosomes and their lengths, in the order they are written: a

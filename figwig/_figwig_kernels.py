@@ -2170,18 +2170,19 @@ def _matrix_header(data, position):
 @numba.njit(nogil=True, cache=True)
 def _varints_fit(data, at, end, tile):
 	"""Whether data[at:end] holds whole varints, of up to three bytes each,
-	whose running sum stays below `tile`: one track's offsets in a sparse or
-	runs chunk."""
+	whose running sum stays below `tile` and grows: one track's offsets in a
+	sparse or runs chunk, of which only the first may be 0."""
 
-	p = 0
+	p, first = -1, 1
 	while at < end:
 		if at + 3 > end and data[at] >= 128 and (at + 1 >= end or (data[at + 1] >=
 				128 and (at + 2 >= end or data[at + 2] >= 128))):
 			return False
 		delta, at = _get_varint(data, at)
-		p += delta
-		if p >= tile:
+		here = p + delta + first
+		if here >= tile or here <= p:
 			return False
+		p, first = here, 0
 	return at == end
 
 
@@ -2280,7 +2281,8 @@ def _check_chunks(tile, data, positions, lengths, kinds, n_tracks, slots,
 						if slots[g] < 0:
 							at = end
 							continue
-						p = 0
+						# Offsets ascend, so only a track's first may be 0.
+						p, first = -1, 1
 						while at < end:
 							# A varint of up to three bytes, whole within the
 							# track's bytes: checked byte by byte near their end.
@@ -2290,10 +2292,11 @@ def _check_chunks(tile, data, positions, lengths, kinds, n_tracks, slots,
 								bad = True
 								break
 							delta, at = _get_varint(data, at)
-							p += delta
-							if p >= tile:
+							here = p + delta + first
+							if here >= tile or here <= p:
 								bad = True
 								break
+							p, first = here, 0
 						if bad or at != end:
 							bad = True
 							break

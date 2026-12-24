@@ -93,7 +93,8 @@ class BigWigReader:
 	"""A bigWig file, read many windows at a time on several threads.
 
 	`BigWigReader` reads the per-base values of many windows of the same
-	width in one call, straight into a float32 numpy array. It is built for
+	width in one call, straight into a numpy array, float32 unless `dtype`
+	says otherwise. It is built for
 	loading training data: tens or hundreds of thousands of windows, such as
 	1,000 bp around every peak and background region of an experiment.
 
@@ -101,12 +102,13 @@ class BigWigReader:
 	data index on the first read, after which the index is kept for every
 	later read. A read sorts its windows by position, so the order they are
 	given in does not matter. It finds the data blocks overlapping each window
-	in the index, and works through those blocks in batches of 256. Each
+	in the index, and works through those blocks in batches of 32 to 256. Each
 	batch is read from the file, decompressed and decoded straight into the
 	windows' rows of the output. A block that several windows of one batch
 	share, because they overlap or repeat, is decompressed once. Batches run
-	on up to `n_jobs` threads. zlib's own `uncompress()` and the numba decoder
-	both run without the GIL, so the threads run in parallel.
+	on up to `n_jobs` threads. The inflater (ISA-L where it is installed, and
+	otherwise zlib) and the numba decoder run without the GIL, so the threads
+	run in parallel.
 
 	Each base gets the value of the interval that covers it. A base that no
 	interval covers gets `missing`, 0 unless given, and a base past the end of
@@ -697,6 +699,18 @@ class _Windows:
 		self.n, self.width = n, width
 		self.names, self.codes = names, codes
 		self.starts = starts.astype(numpy.int64)
+		self._order = None
+
+	def order(self, ids, present):
+		"""The windows `present`, sorted by chromosome id and start. The last
+		order is kept, since the files of a read mostly number their
+		chromosomes alike."""
+
+		last = self._order
+		if last is None or not numpy.array_equal(last[0], ids):
+			last = self._order = ids, present[numpy.lexsort((self.starts[present],
+				ids[present]))]
+		return last[1]
 
 	def describe(self, j):
 		"""Window j as chrom:start-end."""
@@ -753,7 +767,7 @@ class _Read:
 		n_absent = int(absent.sum()) * windows.width
 		self.absent_counts = (n_absent * int(missing_capped), n_absent * int(
 			missing_rounded))
-		order = present[numpy.lexsort((starts[present], ids[present]))]
+		order = windows.order(ids, present)
 		n = len(order)
 
 		# The blocks [lo, hi) overlap a window: those that end after it starts
