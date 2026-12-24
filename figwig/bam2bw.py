@@ -247,8 +247,9 @@ def read_chrom_sizes(path):
 				"for compressed FASTA files -- recompress it with `bgzip`, or pass "
 				"a chrom_sizes file instead.").format(path))
 
-		for chrom, seq in fa.items():
-			chrom_sizes.append((chrom, len(seq)))
+		with fa:
+			for chrom, seq in fa.items():
+				chrom_sizes.append((chrom, len(seq)))
 
 	# If provided a chrom_sizes file, just use the provided lengths. Only the first
 	# two columns are read, so a samtools .fai index works here as well as a

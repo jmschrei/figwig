@@ -799,6 +799,32 @@ def test_bgzipped_fasta(stranded, bam, sizes, fastas, tmp_path):
 	assert actual == expected
 
 
+@pytest.mark.parametrize('compressed', [False, True])
+def test_a_fasta_is_closed_once_its_sizes_are_read(fastas, tmp_path,
+	monkeypatch, compressed):
+	"""pyfaidx's objects refer to each other, so a file left to them stays open
+	until a garbage collection, which may warn in whatever runs then."""
+
+	import pyfaidx
+
+	path = str(fastas[".fa"])
+	if compressed:
+		path = str(tmp_path / "compressed.fa.gz")
+		pysam.tabix_compress(str(fastas[".fa"]), path, force=True)
+
+	opened = []
+
+	class Fasta(pyfaidx.Fasta):
+		def __init__(self, *args, **kwargs):
+			super().__init__(*args, **kwargs)
+			file = self.faidx.file
+			opened.append(file._handle if compressed else file)
+
+	monkeypatch.setattr(pyfaidx, 'Fasta', Fasta)
+	assert len(figwig.bam2bw.read_chrom_sizes(path)) > 0
+	assert [file.closed for file in opened] == [True]
+
+
 ## Malformed input is rejected rather than silently mis-parsed
 #
 # These assert only that the run fails, not what it says. The current messages
