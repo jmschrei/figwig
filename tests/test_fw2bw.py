@@ -322,6 +322,52 @@ def test_every_track_gets_its_own_file(tmp_path):
 		2, 3]
 
 
+@pytest.mark.parametrize('flags, message', [(['-l', '77'], "level must be"),
+	(['-z', '-1'], "zooms")])
+def test_a_writer_that_cannot_be_opened_gives_its_message(tmp_path, fw, flags,
+		message):
+	out = tmp_path / 'out'
+	with pytest.raises(SystemExit, match=message):
+		main(['fw2bw', fw, '-o', str(out)] + flags)
+	assert os.listdir(out) == []
+
+
+@pytest.mark.parametrize('threads', ['1', '3'])
+def test_a_large_group_is_read_a_part_at_a_time(tmp_path, monkeypatch, threads):
+	"""The pieces of a group shrink with its tracks, and a group of more
+	tracks than are written at once takes several passes, with the bytes one
+	pass of large pieces writes."""
+
+	length, n = 5000, 23
+	path = str(tmp_path / 'many.fw')
+	values = numpy.random.default_rng(0).poisson(0.05, (1, n, length))
+	with FigWigWriter(path, {'chr1': length, 'chr2': 300}, ['t{}'.format(i) for i
+			in range(n)], groups=n, tile=64) as writer:
+		writer.write('chr1', [0], values)
+	monkeypatch.setattr(figwig.fw2bw, '_WINDOW', 128)
+
+	written, shapes = [], []
+	read = FigWigReader.read
+
+	def watched(self, *args, **kwargs):
+		out = read(self, *args, **kwargs)
+		shapes.append(out.shape)
+		return out
+
+	monkeypatch.setattr(FigWigReader, 'read', watched)
+	for name, piece_bytes, at_once in (('whole', 1 << 28, 512), ('parts', 4 *
+			128 * 3 * 8, 8)):
+		monkeypatch.setattr(figwig.fw2bw, '_PIECE_BYTES', piece_bytes)
+		monkeypatch.setattr(figwig.fw2bw, '_TRACKS_AT_ONCE', at_once)
+		shapes.clear()
+		main(['fw2bw', path, '-o', str(tmp_path / name), '-p', threads])
+		written.append({f: (tmp_path / name / f).read_bytes() for f in
+			os.listdir(tmp_path / name)})
+	assert max(shape[1] for shape in shapes) == 8
+	assert max(numpy.prod(shape) * 4 for shape in shapes) <= 4 * 128 * 3 * 8
+	assert len(written[0]) == n + 1 and written[0] == written[1]
+
+
 @pytest.mark.skipif(sys.platform == 'win32', reason="symbolic links need a "
 	"privilege on Windows")
 def test_outputs_that_are_links_are_written_through(tmp_path):
@@ -343,3 +389,35 @@ def test_outputs_that_are_links_are_written_through(tmp_path):
 		assert link.is_symlink() and (tmp_path / 'far' / link.name).read_bytes(
 			) != b'old'
 	assert sorted(os.listdir(tmp_path / 'far')) == ['a.fw.fwi', 'x.bw']
+
+
+@pytest.mark.parametrize('blocked', ['c.bw', 'many.tsv'])
+def test_a_failed_conversion_keeps_the_files_of_every_group(tmp_path,
+		monkeypatch, blocked):
+	"""A folder in the place of one output is refused before any is written,
+	and a failure in the last group leaves the first group's old files."""
+
+	path, out = str(tmp_path / 'many.fw'), tmp_path / 'out'
+	with FigWigWriter(path, {'chr1': 300}, ['a', 'b', 'c'], groups=1) as writer:
+		writer.write('chr1', [0], numpy.ones((1, 3, 300)))
+	out.mkdir()
+	for name in ('a.bw', 'b.bw'):
+		(out / name).write_bytes(b'old')
+	(out / blocked).mkdir()
+	with pytest.raises(SystemExit, match=blocked):
+		main(['fw2bw', path, '-o', str(out), '--force'])
+	assert sorted(os.listdir(out)) == sorted(['a.bw', 'b.bw', blocked])
+
+	(out / blocked).rmdir()
+	read = FigWigReader.read
+
+	def fail(self, *args, **kwargs):
+		if kwargs['tracks'] == [2]:
+			raise OSError('the disk is gone')
+		return read(self, *args, **kwargs)
+
+	monkeypatch.setattr(FigWigReader, 'read', fail)
+	with pytest.raises(SystemExit, match='the disk is gone'):
+		main(['fw2bw', path, '-o', str(out), '--force'])
+	assert sorted(os.listdir(out)) == ['a.bw', 'b.bw']
+	assert all((out / name).read_bytes() == b'old' for name in os.listdir(out))

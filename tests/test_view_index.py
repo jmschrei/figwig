@@ -15,6 +15,9 @@ import pytest
 from kaitaistruct import BytesIO
 from kaitaistruct import KaitaiStream
 
+import figwig.bam2bw
+import figwig.view_index
+
 from figwig import FigWigReader
 from figwig import FigWigWriter
 from figwig import view_index
@@ -627,3 +630,16 @@ def test_a_corrupt_chunk_is_refused(tmp_path, monkeypatch):
 	monkeypatch.setattr('figwig.view_index._keep_chunks', lambda *args: 0)
 	with pytest.raises(SystemExit, match='dense.fw holds a corrupt chunk'):
 		main(['view-index', str(path)])
+
+
+def test_a_negative_number_of_cores_counts_back_from_the_cpus(tmp_path,
+		monkeypatch):
+	given = []
+	monkeypatch.setattr(figwig.bam2bw, '_cpu_count', lambda: 6)
+	monkeypatch.setattr(figwig.view_index, '_write_all', lambda paths, n_jobs,
+		verbose: given.append(n_jobs) or [])
+	path = tmp_path / 'a.fw'
+	path.write_bytes(b'')
+	for parallel in ('3', '-1', '-2', '-9'):
+		main(['view-index', str(path), '-p', parallel])
+	assert given == [3, 6, 5, 1]

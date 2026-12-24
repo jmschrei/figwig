@@ -2,14 +2,14 @@
 
 Messages are quoted up to the first value they fill in. A call a writer's
 checks refuse writes nothing, and the writer stays usable; a write that fails
-partway, as on a full disk, closes it and saves nothing.
+partway, as on a full disk, closes it and leaves the path as it was.
 
 ## Any call
 
 | Message | Cause → fix |
 |---|---|
 | `unrecognized arguments: -f` (`bw2fw`, `fw2bw`, `merge`, `reorder`) | since 0.4.0 `-f` means only `--fragments` → `--force` |
-| numba `TypingError: … Invalid use of type(CPUDispatcher(<function …>)) with parameters …`, `TypeError: can't unbox array from PyObject into native value` | processes that compiled at the same time into one numba cache saved one kernel version over another → delete the cache's `.nbi`/`.nbc` files (`figwig/__pycache__`, or `NUMBA_CACHE_DIR`), then warm up in one process before starting workers (`references/threads-and-memory.md`) |
+| numba `TypingError: … Invalid use of type(CPUDispatcher(<function …>)) with parameters …`, `TypeError: can't unbox array from PyObject into native value` | figwig 0.3.2 or earlier, whose processes could save one kernel version over another in numba's cache when they compiled at the same time → upgrade, or delete the cache's `.nbi`/`.nbc` files (`figwig/__pycache__`, or `NUMBA_CACHE_DIR`) |
 
 ## Reading bigWigs
 
@@ -23,7 +23,7 @@ partway, as on a full disk, closes it and saves nothing.
 | `starts must be integers, not float64.` | a pandas column that held a NaN → `.astype("int64")` |
 | `chroms must have one name per start, or be a single name.` | |
 | `out must be a writeable, C-contiguous float32 array of shape (n, width).` | a list of files needs `(n, len(files), width)` |
-| `FileNotFoundError` on an `https://` path | → download first |
+| `FileNotFoundError` (`BigWigReader`) or `cannot be read: No such file or directory` (`FigWigReader`) on an `https://` path | neither reads URLs → download first |
 | `has been replaced or rewritten since this reader opened it` | the file at the path changed → open the reader again |
 | `N windows are on chromosomes not in X: …` | no data there → `absent='zero'`; `1` against `chr1` → rename in the call |
 | `takes 4 positional arguments but N were given` (`BigWigReader.read`, `FigWigReader.read`, `read_bigwig`, `read_figwig`) | since 0.4.0 everything after `width` is keyword-only → `tracks=`, `out=`, `n_jobs=` |
@@ -63,8 +63,9 @@ partway, as on a full disk, closes it and saves nothing.
 | `--barcode-column is a column number from 4`, `--barcode-column reads BED/tsv files of fragments, not X` | columns 1-3 are coordinates; a BAM has no barcode column |
 | `the line '...' does not hold a chromosome, a start, an end and a barcode in column N` | too few columns, or a coordinate that is not an integer; there is no per-line fallback in cell mode |
 | `N of the M lines of X (P%) are on ...`, `N of the M mapped reads of X (P%) are on chromosomes not in SIZES, and were left out: ...` | a warning, or `bam2fw`'s refusal when nothing is kept → expected for a few contigs; for most of the file, `22` against `chr22` (the message says so) or the wrong assembly: give the sizes the file was aligned to |
-| `X is cut short, or is not a gzip file: ...`, `X ends without the empty block that ends a BGZF file, so it was cut short` | a truncated download; cell mode refuses it where bam2bw's own loop raises `EOFError` |
-| `no fragment of X was counted: the file holds none` | an empty file, or only `#` lines |
+| `X is cut short, or is not a gzip file: ...`, `X ends without the empty block that ends a BGZF file, so it was cut short` | a truncated download; `--barcode-column` refuses it, and otherwise the second is a warning on stderr (`may have been cut short`), as a cut file counts only what is left → download the file again |
+| `X cannot be decompressed, so it is damaged` | a damaged gzip file → download it again |
+| `no fragment of X was counted: the file holds none`, `… none has a barcode in --cells` | an empty file, or only `#` lines; or barcodes spelled otherwise than in the file, such as without its `-1` suffix |
 | `lists a barcode more than once`, `--cells lists N barcodes, more than the M ...`, `holds more than N barcodes, which is the most a file with M chromosomes can keep apart` | a duplicate row in `--cells`; too many cells for the key layout → give `--cells` the cells to keep, or fewer chromosomes in `-s` |
 
 ## figwig files
@@ -81,7 +82,7 @@ partway, as on a full disk, closes it and saves nothing.
 | `which an earlier call already wrote`, `was begun by write` | `write` and `write_sparse` on one tile in two calls |
 | `came from another file, whose tracks cannot be written to` | `write` to a track `append` or `add_file` copied in |
 | `falls in tile N of 'chr1', which the group of 'x' holds from the file it came from` | `write_sparse` to a tile a copied-in group already holds → put those entries in a new file, or write the file again with them |
-| `is being appended to by another writer` | two `append=True` writers → wait for the first to close |
+| `is being appended to by another writer`, `changed as this writer opened it` | two `append=True` writers → wait for the first to close, and open the writer again |
 | `FigWigWriter(...) was never closed, and its values were not written.` (a `ResourceWarning`; the path is left as it was) | a `write` without `close` or a `with` block → use `with` |
 | `was written with order\|tile\|level ... where this writer has`, `was written with other chromosomes or lengths: it has ...` | `add_file` or `merge` of unlike files → `reorder` one, or `bw2fw -s` the same sizes |
 | `none of the chromosomes of x.bw is in the sizes file: it has chr1, chr2, ... and the sizes have 1, 2, ...` | `bw2fw -s` with another assembly's sizes, or names without `chr` → a sizes file naming the bigWig's chromosomes |
@@ -105,3 +106,5 @@ partway, as on a full disk, closes it and saves nothing.
 | `... does not match its checksum` (tables, index, header, or a chunk with `verify=True`), `cannot be read as a figwig file`, `a chunk of ... cannot be read`, `is not a regular file` | damaged, truncated, crafted, or not a file; always `ValueError` |
 | `exists; --append adds tracks to it, and --force writes over it`, `exists; --force writes over it` | a command onto an existing output |
 | `... has no row for ... in its first column ... The table has one column; a table is tab-separated, or comma-separated with a .csv extension.` | a space-separated metadata table |
+| `... has N rows for ... in its first column` | a metadata table with a repeated row, or with several files of one base name → one row per file, named by its path |
+| `the output X is also an input` (`bw2fw`) | → another `-o`; `--force` does not allow it |

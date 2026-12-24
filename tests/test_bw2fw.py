@@ -6,6 +6,7 @@ figwig file. The oracle is `read_bigwig` with `missing=0.0` on the same
 windows."""
 
 import os
+import pathlib
 import sys
 import subprocess
 
@@ -134,6 +135,23 @@ def test_csv_table(tmp_path, bigwigs):
 	main(['bw2fw', '-o', out, '-m', str(table)] + bigwigs[:2])
 	assert [track['cell'] for track in FigWigReader(out).tracks] == ['K562',
 		'HepG2']
+
+
+def test_rows_sharing_a_base_name_are_told_apart_by_their_paths(tmp_path,
+		bigwigs, monkeypatch):
+	"""A path spelled another way than in the table is still that file, and
+	not another file of the same base name."""
+
+	for name, source in (('d1', bigwigs[0]), ('d2', bigwigs[2])):
+		(tmp_path / name).mkdir()
+		(tmp_path / name / 'x.bw').write_bytes(pathlib.Path(source).read_bytes())
+	table = tmp_path / 'meta.tsv'
+	table.write_text("file\tname\nd1/x.bw\tone\nd2/x.bw\ttwo\n")
+	monkeypatch.chdir(tmp_path)
+	for given in ('d2/x.bw', './d2/x.bw', 'd1/../d2/x.bw', str(tmp_path / 'd2' /
+			'x.bw')):
+		main(['bw2fw', '-o', 'out.fw', '--force', '-m', str(table), given])
+		assert FigWigReader('out.fw').tracks[0]['name'] == 'two', given
 
 
 def test_table_without_a_row_for_an_input_fails(tmp_path, bigwigs):
@@ -512,3 +530,46 @@ def test_append_takes_a_negative_zero_as_the_recorded_zero(tmp_path, bigwigs):
 	main(['bw2fw', '-o', out, bigwigs[0]])
 	main(['bw2fw', '-o', out, '--append', '--missing', '-0.0', bigwigs[1]])
 	assert FigWigReader(out).attributes['missing'] == '0.0'
+
+
+def test_a_fasta_without_pyfaidx_names_the_extra(tmp_path, bigwigs,
+		monkeypatch):
+	monkeypatch.setitem(sys.modules, 'pyfaidx', None)
+	fasta = tmp_path / 'g.fa'
+	fasta.write_text(">chr1\nACGT\n")
+	with pytest.raises(SystemExit, match=r"pip install 'figwig\[bam2bw\]'"):
+		main(['bw2fw', '-o', str(tmp_path / 'out.fw'), '-s', str(fasta),
+			bigwigs[0]])
+
+
+def test_an_output_that_is_an_input_is_refused(tmp_path):
+	path = tmp_path / 'a.bw'
+	write_bigwig(path, {'chr1': 100}, 'chr1', [0], [[1.0, 2.0]])
+	table = tmp_path / 'm.tsv'
+	table.write_text('path\tname\na.bw\tx\n')
+	before = path.read_bytes(), table.read_text()
+	for output in (path, table, tmp_path / '.' / 'a.bw'):
+		for flags in ([], ['--force']):
+			with pytest.raises(SystemExit, match="is also an input"):
+				main(['bw2fw', str(path), '-m', str(table), '-o', str(output)] + flags)
+	assert (path.read_bytes(), table.read_text()) == before
+
+
+@pytest.mark.parametrize('rows', [
+	'a.bw\tx\na.bw\ty\n',             # a repeated row
+	'one/a.bw\tx\ntwo/a.bw\ty\n',     # two files of its base name
+	'{0}/a.bw\tx\n{0}/./a.bw\ty\n',   # its path in two spellings
+])
+def test_a_table_with_two_rows_for_an_input_is_refused(tmp_path, rows):
+	path = tmp_path / 'a.bw'
+	write_bigwig(path, {'chr1': 100}, 'chr1', [0], [[1.0, 2.0]])
+	table = tmp_path / 'm.tsv'
+	table.write_text('path\tname\n' + rows.format(tmp_path))
+	with pytest.raises(SystemExit, match="has 2 rows for"):
+		main(['bw2fw', str(path), '-m', str(table), '-o', str(tmp_path / 'o.fw')])
+	assert not (tmp_path / 'o.fw').exists()
+	# Rows of other files are no matter, and its own path comes first.
+	table.write_text('path\tname\nb.bw\tp\nb.bw\tq\none/a.bw\tr\n{}\ts\n'.format(
+		path))
+	main(['bw2fw', str(path), '-m', str(table), '-o', str(tmp_path / 'o.fw')])
+	assert FigWigReader(tmp_path / 'o.fw').tracks[0]['name'] == 's'

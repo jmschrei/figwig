@@ -13,6 +13,7 @@ strings they were.
 """
 
 import csv
+import errno
 import os
 
 
@@ -23,6 +24,33 @@ def _refuse_existing(path, flag, besides=()):
 	if os.path.exists(path) and not any(os.path.exists(other) and
 			os.path.samefile(path, other) for other in besides):
 		raise ValueError("{} exists; {} writes over it.".format(path, flag))
+
+
+def _refuse_input(path, inputs):
+	"""Raise where the output `path` is one of the files `inputs`, which
+	writing it would destroy."""
+
+	for name in inputs:
+		if name is not None and os.path.exists(path) and os.path.exists(name) \
+				and os.path.samefile(path, name):
+			raise ValueError("the output {} is also an input; write it somewhere "
+				"else.".format(path))
+
+
+def _check_folder(path):
+	"""Raise unless the folder `path` is to be written in exists, before the
+	input is read rather than after."""
+
+	folder = os.path.dirname(os.path.abspath(path))
+	if not os.path.isdir(folder):
+		raise ValueError("the output folder {} does not exist.".format(folder))
+
+
+def _is_full(error):
+	"""Whether `error` says that a disk, a quota or a file can take no more."""
+
+	return isinstance(error, OSError) and error.errno in (errno.ENOSPC,
+		errno.EFBIG, getattr(errno, 'EDQUOT', None))
 
 
 def _exit(prog, error, **renames):
@@ -72,25 +100,34 @@ def _read_table(path):
 
 def _match_rows(path, records, header, filenames):
 	"""The row of each input file, matched on the first column by the path
-	given or its base name."""
+	given, however it is spelled, or else by its base name. Two rows that
+	match a file equally well are refused."""
 
-	by_key = {}
+	by_path, by_key, by_base = {}, {}, {}
 	for record in records:
 		key = record[header[0]]
-		by_key[key] = record
-		by_key.setdefault(os.path.basename(key), record)
+		for table, name in ((by_path, os.path.abspath(key)), (by_key, key),
+				(by_base, os.path.basename(key))):
+			table.setdefault(name, []).append(record)
 
 	rows = []
 	for filename in filenames:
-		record = by_key.get(filename, by_key.get(os.path.basename(filename)))
-		if record is None:
+		base = os.path.basename(filename)
+		found = by_path.get(os.path.abspath(filename)) or by_key.get(base) or \
+			by_base.get(base)
+		if found is None:
 			hint = ""
 			if len(header) == 1 and ' ' in header[0]:
 				hint = (" The table has one column; a table is tab-separated, or "
 					"comma-separated with a .csv extension.")
 			raise ValueError("{} has no row for {} in its first column, {!r}.{}"
 				.format(path, filename, header[0], hint))
-		rows.append(record)
+		if len(found) > 1:
+			raise ValueError("{} has {} rows for {} in its first column, {!r}: {}. "
+				"Give each file one row, by its path where base names repeat."
+				.format(path, len(found), filename, header[0], ", ".join(row[header[
+				0]] for row in found[:3])))
+		rows.append(found[0])
 
 	return rows
 

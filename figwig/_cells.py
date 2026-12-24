@@ -897,10 +897,21 @@ def _finish_bucket(keys, cell_bits, tile_bits):
 	return keys[:n], cells[:n], counts[:n]
 
 
-def _is_bgzf(filename):
+def _is_bgzf(filename, throughout=False):
+	"""Whether a file starts with a BGZF block or, with `throughout`, is
+	nothing but BGZF blocks, by the header of each."""
+
 	with open(filename, 'rb') as handle:
-		header = handle.read(16)
-	return header[:4] == _IV_BGZF_HEADER and header[10:16] == _IV_BGZF_EXTRA
+		size = os.fstat(handle.fileno()).st_size
+		at = 0
+		while True:
+			header = handle.read(18)
+			if header[:4] != _IV_BGZF_HEADER or header[10:16] != _IV_BGZF_EXTRA:
+				return False
+			at += int.from_bytes(header[16:18], 'little') + 1
+			if not throughout or at >= size:
+				return not throughout or at == size
+			handle.seek(at)
 
 
 def _check_bgzf_end(filename):

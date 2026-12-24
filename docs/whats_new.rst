@@ -69,6 +69,10 @@ Converters and commands
 
 	- ``figwig view-index`` writes an optional index beside a figwig file, ``atac.fw.fwi`` for ``atac.fw``, for viewers that read one region at a time, over HTTP or from a disk. The figwig format and its files do not change. Finding one region's chunks took most of its group's index, 648 KB for a genome-wide ATAC-seq track, and there was nothing between a base and a tile. With the index a viewer reads any region in 2 or 3 requests, 38 KB for 40 kb of that track in place of 680 KB, and has the sum, the largest and smallest value and the number of bases with data in bins of 1,024 bases and coarser. The index takes 0.9% of that track's size, and a larger share of a small file, up to 48% of the 67 small tracks measured, for one of 0.5 MB. One command indexes many files at a time. The layout is on :doc:`view_index`, and in ``docs/figwig_view_index.ksy``. Thanks @grandrews7! (#69)
 
+	- ``figwig fw2bw`` reads a group of many tracks in smaller pieces and writes at most 512 of its bigWigs at a time. 200 sparse tracks in one group peak at under 2 GB instead of 6.8 GB, and a group of more than 512 tracks, such as the cells of ``bam2fw --barcode-column``, is converted where it was refused. The bigWigs are the same to the byte, and are moved into place together once the last is complete, so that a conversion that fails leaves the ones that were there.
+
+	- ``figwig view-index`` takes any negative ``-p``, counted back from the number of CPUs, as the other commands do.
+
 Platforms
 ---------
 
@@ -111,6 +115,8 @@ Fixes
 
 	- An output path that is a symbolic link stays one, and the file it leads to is replaced, where a figwig file replaced the link.
 
+	- ``figwig bw2fw`` refuses an output that is one of its inputs, which ``--force`` wrote over. A metadata table (``-m``) with more than one row for a file, repeated or of the same base name, raises, where the last or the first was taken. ``figwig install-skill`` into the package's own folder is a message rather than a traceback.
+
 	- ``write_bigwig`` given one path twice kept only the last channel. It now raises.
 
 	- ``figwig merge`` kept the first file's ``missing`` attribute, by which ``fw2bw`` then wrote every track. It now refuses files that record different values, and ``bw2fw --append`` writes the new tracks by the file's value and refuses another.
@@ -127,7 +133,7 @@ Fixes
 
 	- A ``BigWigReader`` opened by a relative path failed after a ``chdir``, and a ``FigWigWriter`` opened by one wrote its file in the directory it was closed from.
 
-	- ``figwig bam2bw`` takes ``-ps -3``, and ``-ns`` likewise, where only ``-ps=-3`` worked.
+	- ``figwig bam2bw`` and ``figwig bam2fw`` take ``-ps -3``, and ``-ns`` likewise, where only ``-ps=-3`` worked. With ``-c``, neither prints that 0 entries fell outside the chromosomes, and a CRAM file without an index no longer prints an htslib error.
 
 	- A chromosome named twice in the sizes given to ``figwig bam2fw``, and a gzip file cut short given to it or to ``bam2bw``, are messages rather than tracebacks.
 
@@ -143,11 +149,19 @@ Fixes
 
 	- ``BigWigWriter.close`` returned as if it had worked when the last bytes of the file could not be written. It now raises, and so does every later ``close`` of a writer of either kind whose ``close`` failed.
 
+	- ``figwig fiberbam2fw`` read a numeric modification code in an MM tag, such as ``C+21839`` for 4mC, as one code per digit, and gave the m6A and 5mC calls after it the wrong probabilities. It also never ended when given ``-t 0``.
+
+	- A metadata table with rows for two files of one base name, ``d1/x.bw`` and ``d2/x.bw``, gave ``./d2/x.bw``, or its absolute path, the row of ``d1/x.bw``. It is now matched by its path first.
+
 	- A track kept in track order stored a value that float32 rounds to 0, such as 1e-60, as a nonzero base of value 0, counted in ``stats`` and returned by sparse reads.
 
 	- The zoom levels of a figwig file whose tiles were each written in several pieces are now the sums of the tile sums the file holds, as :doc:`format` says; they differed in about the seventh digit.
 
 	- A ``FigWigWriter`` with several threads warned of an overflow, and failed where warnings are errors, when a tile's sum passed float32's range. It refuses a directory as its path before writing rather than at ``close``, and says that ``groups`` is a list of lists when given a list of names.
+
+	- ``figwig bam2fw`` and ``figwig bam2bw`` warn of a BGZF fragments file without the empty block that ends one, as a file cut short between two blocks is, whose counts are only of what is left; ``--barcode-column`` refused it already. A damaged gzip file is a message rather than a traceback, and so is an output folder that does not exist, which is found before the input is read. ``bam2fw`` stops at a full disk, where it read the input again up to twice before saying so.
+
+	- ``figwig fw2bw`` ended in a ``KeyError`` when a bigWig could not be opened or its ``-l`` or ``-z`` was out of range, and ``figwig bw2fw -s genome.fa`` in a ``ModuleNotFoundError`` without the ``bam2bw`` extra. Both are messages.
 
 	- ``figwig bam2fw -m`` ignored a ``dtype`` column, which now sets the dtype of its file's tracks over ``--dtype``, as it does for ``bw2fw`` and ``bam2fw --cells``. A table that holds one now gives tracks of that dtype.
 

@@ -117,7 +117,7 @@ def test_force_into_the_bundled_location_leaves_the_skill_in_place(tmp_path,
 	monkeypatch.setattr(figwig.install_skill, "__file__", str(tmp_path / "pkg" /
 		"install_skill.py"))
 
-	with pytest.raises(ValueError, match="is the bundled skill itself"):
+	with pytest.raises(SystemExit, match="is the bundled skill itself"):
 		install(tmp_path / "pkg" / "skills", "--force")
 	assert (source / "SKILL.md").read_text() == "skill"
 

@@ -33,12 +33,13 @@ from ._view_kernels import NONZERO
 from ._view_kernels import SMALLEST
 from ._view_kernels import SUM
 from ._view_kernels import _keep_chunks
+from .bam2bw import _cores
 from .bigwig import _check_n_jobs
 from .figwig import _HEADER
 from .figwig import _load_batch
 from .figwig import _open_read
-from .figwig import _temporary_path
 from .figwig import FigWigReader
+from .writer import _temporary_path
 
 
 VERSION = 1
@@ -395,7 +396,8 @@ def _parser(prog):
 	parser.add_argument('figwig', nargs='+', help="The figwig files to read, "
 		"several of them at a time with -p.")
 	parser.add_argument('-p', '--parallel', default=1, type=int, help="The "
-		"number of cores to use. Default is 1.")
+		"number of cores to use, or a negative number to count back from the "
+		"number of CPUs: -1 is all of them. Default is 1.")
 	parser.add_argument('--force', action='store_true', help="Write "
 		"over .fwi files, which are refused without it.")
 	parser.add_argument('-v', '--verbose', action='store_true', help="Print the "
@@ -414,7 +416,8 @@ def main(argv=None, prog='figwig view-index'):
 			for path in args.figwig:
 				_refuse_existing(path + SUFFIX, '--force')
 		paths = list(dict.fromkeys(args.figwig))
-		failed = _write_all(paths, args.parallel, args.verbose)
+		failed = _write_all(paths, _cores(args.parallel) if args.parallel < 0 else
+			args.parallel, args.verbose)
 	except (ValueError, TypeError, OSError) as e:
 		raise _exit(prog, e)
 	if failed:

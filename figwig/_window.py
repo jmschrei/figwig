@@ -29,6 +29,7 @@ from concurrent.futures import wait
 
 import numpy
 
+from ._tables import _is_full
 from .bam2bw import _jit
 
 # Bases written at a time: a multiple of every tile, so that no call ends
@@ -681,6 +682,7 @@ def bam2fw_window(args, chrom_sizes, cores, tracks, groups):
 	from .bam2bw import _KEY_BIAS
 	from .bam2bw import _KEY_SHIFT
 	from .bam2bw import _left_out
+	from .bam2bw import _losses
 	from .bam2bw import _tqdm
 	from .figwig import FigWigWriter
 	from ._stream import _FRAGMENT_EXTENSIONS
@@ -824,7 +826,10 @@ def bam2fw_window(args, chrom_sizes, cores, tracks, groups):
 					for part in parts:
 						writer.add_file(part)
 
-	except Exception:
+	except Exception as e:
+		# The other readers write to the same disk.
+		if _is_full(e):
+			raise
 		# Whatever this raises that the other readers would raise too is raised
 		# again by them, with their message.
 		return None
@@ -839,6 +844,7 @@ def bam2fw_window(args, chrom_sizes, cores, tracks, groups):
 	# those of fragments files alone, or with --coverage, in that of the sizes.
 	if args.coverage or not any(name.endswith('.bam') for name in args.filename):
 		lost = {chrom: lost[chrom] for chrom in chroms if chrom in lost}
+	lost = _losses(lost)
 	if len(lost) > 0:
 		print("{} entries fell outside the provided chromosome sizes and were "
 			"discarded ({}).".format(sum(lost.values()), ", ".join(

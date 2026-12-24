@@ -19,7 +19,8 @@ figwig view-index -p 8 k562.fw hepg2.fw                                         
 - An existing output is refused unless `--force` (`-f` means `--fragments`,
   in `bam2bw` and `bam2fw`); `--append` adds to one instead. Outputs are
   written beside their path and moved into place when complete, so a
-  killed conversion leaves no half-written file. `-p` (1 by default) is
+  failed conversion leaves nothing there; a killed one may leave a
+  `.partial` file or a hidden `.figwig-parts` folder beside it, to delete. `-p` (1 by default) is
   threads; `merge` takes none. `-v` prints a line per group and a summary
   on stderr. A missing input is a message, Ctrl-C exits 130.
 - `-m` is a metadata table: tab-separated (or `.csv`), a header, one row
@@ -66,14 +67,16 @@ figwig view-index -p 8 k562.fw hepg2.fw                                         
 `<track name>.bw` per track in `-o`; a name another track already has
 gets the track's index (`atac.5.bw`) and the table says which is whose.
 Zeros and a float track's NaN are left out, as `BigWigWriter` leaves them
-out with `missing=0.0`; `--missing nan` leaves NaN out and writes the
+out with `missing=0.0`, and integers above 2**24 are rounded to float32;
+`--missing nan` leaves NaN out and writes the
 zeros, for a file made with `bw2fw --missing
 nan`. `-z N` writes N zoom levels (0 by default; a browser wants 10). There
 is no bedGraph export: `fw2bw` then `bigWigToBedGraph`, or `read_entries`.
 
 ## bam2fw
 
-`figwig bam2bw`'s options, read the same way on `-p` cores, but each input
+`figwig bam2bw`'s counting flags (`-u`, `-f`, `-3p`, `-c`, `-ps`, `-ns`, `-sf`, `-r`,
+`-mp`; `references/bam2bw.md`), read the same way on `-p` cores, but each input
 file becomes its own pair of tracks `<name>.+` and `<name>.-` (one with
 `-u`) in one group, named by the table's `name` column or the file name;
 the table's other columns are the tracks' attributes, plus `strand`. `-r`
@@ -135,8 +138,8 @@ a read past its chromosome's header length, is refused; an unplaceable MM
 (skip past the read, short ML, 6mA on T+ or A-, hard clip or no SEQ) is
 warned about once and its calls are left out. It matches `ft extract --all`
 and htslib's MM/ML reading; the output does not depend on `-p`. Memory is
-1.5 GB at `-p 4` on 8,647 alignments with the default `--group-size 1024`
-and 0.9 GB at 256.
+1.6 GB at `-p 4` on 8,647 alignments with the default `--group-size 1024`
+and 0.85 GB at 256.
 
 ## reorder and merge
 

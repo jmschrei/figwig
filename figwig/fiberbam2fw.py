@@ -34,6 +34,7 @@ from ._tables import _exit
 from ._tables import _match_rows
 from ._tables import _read_table
 from ._tables import _refuse_existing
+from .figwig import _check_tile
 from .figwig import _DEFAULT_TILE
 from .figwig import FigWigWriter
 from ._numba_cache import _check_cache_loads
@@ -234,6 +235,13 @@ def _mod_calls(seq, reverse, refpos, mm, ml, threshold, complement,
 		i += 2
 		n_codes = 0
 		while i < n_mm and mm[i] != 44 and mm[i] != 59 and mm[i] != 63 and mm[i] != 46:
+			if n_codes == 0 and 48 <= mm[i] <= 57:
+				# A ChEBI number is one code, kept as 0: neither m6A nor 5mC.
+				codes[0] = 0
+				n_codes = 1
+				while i < n_mm and 48 <= mm[i] <= 57:
+					i += 1
+				break
 			if n_codes < 8:
 				codes[n_codes] = mm[i]
 				n_codes += 1
@@ -1333,6 +1341,7 @@ def main(argv=None, prog='figwig fiberbam2fw'):
 			raise ValueError("--channels needs each channel once.")
 		if args.threshold is not None and not 1 <= args.threshold <= 255:
 			raise ValueError("--threshold is a probability from 1 to 255.")
+		_check_tile(args.tile)
 		if args.group_size < 1 or args.group_size * args.tile > _CHUNK_VALUES:
 			raise ValueError("--group-size is from 1 to {:,} reads at tile {:,}, "
 				"since a chunk holds at most 2**29 values.".format(

@@ -14,6 +14,7 @@ that are NaN with `--missing nan`; a NaN is left out either way.
 
 import argparse
 import collections
+import errno
 import os
 import sys
 
@@ -25,11 +26,13 @@ from .bam2bw import _cores
 from ._tables import _exit
 from ._tables import _refuse_existing
 from ._tables import _write_table
-from .figwig import _temporary_path
+from .writer import _temporary_path
 from .figwig import FigWigReader
 from .writer import BigWigWriter
 
 _PIECE = 1 << 22
+_PIECE_BYTES = 1 << 29  # a piece of a group of many tracks, about
+_TRACKS_AT_ONCE = 512  # bigWigs of a group open at once, at most
 _AHEAD = 2  # pieces of a group whose bigWigs are being written at once, at most
 _WINDOW = 1 << 16
 
@@ -145,12 +148,17 @@ def _convert(path, directory, ids, zooms=0, level=6, n_jobs=1, verbose=False,
 	# group writes n_jobs at a time, each piece whole before the next is
 	# read, so that a second piece is held only where the group has no more
 	# tracks than threads.
-	# Each bigWig is written beside its name and moved there once complete,
-	# so that a conversion that fails or is killed leaves no half-written
-	# bigWig under a final name.
-	paths, partials = {}, {}
+	# Each bigWig is written beside its name, and all are moved there once
+	# the last is complete, so that a conversion that fails or is killed
+	# leaves the bigWigs that were there.
+	paths, partials = {i: os.path.join(directory, names[i]) for i in
+		ids.tolist()}, {}
+	for path_ in (*paths.values(), table):
+		if os.path.isdir(path_):
+			raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path_)
 	reading = ThreadPoolExecutor(1)
-	for g, members in by_group.items():
+	for g, members in [(g, every[k:k + _TRACKS_AT_ONCE]) for g, every
+			in by_group.items() for k in range(0, len(every), _TRACKS_AT_ONCE)]:
 		writers, lanes, ahead = {}, {}, collections.deque()
 		pool, threads = None, []
 		try:
@@ -158,7 +166,6 @@ def _convert(path, directory, ids, zooms=0, level=6, n_jobs=1, verbose=False,
 				pool = ThreadPoolExecutor(n_jobs)
 				threads.append(pool)
 			for i in members:
-				paths[i] = os.path.join(directory, names[i])
 				partials[i] = _temporary_path(paths[i])
 				writers[i] = BigWigWriter(partials[i], chrom_sizes, zooms=zooms,
 					level=level, n_jobs=max(1, n_jobs // len(members)))
@@ -185,9 +192,11 @@ def _convert(path, directory, ids, zooms=0, level=6, n_jobs=1, verbose=False,
 					dtype='float32', n_jobs=n_jobs)
 
 			# Each piece is read while the one before it is written.
-			pieces = [(chrom, numpy.arange(a, min(length, a + _PIECE), int(min(
+			size = min(_PIECE, max(1, _PIECE_BYTES // (4 * len(members) *
+				_WINDOW)) * _WINDOW)
+			pieces = [(chrom, numpy.arange(a, min(length, a + size), int(min(
 				_WINDOW, length))), int(min(_WINDOW, length))) for chrom, length in
-				chrom_sizes for a in range(0, length, _PIECE)]
+				chrom_sizes for a in range(0, length, size)]
 			future = reading.submit(read, pieces[0]) if pieces else None
 			told = False
 			for k, piece in enumerate(pieces):
@@ -208,24 +217,24 @@ def _convert(path, directory, ids, zooms=0, level=6, n_jobs=1, verbose=False,
 
 			for writer in writers.values():
 				writer.close()
-			for i in members:
-				os.replace(partials[i], os.path.realpath(paths[i]))
 		except BaseException as error:
 			reading.shutdown()
 			for lane in threads:
 				lane.shutdown(cancel_futures=True)
 			for writer in writers.values():
 				writer.__exit__(type(error), error, error.__traceback__)
-			for i in members:
-				try:
-					os.remove(partials[i])
-				except OSError:
-					pass
+			_remove(partials.values())
 			raise
 		finally:
 			for lane in threads:
 				lane.shutdown()
 	reading.shutdown()
+	try:
+		for i, partial in partials.items():
+			os.replace(partial, os.path.realpath(paths[i]))
+	except BaseException:
+		_remove(partials.values())
+		raise
 
 	keys = ['file', 'name', 'dtype']
 	for i in ids.tolist():
@@ -242,6 +251,16 @@ def _convert(path, directory, ids, zooms=0, level=6, n_jobs=1, verbose=False,
 
 	_write_table(table, keys, records)
 	return table
+
+
+def _remove(paths):
+	"""Remove the files of `paths` that are there."""
+
+	for path in paths:
+		try:
+			os.remove(path)
+		except OSError:
+			pass
 
 
 def _text(value):
