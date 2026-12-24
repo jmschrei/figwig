@@ -105,8 +105,9 @@ as an attribute; a raw 10x file holds hundreds of thousands of non-cell
 barcodes, so pass the called cells. Fragments of unlisted barcodes are left
 out (`-v` counts them). Use `-f` to count both ends, as for any fragments
 file. Past 33 million fragment ends the keys go to `TMPDIR` (8 bytes each), so
-memory stops growing with the reads: 0.8 GB for 200 million fragments of 10,246
-cells at `-p 8`, 1.9 GB at `-p 32`, and more with several groups. Several files give `<name>.<barcode>` tracks, a
+memory stops growing with the reads: with `-f`, 1.1 GB for 200 million
+fragments of 10,246 cells at `-p 8` and 2.3 GB at `-p 32`, and more with several
+groups. Several files give `<name>.<barcode>` tracks, a
 group per file.
 
 ## fiberbam2fw
