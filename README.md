@@ -9,14 +9,14 @@ number of signal tracks, single-cell experiments, Hi-C data (and scHi-C!),
 fiber-seq and other single-molecule experiments at basepair resolution in a consistent
 and optimized file format. The figwig has been optimized for both reading and writing,
 supports 1D, 2D, and non-contiguous reads, and is built with machine learning and AI
-usage in mind. The files are usually significantly smaller than corresponding bigwigs,
+usage in mind. The files are usually significantly smaller than corresponding bigWigs,
 due to a combination of compression tricks and using the smallest dtype to store
 data, down to uint8, instead of always using float32.
 
 This repository implements fast, multi-threaded readers and writers of bigWig and
 figwig files, into and out of numpy. It also contains a formal specification for the
 figwig file format which can be used to create your own readers and writers in
-any language. It also contains command-line tools for
+any language, and command-line tools for
 converting various forms of data, including fragment files, BAM files, and bigWig
 files into figwig files. Finally, figwigs and bigWigs can be read straight into GPU
 memory, for deep learning models in any framework.
@@ -32,13 +32,14 @@ Built on work from Nezar Abdennur and Jack Huey.
 | The same BAM's per-base coverage, like deepTools | **1.6 s** at `-p 8` | 14.9 s on 8 processes, `bamCoverage --binSize 1`, the same value at every base |
 | Read 8,192 windows of 2,048 bp from 48 count tracks on chr1 | **0.071 s** on 8 threads, **0.040 s** on 32, from one figwig file | 0.19 s and 0.083 s from 48 bigWigs, figwig; 5.9 s pybigtools; 4.0 s zarr |
 | A DataLoader batch of 64 windows x 48 tracks as a CUDA tensor | **4 ms** from one figwig file | 30 ms from the bigWigs, figwig; 120 ms pybigtools |
-| 10 pseudobulks of 10,246 cells over 8,192 windows | **0.29 s** on 8 threads | 0.45 s from an in-memory scipy CSR, its fastest, on 1 thread; 95 s from one bigWig per cell |
-| Convert 257.6 million 10x fragments to 10,246 per-cell tracks | **8 s** at `-p 8`, **3.9 s** at `-p 32`, 19 GB and 22 GB peak | 140 s, 24 GB, a pandas recipe; 217 s, 8 GB, SnapATAC2 (fragments, not counts) |
+| 10 pseudobulks of 10,246 cells over 8,192 windows | **0.29 s** on 8 threads | 0.45 s from an in-memory scipy CSR; 95 s from one bigWig per cell |
+| Convert 257.6 million 10x fragments to 10,246 per-cell tracks | **7.9 s** at `-p 8`, **4.6 s** at `-p 32`, 1.2 GB and 2.4 GB peak | 140 s, 24 GB, a pandas recipe; 217 s, 8 GB, SnapATAC2 (fragments, not counts) |
 
 Measured on a 2x AMD EPYC 9575F with Python 3.13 and numba 0.68. The
 [benchmarks page](https://figwig.readthedocs.io/en/latest/benchmarks.html) has
-every setup, the other tables (figwig files against bigWigs, zarr and HDF5 at
-6, 48 and 512 tracks; writers; threads) and the plots.
+the setups, the other tables (figwig files against bigWigs, zarr and HDF5 at
+6, 48 and 512 tracks; writers; threads) and the plots. The table below
+was measured in another run, so its times differ a little from those above.
 
 <!-- readme-table:start -->
 <details>
@@ -86,27 +87,16 @@ uv add figwig
 It needs Python 3.10 or later, numpy 1.23 or later, and numba 0.58 or later.
 Optional extras:
 
-- `figwig[fast]` adds the `deflate` package, which writes bigWigs several
-  times faster and reads figwig files about twice as fast.
-- `figwig[isal]` adds the `isal` package, whose ISA-L reads bigWigs 1.3 to 1.6
-  times faster, with the same values.
-- `figwig[bam2bw]` adds pysam, pyfaidx, biopython, tqdm, isal and deflate,
-  which `figwig bam2bw` needs. `figwig bam2bw` runs on Linux and macOS, since
-  pysam does not support Windows.
-- `figwig[scipy]` adds scipy, with which `FigWigReader.read(..., sparse="csr")`
-  reads windows as a sparse matrix.
-- `figwig[cuda]` adds cupy (for CUDA 12; install `cupy-cuda13x` or
-  `cupy-cuda11x` otherwise), with which `FigWigReader.read(..., device="cuda")`
-  lands windows in GPU memory, for `torch.from_dlpack` and its JAX and
-  TensorFlow equivalents.
-
-```bash
-pip install "figwig[fast]"
-pip install "figwig[isal]"
-pip install "figwig[bam2bw]"
-pip install "figwig[scipy]"
-pip install "figwig[cuda]"
-```
+- `figwig[fast]` adds libdeflate, which writes bigWigs several times faster and
+  reads figwig files about twice as fast.
+- `figwig[isal]` adds ISA-L, which reads bigWigs 1.3 to 1.6 times faster.
+- `figwig[bam2bw]` adds what `figwig bam2bw`, `bam2fw` and `fiberbam2fw` need, and
+  the two above. These commands run on Linux and macOS, since pysam does not
+  support Windows.
+- `figwig[scipy]` adds scipy, for reading windows of a figwig file as a sparse
+  matrix (`sparse="csr"`).
+- `figwig[cuda]` adds cupy for CUDA 12, for reading straight into GPU memory
+  (`device="cuda"`); install `cupy-cuda13x` or `cupy-cuda11x` for CUDA 13 or 11.
 
 ### Development install
 
@@ -119,21 +109,17 @@ uv run pytest -n 8    # the tests on 8 cores; the first run compiles the kernels
 
 ## Claude Code Skill
 
-figwig ships a [Claude Code](https://claude.com/claude-code) skill that
-teaches a coding agent to use figwig in any project: reading windows,
-writing predictions, intervals and counts, converting reads with
-`figwig bam2bw`, figwig files and their converters, the rules a write
-follows, what each error means, and how much threads gain. Install it into
-`~/.claude/skills/figwig` with:
+figwig ships a [Claude Code](https://claude.com/claude-code) skill that teaches a
+coding agent to use it in any project. Install it into `~/.claude/skills/figwig`
+with:
 
 ```bash
 figwig install-skill
 ```
 
-After upgrading figwig, run `figwig install-skill --force` to replace the
-installed copy, which it otherwise leaves, with a message. `-d DIRECTORY`
-installs into another skills directory, and `--symlink` links to the copy
-inside the installed package instead of copying it.
+After upgrading figwig, run `figwig install-skill --force` to replace the installed
+copy. `-d DIRECTORY` installs into another skills directory, and `--symlink` links to
+the copy inside the installed package.
 
 ## Python API
 
@@ -165,7 +151,8 @@ print(y.sum(axis=1))
 Window `j` covers `[starts[j], starts[j] + width)` on `chroms[j]`, 0-based as
 in BED files, and is written into row `j`, whatever order the windows are
 given in. A base that no interval covers is `missing`, 0 unless given, and a
-base past the end of its chromosome is NaN, or `oob` if given. A
+base past the end of its chromosome is NaN, or `oob` if given. A window on a
+chromosome the file does not have raises, unless `absent="zero"` is given. A
 `BigWigReader` reads the file's index once and keeps it, and can be pickled to
 DataLoader workers.
 
@@ -259,38 +246,21 @@ print(y.shape, y.dtype, numpy.array_equal(y[:, 0], counts[:, 0]))
 # (3, 1, 2114) uint8 True
 ```
 
-A figwig file holds many tracks over one genome, each with attributes that
-`select` matches, and is read like a bigWig: many windows of one width in
-one call, from any subset of the tracks, into `(windows, tracks, width)` in
-the tracks' own dtype. The same read gives the nonzero bases as a sparse
-list with `sparse=True`, the tracks summed per label with `labels=`, or
-each window summed per bin with `bins=`; `sums` gives each track's total
-over intervals of any lengths; `tile_sums` gives each track's sum per tile,
-or per bin of a zoom level, without decoding a chunk; and `device="cuda"`
-lands the output of `read` and `sums` in GPU memory, where
-`torch.from_dlpack` takes it without a copy. A base no track wrote is 0, as
-is a bigWig's no-data unless `bw2fw --missing nan` keeps them apart.
+A figwig file holds many tracks over one genome, each with attributes that `select`
+matches. It is read like a bigWig, many windows in one call, from any subset of the
+tracks, into `(windows, tracks, width)` in the tracks' own dtype. The same `read` can
+give the nonzero bases alone (`sparse=`), the tracks summed per label, such as cells
+into pseudobulks (`labels=`), or each window summed per bin (`bins=`). `sums` gives
+each track's total over intervals of any lengths, `write_sparse` writes nonzero bases
+such as the cut sites of single cells, and `device="cuda"` lands a read in GPU
+memory. The first call of each kind in a new environment compiles for up to 20 s,
+with nothing printed meanwhile.
 
-A file is written in position order, for reading windows across many
-tracks, or in track order, for reading a few tracks over the genome, and
-`figwig reorder` rewrites it in the other; `write_sparse` takes nonzero
-bases as entries, such as the cut sites of single cells. `fw.tracks`,
-`fw.stats` and `fw.chrom_sizes` say what a file holds, as `figwig info`
-does from the shell. The first read of each kind in a new environment
-compiles its kernels, with nothing printed meanwhile; numba caches them
-beside the package, or in the user's cache directory when the package
-directory is read-only, and `NUMBA_CACHE_DIR` chooses another.
-
-The [figwig files](https://figwig.readthedocs.io/en/latest/figwig.html) guide
-covers the layout, the API and the converters, and
-[the format page](https://figwig.readthedocs.io/en/latest/format.html)
-specifies the format byte by byte, with a Kaitai Struct definition and a
-reference reader. The
-[reading](https://figwig.readthedocs.io/en/latest/reading.html) and
-[writing](https://figwig.readthedocs.io/en/latest/writing.html) guides cover
-values and coordinates, chromosomes a file does not have, PyTorch data
-loaders, binned values, the files figwig refuses and falling back to another
-reader, compression, zoom levels, and files identical to pyBigWig's.
+The guides cover [bigWig reading](https://figwig.readthedocs.io/en/latest/reading.html)
+and [writing](https://figwig.readthedocs.io/en/latest/writing.html), with PyTorch data
+loaders, and [figwig files](https://figwig.readthedocs.io/en/latest/figwig.html).
+[The format page](https://figwig.readthedocs.io/en/latest/format.html) specifies the
+figwig file byte by byte, with a Kaitai Struct definition and a reference reader.
 
 ## Command line
 
@@ -301,19 +271,13 @@ figwig bam2bw my.bam -s hg38.chrom.sizes -n test-run -p 8                  # tes
 figwig bam2bw fragments.tsv.gz -s hg38.chrom.sizes -n test-run -f -u -p 8  # test-run.bw
 ```
 
-`figwig bam2bw` is bam2bw 0.5.1 with the same arguments, output files and
-messages, except that `-p` is a number of cores, 1 unless given, `-c` is new,
-and a BAM whose header disagrees with the sizes is reported on stderr first.
-By default it counts the 5' end of every mapped read at each base and writes
-the two strands to two bigWigs; `-u` writes one, `-f` counts both ends of each
-fragment, `-3p` the 3' ends, `-c` every aligned base of each read (the
-coverage deepTools' `bamCoverage` gives), `-ps`, `-ns`, `-sf` and `-r` shift
-and scale the counts, and `-z` writes zoom levels. SAM and CRAM files, `--mate_pairs`,
-remote files and malformed records go through bam2bw's own pysam or line
-loop, so that their result, or their error, is bam2bw's. The bigWigs hold
-bam2bw's entries but not its bytes. `figwig bam2bw -h` lists the arguments,
-and the [documentation](https://figwig.readthedocs.io/en/latest/bam2bw.html)
-says how files are read and shared across cores.
+`figwig bam2bw` is bam2bw 0.5.1 with the same arguments, output files and messages,
+except that `-p` is a number of cores and that `-c` and CRAM input are new. By default
+it counts the 5' end of every mapped read at each base and writes the two strands to
+two bigWigs. `-u` writes one, `-f` counts both ends of each fragment, `-3p` the 3' ends,
+and `-c` every aligned base of each read, as deepTools' `bamCoverage` does. `-ps`, `-ns`,
+`-sf` and `-r` shift and scale the counts, and `-z` writes zoom levels. The
+[documentation](https://figwig.readthedocs.io/en/latest/bam2bw.html) has the rest.
 
 #### figwig bw2fw, fw2bw, bam2fw, fiberbam2fw, reorder, merge, info and view-index
 
@@ -329,24 +293,8 @@ figwig info k562.fw                                                             
 figwig view-index -p 8 k562.fw hepg2.fw                                          # k562.fw.fwi, hepg2.fw.fwi, indexes for genome browsers
 ```
 
-`figwig bw2fw` writes bigWigs as the tracks of one figwig file, named after
-their files or by a metadata table whose other columns become the tracks'
-attributes, or adds them to a file with `--append`; `figwig fw2bw` writes a
-figwig file's tracks back as bigWigs with such a table; `figwig bam2fw`
-takes `figwig bam2bw`'s arguments and writes each input file as its own pair
-of stranded tracks, or a fragments file as one track per cell with
-`--barcode-column`; `figwig fiberbam2fw` writes a Fiber-seq BAM as five tracks per
-read (m6A and 5mC probabilities, nucleosomes, MSPs, FIRE quality) with the
-read's alignment and tags as attributes; `figwig reorder` rewrites a file in the other order;
-`figwig merge` copies several files' tracks into one; `figwig info`
-prints a file's tracks, attributes and statistics; and `figwig view-index` writes
-an index beside a file with which a viewer reads one region in a few small requests. The
-[converters](https://figwig.readthedocs.io/en/latest/converters.html) page
-has the options.
-
-#### figwig install-skill
-
-Installs the Claude Code skill; see [above](#claude-code-skill).
+The [converters](https://figwig.readthedocs.io/en/latest/converters.html) page has the
+options of each.
 
 ## Origin
 

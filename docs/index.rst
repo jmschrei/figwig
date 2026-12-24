@@ -1,22 +1,17 @@
 figwig
 ======
 
-A fast, multithreaded reader and writer of bigWig files, into and out of
+Fast, multithreaded readers and writers of bigWig and figwig files, into and out of
 numpy.
 
-figwig reads the per-base values of tens or hundreds of thousands of windows
-in one call, straight into a float32 numpy array, from one bigWig or from
-several at once, and writes bigWigs from the same windows, from intervals, or
-from per-base counts. Its command, :doc:`figwig bam2bw <bam2bw>`, turns
-SAM/BAM/CRAM files of reads, or BED/tsv files of fragments, into bigWigs of
-per-base counts, and its own :doc:`figwig file <figwig>` holds many tracks
-in one file, read across tracks in one call. The work runs on threads
-that run in parallel, because
-zlib's ``uncompress()`` and ``compress2()``, libdeflate and figwig's numba
-kernels all run without the GIL. It depends only on numpy and numba. A file
-it cannot read with certainty raises a ``ValueError`` that says what it found,
-rather than being guessed at, so that a pipeline can fall back to another
-reader.
+figwig reads the per-base values of thousands of genomic windows in one call,
+straight into a numpy array, from one bigWig or several, and writes bigWigs from
+windows, intervals or per-base counts. A :doc:`figwig file <figwig>` (``.fw``) holds
+many tracks in one file: signal tracks, single cells, Hi-C matrices or single
+molecules, read across any subset of them in one call. The :doc:`commands
+<converters>` turn reads, fragments and bigWigs into either. It depends only on numpy
+and numba. A bigWig it cannot read with certainty raises a ``ValueError`` that says
+what it found, so that a pipeline can fall back to another reader.
 
 ==============================================================  ==========================================  ============================================
 task                                                            figwig                                      fastest other tool
@@ -28,10 +23,7 @@ write 21.2 million intervals with zoom levels                   0.45 s on 8 thre
 convert a 2.4 GB ATAC-seq BAM to two stranded bigWigs           4.65 s and 910 MB at ``-p 2``               58.48 s and 3,039 MB, bam2bw 0.5.1
 ==============================================================  ==========================================  ============================================
 
-These were measured on a 2x AMD EPYC 9575F; :doc:`benchmarks` has the
-setup, every comparison, and how the times fall with threads.
-
-The reading example uses two public ENCODE bigWigs, ENCFF830RWF (238 MB) and
+:doc:`benchmarks` has the setup and every comparison. The reading example uses two public ENCODE bigWigs, ENCFF830RWF (238 MB) and
 ENCFF989SAK (645 MB), which download from
 ``https://www.encodeproject.org/files/<accession>/@@download/<accession>.bigWig``.
 
@@ -68,6 +60,24 @@ ENCFF989SAK (645 MB), which download from
         bw.write("chr1", [1000, 1005], [[3], [1]])                  # single bases
         bw.write("chr2", [5000], y_hat[:1, 0])                      # a window
 
+.. code-block:: python
+
+    import numpy
+    from figwig import FigWigReader
+    from figwig import FigWigWriter
+
+    chrom_sizes = {"chr1": 248_956_422, "chr2": 242_193_529}
+    tracks = [{"name": "atac.+", "strand": "+"}, {"name": "atac.-", "strand": "-"}]
+    chroms = numpy.array(["chr2", "chr1", "chr1"])
+    starts = numpy.array([300_000, 2_500_000, 1_000_000])
+    counts = numpy.random.default_rng(0).poisson(0.1, (3, 2, 2114))
+
+    with FigWigWriter("example.fw", chrom_sizes, tracks, genome="hg38") as fw:
+        fw.write(chroms, starts, counts)
+
+    fw = FigWigReader("example.fw")
+    y = fw.read(chroms, starts, width=2114, tracks=fw.select(strand="+"))   # (3, 1, 2114) uint8
+
 Installation
 ============
 
@@ -81,23 +91,22 @@ Or, with `uv <https://docs.astral.sh/uv/>`_:
 
     uv add figwig
 
-It needs Python 3.10 or later, numpy 1.23 or later, and numba 0.58 or later.
-To write faster with libdeflate, install the ``fast`` extra, which adds the
-``deflate`` package; to read bigWigs faster with ISA-L, the ``isal`` extra,
-which adds python-isal; and for ``figwig bam2bw``, the ``bam2bw`` extra, which
-adds pysam, pyfaidx, biopython, tqdm, isal and deflate. ``figwig bam2bw`` runs
-on Linux and macOS, since pysam does not support Windows. The ``scipy`` extra
-adds scipy, for windows as a sparse matrix (``sparse="csr"``). To read figwig
-files onto a GPU (``device="cuda"``), the ``cuda`` extra adds cupy for CUDA
-12 (``cupy-cuda13x`` or ``cupy-cuda11x`` for CUDA 13 or 11):
+It needs Python 3.10 or later, numpy 1.23 or later, and numba 0.58 or later. The
+extras are installed as ``pip install "figwig[fast,isal]"``:
 
-.. code-block:: bash
-
-    pip install "figwig[fast]"
-    pip install "figwig[isal]"
-    pip install "figwig[bam2bw]"
-    pip install "figwig[scipy]"
-    pip install "figwig[cuda]"
+==========  =================================================================
+extra       adds
+==========  =================================================================
+``fast``    libdeflate, which writes bigWigs several times faster and reads
+            figwig files about twice as fast
+``isal``    ISA-L, which reads bigWigs 1.3 to 1.6 times faster
+``bam2bw``  what ``figwig bam2bw``, ``bam2fw`` and ``fiberbam2fw`` need, and
+            the two above; Linux and macOS, since pysam does not support
+            Windows
+``scipy``   scipy, for ``sparse="csr"`` reads of figwig files
+``cuda``    cupy for CUDA 12, for ``device="cuda"``; install ``cupy-cuda13x``
+            or ``cupy-cuda11x`` for CUDA 13 or 11
+==========  =================================================================
 
 Development install
 -------------------
@@ -112,13 +121,9 @@ Development install
 Claude Code skill
 =================
 
-figwig ships a `Claude Code <https://claude.com/claude-code>`_ skill that
-teaches a coding agent to use figwig in any project: reading windows from one
-bigWig or several, writing predictions, intervals and per-base counts,
-converting reads with ``figwig bam2bw``, figwig files and their converters,
-the rules a write follows, what each error message means, and how much
-threads gain. ``figwig install-skill``
-copies it into ``~/.claude/skills/figwig``:
+figwig ships a `Claude Code <https://claude.com/claude-code>`_ skill that teaches a
+coding agent to use it in any project. ``figwig install-skill`` copies it into
+``~/.claude/skills/figwig``:
 
 .. code-block:: bash
 
@@ -126,34 +131,22 @@ copies it into ``~/.claude/skills/figwig``:
     figwig install-skill -d DIRECTORY    # into DIRECTORY/figwig
     figwig install-skill --force         # replace an installed copy
 
-An installed copy is left as it is, with a message, unless ``--force`` is given, so
-after upgrading figwig, run it with ``--force`` to pick up a changed skill.
-``--symlink`` links to the copy inside the installed package instead, so that
-the skill follows the package; the link breaks if the package moves or is
-uninstalled.
-
+After upgrading figwig, run it with ``--force`` to pick up a changed skill.
+``--symlink`` links to the copy inside the installed package instead, so that the
+skill follows the package.
 
 .. toctree::
    :maxdepth: 1
-   :caption: Getting Started
-
-   whats_new
-
-.. toctree::
-   :maxdepth: 1
-   :caption: User Guide
+   :caption: User guide
 
    reading
    writing
    figwig
-   format
-   view_index
    threads
-   benchmarks
 
 .. toctree::
    :maxdepth: 1
-   :caption: Command line
+   :caption: Commands
 
    bam2bw
    converters
@@ -165,3 +158,12 @@ uninstalled.
    api/bigwig
    api/writer
    api/figwig
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Reference
+
+   benchmarks
+   format
+   view_index
+   whats_new

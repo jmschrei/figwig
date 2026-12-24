@@ -1,45 +1,34 @@
 figwig files
 ============
 
-A figwig file holds the per-base values of many tracks over one genome: the
-two strands of an assay, every experiment of a cell type, replicates, a
-model's predictions, or the cells of a single-cell experiment. It is read
-the way a bigWig is read with figwig, many windows of one width in one
-call, but from any subset of its tracks at once, into an array of shape
-``(windows, tracks, width)``, and the values come back as the integers they
-were written as; the same read gives the nonzero bases as a sparse list,
-the tracks summed per label, or each window summed per bin. Each track
-carries a JSON record of attributes, such as its assay, biosample and
-strand, which ``select`` matches, and the file names the reference genome
-it is on.
+A figwig file (``.fw``) holds the per-base values of many tracks over one genome:
+the strands of an assay, every experiment of a cell type, a model's predictions,
+the cells of a single-cell experiment, or the bins of a Hi-C matrix. It is read as
+figwig reads bigWigs, many windows in one call, but from any subset of its tracks
+at once, into an array of shape ``(windows, tracks, width)`` in the integer type
+the values were written in. Each track carries a JSON record of attributes, such
+as its assay, biosample and strand, and the file names its reference genome.
 
-A file is written in one of two orders, chosen for how it will be read, as
-a sparse matrix is stored by rows or by columns. In *position order*, the
-default, every track is cut on one grid of tiles of ``tile`` bases, 16,384
-by default, so a window's tiles are found by division rather than a tree
-search. The tiles of a *group* of tracks at one position are one *chunk*: a
-chunk whose values are all zero takes no space; the others hold their
-values densely, as nonzero bases per track with their offsets as varints,
-as runs of one value, or as a sparse matrix of the tracks present,
-whichever is smallest, in the narrowest integer type that holds them,
-float32 where they are not integers, float64 where float32 would change an
-integer that must be kept, or no values at all where every nonzero value
-is 1, as in a tile of single-cell cut sites; and the chunks are compressed
-with libdeflate or zlib, as bigWig blocks are, or stored as they are when
-compression would grow them. That is the order for reading windows across
-many tracks.
+A file is written in one of two orders, chosen for how it will be read:
 
-In *track order*, each track's nonzero bases lie in blocks per
-chromosome, so one track over the genome is a few slices and a window read
-searches each requested track's blocks. That is the order for reading a
-few of many tracks. Six genome-wide count tracks that take 971 MB as
-bigWigs take 227 MB as one figwig file (:doc:`benchmarks`).
+- *Position order*, the default, is for reading windows across many tracks. The
+  genome is cut into tiles of 16,384 bases, and the tiles of a *group* of tracks at
+  one position are stored as one compressed *chunk*. A chunk without data takes no
+  space, and the others take whichever of four layouts is smallest, in the
+  narrowest type that holds their values.
+- *Track order* is for reading a few of many tracks. Each track's nonzero bases lie
+  in blocks per chromosome.
+
+:doc:`format` specifies the layout byte by byte, for writing another reader or
+writer. :doc:`converters` describes the commands that make figwig files from
+bigWigs, reads and fragments.
 
 The examples on this page read ``k562.fw``, six genome-wide count tracks
 converted from bigWigs with ``figwig bw2fw`` and a metadata table: the two
 strands of the 5' ends of ENCODE ATAC-seq BAM ENCFF877LRY, the two strands
 of PRO-cap ENCFF994CSC and ENCFF253HUA, and the unstranded cut counts of
-ATAC-seq ENCFF830RWF and DNase-seq ENCFF989SAK.
+ATAC-seq ENCFF830RWF and DNase-seq ENCFF989SAK. They take 971 MB as bigWigs and
+227 MB as one figwig file.
 
 Reading
 -------
@@ -69,33 +58,62 @@ Reading
     print(y.shape, y.dtype)
     # (3, 2114) uint16
 
-Coordinates are 0-based and half-open, as in BED files, and the windows may
-come in any order and overlap, as with :class:`~figwig.BigWigReader`.
-``tracks`` is a list of names or indices, in the order the output's
-channels take, or one name or index for an output of shape ``(n, width)``.
-Every chromosome must be one of the file's: a figwig file holds every
-chromosome it was written with, so an unknown name is an error rather than a
-warning. Loci from another build of the genome, such as a peak file with
-contigs the file was not written with, can be read with ``absent="zero"``,
-which makes each window on such a chromosome 0 throughout, or gives it no
-entries with ``sparse=True``. A base that was never written is 0, and a base
-past the end of its chromosome is NaN in a float output and 0 in an integer
-one.
+Coordinates are 0-based and half-open, as in BED files, and the windows may come in
+any order and overlap. ``tracks`` is a list of names or indices, in the order the
+output's channels take, or one name or index for an output of shape ``(n, width)``.
+``read_figwig`` reads from a path or a reader in one call, and ``is_figwig(path)``
+says whether a file is a figwig file rather than a bigWig. ``fw.attributes`` is the
+file's own attributes, ``fw.order`` its order, and ``fw.written_by`` the version of
+figwig that wrote it.
 
-The output's dtype is the tracks' own when they share one, and otherwise
-the narrowest type that holds every one of them exactly: float32 for a
-uint8, int16 or uint16 track read with a float32 one, float64 for a uint32 or int32
-track read with a float32 one. ``dtype=`` asks for another, any integer
-type, float16, float32 or float64, and each value is stored in it as it is
-decoded, with no copy in another type on the way. An integer type that
-cannot hold a track's values raises unless ``cast="round"``, which caps each
-value to the type's range and rounds it to the nearest integer, ties to
-even; a NaN read into one raises after the read. float16 rounds each value
-to the nearest float16 and raises for one beyond +-65504 unless
-``cast="round"`` caps it. ``return_counts=True`` also returns the number of
-bases capped and the number rounded. These are the rules of a bigWig read
-(:doc:`reading`), where a track is float32. ``out=`` fills an array
-rather than allocating one, such as a numpy view of a pinned torch tensor:
+=========================================  ===========================================
+base                                       value
+=========================================  ===========================================
+written                                    its value
+never written                              0
+past the end of its chromosome             NaN in a float output, 0 in an integer one
+on a chromosome the file does not have     raises, or 0 with ``absent="zero"``
+=========================================  ===========================================
+
+The output's dtype is the tracks' own when they share one, and otherwise the
+narrowest type that holds every one of them exactly: float32 for a uint16 track
+read with a float32 one, float64 for a uint32 one. ``dtype=`` asks for another, any
+integer type, float16, float32 or float64, with ``cast="round"`` and
+``return_counts=True`` as for a bigWig (:doc:`reading`): an integer type that
+cannot hold a track's values raises unless ``cast="round"`` caps and rounds them,
+and a NaN read into one raises.
+
+A reader reads the file's tables when it is opened and each group's index on the
+first read that touches it. It can be read from several threads and pickled to
+DataLoader workers, as :doc:`reading` shows for bigWigs, and each worker reads the
+index again. A reader raises if the file at its path has been replaced since it was
+opened.
+
+Reading onto a GPU
+^^^^^^^^^^^^^^^^^^
+
+``device="cuda"`` (or ``"cuda:1"``, or a device index) on ``read``, ``sums`` and
+``read_figwig`` gives the output in that GPU's memory, as a ``cupy.ndarray``. It
+needs the ``cuda`` extra, which is ``cupy-cuda12x``; install ``cupy-cuda13x`` or
+``cupy-cuda11x`` for CUDA 13 or 11. Every framework takes the array without a copy
+through DLPack:
+
+.. code-block:: python
+
+    y = fw.read(chroms, starts, 2048, dtype="float32", device="cuda")   # fw as above
+    torch.from_dlpack(y)                                 # PyTorch
+    jax.dlpack.from_dlpack(y)                            # JAX
+    tf.experimental.dlpack.from_dlpack(y.__dlpack__())   # TensorFlow
+    y                                                    # CuPy, as it is
+
+The read itself runs on the CPU. Tracks with under 0.2 percent of their bases
+nonzero, as single cells have, are moved as entries and scattered on the device;
+denser ones are decoded into a pinned host buffer, kept on the reader for the next
+read of the same shape, and copied. The array is complete when the call returns.
+``out=`` may be a cupy array of the output's shape and dtype.
+
+Without cupy, ``out=`` fills a numpy view of a pinned torch tensor, which saves the
+copy into a staging buffer:
 
 .. code-block:: python
 
@@ -110,69 +128,9 @@ rather than allocating one, such as a numpy view of a pinned torch tensor:
     fw.read(chroms, starts, width=2114, out=buffer.numpy(), dtype="int32")
     y = buffer.to("cuda", non_blocking=True).float()
 
-The output, not the file, is the large object on the way to a GPU: 8,192
-windows of 2,048 bases over 48 tracks are 3.2 GB as float32, which a copy
-from ordinary memory moves at 5 to 10 GB/s while the read itself takes
-under 0.1 s on 8 threads. A read into pinned memory skips the copy into
-a staging buffer, the transfer then runs at the bus's rate (20 to 25 GB/s
-on PCIe 4 or 5) and overlaps with the next read; a loop then needs a second
-buffer, or waits for the copy (``torch.cuda.synchronize()``), before it reads
-into the first again, and reading as ``uint8``
-or ``uint16`` where the tracks allow it moves a quarter or half the
-bytes, cast to float on the device. A ``DataLoader`` with
-``pin_memory=True`` makes one more copy from the worker's array; passing
-the pinned buffer as ``out`` is the shorter path.
-
-A ``FigWigReader`` reads the file's tables and metadata when it is opened,
-and each group's index on the first read that touches it, after which the
-index is kept, 21 bytes per tile of the genome per group. A read uses one
-thread per 64 chunks it touches, or per 128 KB of them before compression,
-up to ``n_jobs``, and no more than its
-bytes keep busy (:doc:`threads`), and keeps its threads between reads, so
-a read of 64 windows runs on the calling thread and a read of 8,192 on 8.
-A reader checks on every read that the file at its
-path is the one it opened, by its inode and header, and raises if a
-conversion has replaced it; it can be read from several threads at once
-and pickled, so it can go to DataLoader workers under any start method,
-as :doc:`reading` shows for bigWigs, and a pickled reader carries no
-index, which each worker reads again. ``read_figwig`` reads from a path
-or a reader in one call, as ``read_bigwig`` does. The first read in a new
-environment compiles the kernels for that kind of read, about 21 s for a
-dense read; numba caches them on disk, and later processes load them in a
-tenth of a second (:doc:`threads` lists every kind of first call).
-
-Reading onto a GPU
-^^^^^^^^^^^^^^^^^^
-
-``device="cuda"`` (or ``"cuda:1"``, or a device index) lands a read's
-output in that GPU's memory, as a ``cupy.ndarray``, and needs the
-``cuda`` extra (``pip install "figwig[cuda]"``, which is ``cupy-cuda12x``;
-install ``cupy-cuda13x`` or ``cupy-cuda11x`` for CUDA 13 or 11). Every
-framework takes the array without a copy through DLPack:
-
-.. code-block:: python
-
-    y = fw.read(chroms, starts, 2048, dtype="float32", device="cuda")
-    torch.from_dlpack(y)                                 # PyTorch
-    jax.dlpack.from_dlpack(y)                            # JAX
-    tf.experimental.dlpack.from_dlpack(y.__dlpack__())   # TensorFlow
-    y                                                    # CuPy, as it is
-
-The read itself runs on the CPU. Tracks whose nonzero bases are under
-0.2 percent of the genome by the file's statistics, as single cells are,
-are listed as entries, moved and scattered into a zeroed device array,
-so the bus carries the entries rather than the dense windows (128 of
-10,246 cells over 8,192 windows: 0.05 s against 0.25 s through a pinned
-copy on an H200); denser tracks, such as bulk counts at 1 percent, are
-decoded into a pinned host buffer, kept on the reader for the next read
-of the same shape, and copied, which is the faster route for them. Sums per
-label, per bin and over intervals go through the pinned buffer, and
-``sparse=True`` moves the entries themselves. The device's stream is
-synchronized before the array is returned, so it is complete whatever
-stream the framework then uses; ``out`` may be a cupy array of the
-output's shape and dtype. ``read_figwig`` and ``sums`` take ``device``
-too. A reader with pinned buffers pickles without them, so it can go to
-``DataLoader`` workers as before.
+The transfer to the GPU, not the read, is most of the time for a large dense output,
+so read as uint8 or uint16 where the tracks allow it and cast on the device. Do not
+read into a buffer again until its copy is done (``torch.cuda.synchronize()``).
 
 Selecting tracks by their attributes
 ------------------------------------
@@ -190,17 +148,13 @@ Selecting tracks by their attributes
     # [0 1]
     y = fw.read("chr1", [1_000_000], width=2114, tracks=fw.select(strand="-"))
 
-``select`` matches every keyword against the track records and returns the
-indices of the tracks that have them all, in the file's order, to pass as
-``tracks``; it returns an empty array, which ``read`` refuses, when no
-track matches, as when a value is given as a number where the table it was
-read from held a string, and raises when no track has the key at all,
-naming the keys there are. The records hold whatever attributes the tracks
-were written with, besides ``name``, ``dtype`` and ``group``; ``figwig
-info k562.fw`` prints them as a table, with the file's genome, order,
-tile, chromosomes and size. ``fw.stats``
-is a structured array with each track's ``sum``, ``nonzero`` bases, ``min``
-and ``max``, which a count model normalizes by:
+``select`` returns the indices of the tracks whose records match every keyword, in
+the file's order. It returns an empty array, which ``read`` refuses, when no track
+matches, and raises when no track has the key at all. A value read from a metadata
+table is a string, so ``select(replicate=1)`` does not match ``"1"``. ``figwig info
+k562.fw`` prints the records as a table. ``fw.stats`` is a structured array with
+each track's ``sum``, ``nonzero`` bases, ``min`` and ``max``, over its nonzero
+bases, which a count model normalizes by:
 
 .. code-block:: python
 
@@ -224,149 +178,117 @@ A reader of a few tracks
 
     stranded = FigWigReader("k562.fw", tracks=["procap.+", "procap.-"])
 
-``FigWigReader(path, tracks=...)`` opens a reader that holds some of the
-file's tracks, named by name or index in the order to read them, or chosen
-by a dict of attributes, as ``select`` takes them, in the file's order. The
-reader then acts as if the file held only those: ``tracks``, ``stats`` and
-``select`` list them alone, the ``tracks`` argument of ``read``, ``sums``,
-``tile_sums`` and ``read_entries`` indexes them, and a read without
-``tracks`` reads every one of them. That is the reader to hand to code that
-reads every track of whatever reader it is given, such as a data loader. A
-reader holds each track once, and pickles with its tracks.
+``FigWigReader(path, tracks=...)`` opens a reader that acts as if the file held only
+those tracks, given by name or index, or chosen by a dict of attributes as
+``select`` takes them. ``tracks``, ``stats`` and ``select`` list them alone, every
+method's ``tracks`` argument indexes them, and a read without ``tracks`` reads all
+of them. Hand it to code that reads every track of the reader it is given, such as
+a data loader.
 
-Sparse reads, sums per label and sums per bin
----------------------------------------------
+Sparse reads
+------------
 
-A read of thousands of tracks that are mostly zero, such as cells, should
-not come back dense: a batch of 64 windows of 2,114 bp over 10,000 cells
-is 1.4 GB of mostly zeros as uint8. ``sparse=True`` returns the nonzero bases as a
-``SparseWindows`` of entries, and ``labels`` sums the tracks of each label
-into one channel, which turns cells into pseudobulks in the read itself:
+A read of thousands of tracks that are mostly zero, such as cells, should not come
+back dense: 64 windows of 2,114 bp over 10,000 cells are 1.4 GB of zeros as uint8.
+``sparse=True`` returns the nonzero bases as a ``SparseWindows``, and
+``sparse="csr"`` as a scipy CSR matrix. Here ``chroms`` and ``starts`` are 64
+windows, and ``pbmc_cells.fw`` holds a track per cell:
 
 .. code-block:: python
 
-    import numpy
-    from figwig import FigWigReader
-
-    fw = FigWigReader("pbmc_cells.fw")              # one track per cell
-    cells = fw.select(cell_type="CD14 Mono")
-    found = fw.read(chroms, starts, width=2114, tracks=cells, sparse=True)
+    cells_fw = FigWigReader("pbmc_cells.fw")
+    cells = cells_fw.select(cell_type="CD14 Mono")
+    found = cells_fw.read(chroms, starts, width=2114, tracks=cells, sparse=True)
     print(found.shape, len(found.values))
     # (64, 1543, 2114) 9631
     print(found.rows[:3], found.channels[:3], found.offsets[:3], found.values[:3])
     # [0 0 0] [4 4 9] [1207 1208 86] [1 1 2]
 
-    labels = numpy.array([types.index(track["cell_type"]) for track in fw.tracks])
-    y = fw.read(chroms, starts, width=2114, labels=labels)
-    print(y.shape, y.dtype)
-    # (64, 7, 2114) float64
-
-An entry is a window's row, the track's channel, the base's offset in the
-window and its value, sorted by row, channel and offset; ``shape`` is what
-the dense array would have been. ``to_scipy`` gives the entries as a scipy
-CSR matrix (the ``scipy`` extra) with a row per window, the dense read
-reshaped to (windows, tracks x width). ``sparse="csr"`` reads that matrix
-straight from the file, which is faster and never holds the entries:
-
-.. code-block:: python
-
-    X = fw.read(chroms, starts, width=2114, tracks=cells, sparse="csr")
+    X = cells_fw.read(chroms, starts, width=2114, tracks=cells, sparse="csr")
     print(X.shape, X.nnz)
     # (64, 3261902) 9631
-    X = found.to_scipy()                            # the same matrix
 
-Base ``b`` of track ``c`` is column ``c * width + b``. A base past the end of
-its chromosome has no entry, so it is 0 in the matrix, where a dense read
-into a float type gives NaN. scipy has no arithmetic for float16, so entries
-read as float16 raise, and so do those read with ``device=``. A track named
-twice in ``tracks`` is read through the entries.
+An entry is a window's row, the track's channel, the base's offset in the window
+and its value, sorted by row, channel and offset. ``shape`` is the dense array's. In
+the matrix a row is a window, and base ``b`` of track ``c`` is column ``c * width +
+b``. ``sparse="csr"`` needs the ``scipy`` extra, and is faster than
+``found.to_scipy()``, which gives the same matrix, in about a tenth of the memory.
+It takes neither float16 nor ``device=``. A base past the end of its chromosome has
+no entry. For a matrix of positions by tracks, use
+``scipy.sparse.coo_array((values, (rows * width + offsets, channels)), shape=(n *
+width, channels))``.
 
-For a matrix of positions by tracks, ``scipy.sparse.coo_array((values, (rows
-* width + offsets, channels)), shape=(n * width, channels))`` takes the
-arrays as they are, as ``torch.sparse_coo_tensor`` does. A read of entries
-takes about 40 bytes of memory per entry while it sorts them, besides the 25
-of the returned arrays; ``sparse="csr"`` takes the 5 to 12 of the matrix and
-up to a few MB per thread. Both are for tracks that are mostly zero, not for
-dense ones, whose dense read is smaller. ``labels`` gives one integer per track read, from 0, with -1
-leaving a track out, and the sums come back as float64 where a track is
-an integer type, since counts sum past float32's 2**24 in a few windows,
-and as float32 for float32 tracks, unless ``dtype`` says otherwise; a sum asked
-for in an integer type is taken in int64 and checked against that type,
-since a sum can overflow a type that each track fits. A dense read whose
-output would pass 8 GiB raises unless ``out`` is given, with a message
-pointing here.
-
-``bins`` sums each window over bins of that many bases, which is the
-target of a model of binned coverage, and ``bins=width`` gives each
-window's total per track, which a count loss takes:
+``read_entries(tracks, chroms)`` gives every nonzero base of some tracks over whole
+chromosomes, as a ``SparseEntries`` of chromosome index, position, track index and
+value. That is the read a file in track order is laid out for:
 
 .. code-block:: python
+
+    found = fw.read_entries("dnase", "chr21")
+    print(found.positions[:3], found.values[:3])
+
+A dense read whose output would pass 8 GiB raises unless ``out`` is given.
+
+Sums per label, per bin and over intervals
+------------------------------------------
+
+``labels`` sums the tracks of each label into one channel, which turns cells into
+pseudobulks in the read itself. It takes one integer per track read, from 0, with
+-1 leaving a track out. ``bins`` sums each window over bins of that many bases, and
+must divide ``width``. The two can be given together:
+
+.. code-block:: python
+
+    types = sorted({track["cell_type"] for track in cells_fw.tracks})
+    labels = numpy.array([types.index(track["cell_type"]) for track in cells_fw.tracks])
+    y = cells_fw.read(chroms, starts, width=2114, labels=labels)
+    print(y.shape, y.dtype)
+    # (64, 7, 2114) float64
 
     y = fw.read(chroms, starts, width=196_608, bins=128)
     print(y.shape, y.dtype)
     # (64, 6, 1536) float64
-    counts = fw.read(chroms, starts, width=2114, bins=2114)[:, :, 0]
+    counts = fw.read(chroms, starts, width=2114, bins=2114)[:, :, 0]   # window totals
 
-``bins`` is a width in bases, where pyBigWig's ``nBins`` is a count, and
-must divide ``width``; the sums are taken without laying the
-window's bases out, from a scratch tile each chunk is decoded into once,
-and bases past the end of a chromosome count as 0. A bin that straddles
-two tiles is summed from both, so a binned read's batches of chunks are
-not cut inside a window, and the threads sum into the one output; a
-window longer than a batch may grow, such as a whole chromosome, is cut,
-and the read then sums into a copy of its output per thread, which the
-memory guard counts. The output is ``width / bins`` times smaller than a
-dense one. ``bins`` and ``labels`` can be given together.
-
-``sums`` takes intervals that differ in length, such as peaks, genes or
-cCREs, and gives each track's total over each, the way ``bins=width``
-does for windows of one width, from the tiles the intervals overlap:
+``sums`` takes intervals that differ in length, such as peaks, genes or cCREs, and
+gives each track's total over each:
 
 .. code-block:: python
 
+    chroms, starts, ends = numpy.loadtxt("peaks.bed", dtype=str, usecols=(0, 1, 2)).T
+    starts, ends = starts.astype(int), ends.astype(int)
     totals = fw.sums(chroms, starts, ends, tracks=["atac.+", "atac.-"])
     print(totals.shape, totals.dtype)
     # (172732, 2) float64
     means = totals / (ends - starts)[:, None]
 
-These sums count every base of an interval, so a mean is a sum over the
-interval's length. pyBigWig's ``stats(type="mean")``, pybigtools and
-deepTools average over the bases an interval covers and give NaN for a
-region no interval covers, which a figwig file cannot tell from 0 unless
-it was written with ``--missing nan``; there, ``nan`` says what a NaN base
-does: ``'propagate'`` makes the sum NaN, ``'skip'`` leaves the base out,
-and ``'count'`` gives the number of bases that are not NaN, so that the
-mean over covered bases is one over the other:
+Sums are float64 for integer tracks, since counts pass float32's 2**24 in a few
+windows, and float32 for float32 tracks, unless ``dtype`` says otherwise. A sum
+that overflows an integer ``dtype`` raises. Bases past the end of a chromosome
+count as 0 in ``bins`` and ``sums``.
+
+With ``paired=True``, ``sums`` takes one track per interval and sums interval ``i``
+over track ``i`` alone, for tracks that are reads, each summed over its own span.
+
+**Means differ from other tools'.** A sum counts every base of an interval, so a
+mean is the sum over the interval's length. pyBigWig's ``stats(type="mean")``,
+pybigtools and deepTools average over the bases an interval covers, which a figwig
+file cannot tell from 0 unless it was written with ``bw2fw --missing nan``. In such
+a file ``nan`` says what a NaN base does to a sum: ``"propagate"``, the default,
+makes it NaN, ``"skip"`` leaves the base out, and ``"count"`` counts the bases that
+are not NaN. The mean over covered bases is then:
 
 .. code-block:: python
 
     covered = fw.sums(chroms, starts, ends, nan="skip") / fw.sums(chroms, starts, ends, nan="count")
 
 ``read`` takes ``nan`` with ``bins`` the same way.
-``sums(..., paired=True)`` takes one track per interval and sums interval
-``i`` over track ``i`` alone, in reads of a few tracks of one group each,
-side by side on the threads in position order where the tracks are
-integers, for a reads dimension where each read's span is its own track;
-without it, a sum of every track over every interval is quadratic in the
-reads. It costs about 0.009 ms per interval on one thread on 90,543
-Fiber-seq reads in position order, and 0.002 ms on 32. An analysis of count
-tracks ported from those tools gives other means for regions with uncovered
-bases unless the file was written so. ``sums`` takes any number of tracks:
-over 3,000 cells, 58,705 peaks take a quarter of a second on 8 threads, the
-same as a sparse read's sums; a chunk that fewer than four windows fall
-on, or a read of more tracks than a scratch tile holds (256 MiB), is binned
-straight from its entries, and a float32 sum is taken in float64.
 
-``read_entries(tracks, chroms)`` gives every nonzero base of some tracks
-over whole chromosomes as a ``SparseEntries`` of chromosome index,
-position, track index and value, in the narrowest type that holds every
-track exactly, which is the read a file in track order is laid out for.
+Tile sums and zoom levels
+-------------------------
 
-Summaries
----------
-
-The file keeps each track's sum over every tile, and ``tile_sums`` gives
-them without decoding a chunk:
+The file keeps each track's sum over every tile, and ``tile_sums`` gives them
+without decoding a chunk, for a genome-wide profile or a total per chromosome:
 
 .. code-block:: python
 
@@ -374,90 +296,43 @@ them without decoding a chunk:
     chr1 = fw.tile_sums("atac.+", "chr1")          # (15196,) at 16,384 bases per tile
     per_mb = chr1[:15168].reshape(-1, 64).sum(-1)  # 1 Mb bins
 
-This is what a bigWig's zoom levels serve: a genome-wide profile at the
-resolution of the tiles, a per-chromosome total, or a coarser binning by
-a reshape, in the time it takes to inflate a few hundred kilobytes.
-Chromosome by chromosome, tile ``k`` holds bases ``[k * tile, (k + 1) *
-tile)`` and a chromosome of length ``L`` has ``ceil(L / tile)`` tiles. A
-NaN base is left out of its tile's sum, as it is left out of the track's
-sum and its count of nonzero bases, so a file written with its uncovered
-bases NaN keeps the statistics of its covered ones. Each group keeps its
-sums while its tracks' take at most 256 MiB together, about 350 tracks on
-hg38 at the default tile, however many tracks the file holds; a group of
-thousands of cells keeps none, and ``tile_sums`` says so. A reader keeps
-the sums it has inflated, up to 1 GiB, for its next call.
+Tile ``k`` of a chromosome holds bases ``[k * tile, (k + 1) * tile)``, and a
+chromosome of length ``L`` has ``ceil(L / tile)`` tiles. NaN bases are left out of
+the sums. A group keeps its sums while they take at most 256 MiB, about 350 tracks
+on hg38 at the default tile, so a group of thousands of cells keeps none, and
+``tile_sums`` raises.
 
-A file written with ``zooms=k`` also keeps ``k`` zoom levels, level ``j``
-the sum of each track over bins of ``4**j`` tiles, in float64, which
-``tile_sums(level=j)`` returns the same way (``fw.zooms`` lists the levels,
-``(4, 16, 64)`` for three) and ``figwig info`` prints; ``bw2fw -z`` and
-``bam2fw -z`` write them, and ``reorder``, ``merge`` and ``append=True``
-keep the file's count. A bin never crosses a chromosome: a chromosome of
-``n`` tiles has ``ceil(n / 4**j)`` bins at level ``j``. The levels are
-computed from the tile sums at close, so they are kept only while the
-tile sums are, and the default is none; they cost a few hundred kilobytes
-per level for six tracks and are announced by a header bit that a reader
-without them ignores.
+A file written with ``zooms=k``, or ``-z`` on the commands, also keeps ``k`` coarser
+levels, which ``tile_sums(level=j)`` returns: level ``j`` is the sum over bins of
+``4**j`` tiles, in float64. ``fw.zooms`` lists the levels' tiles per bin. They cost
+a few hundred kilobytes per level for six tracks, and none is written by default.
 
 .. _regional-summaries:
 
 Regional summaries
 ^^^^^^^^^^^^^^^^^^
 
-A summary or zoom level is one compressed stream, so the tile sums of one
-chromosome cost the inflating of the whole stream of every group they touch.
-``summary_index=True`` on ``FigWigWriter`` or ``write_figwig``, or
-``--summary-index`` on ``figwig bw2fw`` and ``bam2fw``, restarts the compressor
-inside those streams and records where, so that a reader inflates only the
-pieces that hold the bins it wants, in windows of 32 KiB decoded bytes and at
-most 2,048 bins. It is off by default, adds a few percent to the file, changes
-no value or summary, and is announced by a header bit that a reader without it
-ignores: the file is read, whole, as any other. Reads of part of the genome get
-faster, by more the smaller the part; a read of the whole genome is slower,
-since it inflates every stream whole and the restart points make the streams
-larger; raw reads do not change (:doc:`benchmarks` has the numbers). The layout
-is "The regional summary index" of :doc:`format`.
+A level's sums are one compressed stream, so reading one chromosome's inflates the
+whole genome's. ``summary_index=True`` on ``FigWigWriter`` or ``write_figwig``, or
+``--summary-index`` on ``bw2fw``, ``bam2fw``, ``reorder`` and ``merge``, writes an
+index with which a reader inflates only the parts it needs:
 
 .. code-block:: python
 
     with FigWigWriter("tracks.fw", chrom_sizes, tracks, tile=1024,
-                      zooms=4, summary_index=True) as writer:
+            zooms=4, summary_index=True) as writer:
         writer.write("chr1", [0], values)
 
-A reader needs no flag:
-
-.. code-block:: python
-
-    reader = FigWigReader("tracks.fw")
+    reader = FigWigReader("tracks.fw")               # a reader needs no flag
     chr1 = reader.tile_sums(chroms="chr1", level=1)
-    totals = reader.sums("chr1", [100_001, 8_000_003],
-                         [120_007, 8_020_009], tracks="counts")
 
-``tile_sums`` allocates only the bins of the chromosomes asked for, in their
-order, with repeats. Integer ``sums`` reads the tile sums of the whole tiles
-inside each interval, from the pieces that hold them, and the values at its two
-ends from the raw data, and falls back to raw values where a stored tile sum
-reaches 2**24 or the largest value times the longest interval reaches 2**53.
-Float ``sums``, ``read(..., bins=...)`` and the counting of NaN bases use raw
-values. A reader keeps the index's checked catalogs and nothing else: no open
-file, no decoded window, and a pickle drops them. A query that wants about half
-of a level or more reads the level whole, with its checksums.
-
-A level gets restart points only when it is large enough to gain from them and
-its pages fit the index's 16 MiB budget; the rules are in the format page. A
-file with a group that keeps no summary (its ``tracks * n_tiles * 4`` over
-2**28) has no index, and if no level qualifies, none is written: no root, no
-key, no bit.
-``summary_index=True`` with ``append=True`` raises before the file is opened,
-and an append to an indexed file clears the bit, so the appended file has no
-index until it is written again, with ``figwig reorder --order <its order>
---summary-index``.
-
-``figwig reorder`` and ``merge`` write a new file with an index, built over the
-new file, when the header of their input (of the first file, for ``merge``)
-announces one, which a file whose levels were all too small for it does not;
-``--no-summary-index`` leaves it out and ``--summary-index`` writes one for an
-input that has none.
+``tile_sums`` of some chromosomes, and ``sums`` of integer tracks, get faster, by
+more the smaller the part of the genome; ``tile_sums`` of the whole genome gets
+slower, and raw reads do not change (:doc:`benchmarks`). The values are the same.
+The index adds a few percent to the file. A level too small to gain from it gets
+none, and so does a file with a group that keeps no sums. It cannot be written with
+``append=True``, and an append to an indexed file drops the index; ``figwig reorder
+--summary-index`` writes it again.
 
 Writing
 -------
@@ -484,143 +359,73 @@ Writing
     print(y.dtype, numpy.array_equal(y, counts))
     # uint8 True
 
-``write`` takes windows as ``read`` gives them, ``(n, tracks, width)``, or
-intervals with ``ends``, ``(n, tracks)``, for whole groups of tracks at a
-time. Items may come in any order within a call but must not overlap, and
-within each group a call's items come after earlier calls' on the same
-chromosome; a group may move to another chromosome in any order but cannot
-return to one it has left. A window may run past the end of its chromosome
-only where its values are NaN or 0. A base that is not written is 0. A call
-refused by these rules writes nothing; a write that fails partway closes
-the writer and saves nothing.
+``write`` takes windows as ``read`` gives them, ``(n, tracks, width)``, or intervals
+with ``ends``, ``(n, tracks)``. ``write_figwig`` writes one call's worth to a new
+file. The rules are:
 
-``tracks`` are names, or dicts with a ``name``, an optional ``dtype`` and
-any JSON-serializable attributes; NaN is not JSON and is refused, and
-``group`` is set by the writer. ``genome`` is a name or a URL, and
-``attributes`` a dict for the file as a whole. A track's ``dtype`` is what
-``read`` returns it as: given, it is checked against every value written;
-left out, it is set when the writer closes to the narrowest type that
-holds the track's values, uint8 here, float32 where a value is not an
-integer, and float64 where an integer lies beyond int32 and uint32, which
-float32 would round. Either way each chunk is stored as narrowly as its
-own values allow, so declaring ``uint32`` costs nothing on disk. The
-values a track keeps are those its dtype holds: a float32 track keeps
-float32's rounding of what it is given, as does a track left undeclared
-that turns out to hold fractions, so a value too small for float32 is 0
-and not counted as nonzero, and a value beyond float32's range is an error
-unless the track is declared ``float64``; -0.0 is 0. A chunk of an
-undeclared track written before its first fraction was seen may hold an
-integer exactly where float32 would round it, so a read with
-``dtype='float64'`` can differ between a position-order and a track-order
-file of the same writes above 2**24: read such a track in its own dtype,
-or declare it ``float64``. No figwig file holds an infinite value: a base
-is a finite value or NaN, and ``write``, ``write_sparse`` and ``bw2fw``
-refuse ``inf`` before writing anything, as ``BigWigWriter`` does (ENCODE's
-signal p-value bigWigs can hold it; clip them first).
+- A call covers whole groups of tracks. ``tracks=`` names them when it does not
+  cover every track.
+- Items may come in any order within a call but must not overlap. Within a group, a
+  call's items come after earlier calls' on the same chromosome, and a group cannot
+  return to a chromosome it has left.
+- A window may run past the end of its chromosome only where its values are NaN
+  or 0.
+- Values are finite or NaN, and -0.0 is 0. ENCODE's signal p-value bigWigs can hold
+  infinite values; clip them first.
 
-``groups`` says which tracks' tiles are stored together: a number of
-consecutive tracks, 8 by default, or a list of groups of names, each of
-which may list its tracks in any order, since a group's tracks lie in the
-file's track order within its chunks. A read of any track in a group
-decodes the whole group's chunk, so the tracks of a group should be those
-read together, such as the strands of one assay, and tracks of one kind,
-since a chunk's element type is chosen for the whole group: a count track
-grouped with a conservation track costs float32 bytes per count before
-compression, and its reads decode the conservation values too. A file of
-cells read as pseudobulks wants every cell in one group, and a file read a
-few tracks at a time wants track order. The defaults, a tile of 16,384
-and groups of 8, suit count tracks, whose chunks are mostly zero, and
-read dense float tracks in short windows, such as conservation,
-fold-change or p-value signal, 1.6 to 3.3 times faster than their bigWigs
-on 1 to 32 threads; ``tile=1024`` and ``groups=1`` read those windows 1.4
-to 1.7 times faster on 1 to 32 threads, for a file 29% larger and a whole
-chromosome read more slowly on 1 and 8 threads (:doc:`benchmarks`). A
-``write`` call covers whole groups. ``write_figwig`` writes one call's worth
-to a new file:
+A call refused by these rules writes nothing, and a write that fails partway closes
+the writer and saves nothing. The file is written beside its path and moved there
+when the writer closes, so a reader of that path never sees part of a file. The
+chunks depend on the values and on which calls wrote which groups, not on the
+number of threads; a float track's ``sum`` in ``stats`` can differ in its last bits
+with either.
 
-.. code-block:: python
+Tracks and their dtypes
+^^^^^^^^^^^^^^^^^^^^^^^
 
-    from figwig import write_figwig
+``tracks`` are names, or dicts with a ``name``, an optional ``dtype`` and any
+JSON-serializable attributes; ``group`` is set by the writer, and NaN is not JSON.
+``genome`` is a name or a URL, and ``attributes`` a dict for the whole file.
 
-    write_figwig("example.fw", chrom_sizes, ["plus", "minus"], chroms, starts, counts)
+A track's ``dtype`` is what ``read`` returns it as. Given, it is checked against
+every value written. Left out, it is set when the writer closes to the narrowest
+type that holds the track's values: an integer type, float32 where a value is not
+an integer, or float64 where an integer lies beyond uint32. Each chunk is stored as
+narrowly as its own values allow either way, so declaring ``uint32`` costs nothing
+on disk. A track that is not float64 rounds its fractions to float32, so a value
+below about 1e-45 becomes 0. Declare a track
+``float64`` if it mixes fractions with integers above 2**24, or holds values beyond
+float32's range.
 
-Each tile is encoded as the writer reaches it, and a tile a call fills only
-part of waits for the next call, so predictions can be written a batch at a
-time. Chunks are compressed on ``n_jobs`` threads, with libdeflate when the
-``deflate`` package is installed, as :doc:`writing` describes for bigWigs,
-and a chunk that compression would grow is stored as it is. ``level=0``
-stores every chunk uncompressed, which decodes fastest: the six count
-tracks of :doc:`benchmarks` are 412 MB at level 0 against 227 MB at level
-6, and a dense float track costs four bytes per base. Reads inflate chunks
-with libdeflate as well where it
-is installed, about twice as fast as zlib, and with zlib otherwise; the
-level barely changes the file's size or its reads, and :doc:`benchmarks`
-measures the levels and other codecs. The
-chunks depend on the values and on which calls wrote which groups, not on
-the number of threads or on how the values were split between calls; the
-sum in the statistics table is a compensated float64, which splits may move
-in its last bits.
+Tiles, groups and levels
+^^^^^^^^^^^^^^^^^^^^^^^^
 
-The writer writes beside the path it was given, with the mode the umask
-gives a new file, and moves the file there when it closes, so a reader of
-that path never sees part of a file, a writer that raises or is never closed leaves the path as it was, and a
-converter may write over its own input. A writer that is garbage collected
-with values written and no ``close`` warns. Every chunk's CRC-32 goes into
-the index, and ``FigWigReader(path, verify=True)`` checks each chunk it
-reads against it, and has ``sums`` read every chunk under its intervals,
-where without it a sum of integer tracks takes the tiles an interval
-covers whole from the tile sums and does not read their chunks; a compressed chunk's zlib checksum is checked on every
-read either way, as are the CRC-32 of a chunk a compressed file stores as
-it is, of the tables and directory (in the header) at open and of each
-group's index record when it is read, so ``verify`` is for uncompressed
-files, at the cost of a
-pass over the bytes read, and for the rare damage zlib's Adler-32 misses:
-of 2,715 single-bit flips in one 2,715-byte compressed chunk, 2,714 were
-refused and one read back wrong, which ``verify`` caught.
+A read of any track in a group decodes the whole group's chunk, and a chunk's
+element type is chosen for the whole group. Group the tracks that are read
+together, and of one kind: a count track grouped with a conservation track is
+stored and decoded as floats. ``groups`` is a number of consecutive tracks, or a
+list of lists of names.
 
-Adding tracks to a file
------------------------
+====================================  ================================================
+tracks                                layout
+====================================  ================================================
+count tracks                          the defaults, a tile of 16,384 and groups of 8,
+                                      or one group of every track
+dense float signal in short windows   ``tile=1024, groups=1``: 1.4 to 1.7 times faster
+                                      than the defaults, for a file 29% larger
+cells                                 one group of every cell
+reads, one track per read             groups of about 1,000 consecutive reads
+a few tracks over whole chromosomes   ``order="tracks"``
+====================================  ================================================
 
-.. code-block:: python
+``level`` is the compression level, 6 by default in position order; it barely
+changes the size or the reads. ``level=0`` stores every chunk uncompressed, which
+reads fastest: the six count tracks are 412 MB at level 0. Chunks are compressed and
+inflated with libdeflate when the ``deflate`` package is installed (the ``fast``
+extra), which reads about twice as fast as zlib.
 
-    with FigWigWriter("k562.fw", None, [{"name": "h3k27ac", "assay": "ChIP-seq"}],
-            append=True) as fw:
-        for chrom, starts, values in batches:
-            fw.write(chrom, starts, values)
-
-    with FigWigWriter("all.fw", chrom_sizes, None, tile=16384) as fw:
-        fw.add_file("k562.fw")
-        fw.add_file("hepg2.fw")
-
-``append=True`` adds the tracks given to the file at the path, in place,
-in new groups after its own. The file's chunks stay where they are, the
-new chunks are written after its end, and the tables, the index and last
-the header are written when the writer closes. Until then the file reads
-as it did: a reader already open on it keeps reading and is told to open
-it again once the append has closed, a writer that fails cuts the file
-back to what it was, and a process killed part way leaves a file whose
-header still describes the old one. The writer holds the file's lock
-while it appends, so a second writer appending to the same file at the
-same time is refused, since its chunks would land on the first's. The
-file's chromosomes, tile, level and order are taken, ``attributes`` adds
-to the file's, and ``chrom_sizes``, ``tile``, ``level`` and ``order`` must
-agree with them or be left at None. Appending costs the new chunks alone,
-and leaves the old tables and index behind as dead bytes between the
-chunks, about the size of the index, which ``figwig merge`` of the file
-into a new path drops.
-
-``add_file`` adds every track of another file written with the same
-chromosomes, tile, level and order, by copying its chunks, with its
-attributes, dtypes, statistics and summaries; ``figwig merge`` does that
-from the command line. The zoom levels of the new file are the writer's own
-``zooms``, 0 by default, where ``figwig merge`` keeps the first file's count.
-``write`` cannot write to tracks that came from a file, and with
-``tracks=None`` means every track given to the writer itself;
-``write_sparse`` adds entries to them only in tiles their group does not
-hold, and in track order only after each track's last base.
-
-Writing nonzero bases, and the two orders
------------------------------------------
+Writing nonzero bases
+^^^^^^^^^^^^^^^^^^^^^
 
 .. code-block:: python
 
@@ -638,161 +443,95 @@ Writing nonzero bases, and the two orders
         for chrom in chrom_sizes:
             fw.write_sparse(chrom, positions[chrom], cells[chrom], counts[chrom])
 
-``write_sparse`` takes entries, one nonzero base each: a chromosome, a
-position, a track and a value, which is the form of fragment files, of a
-sparse matrix's triplets and of what ``read`` gives with ``sparse=True``
-(``figwig bam2fw --barcode-column 4 --cells cells.tsv -f`` writes the
-first file above from a fragments file, without this code;
-:doc:`converters`).
-The groups of the tracks named are written over the tiles the entries fall
-in, with every other base 0, and no two entries may name one base of one
-track. Entries come after a group's earlier items on a chromosome, and in
-position order they seal the tile they end in, so that the windows and
-nonzero bases of one tile come in one call. A call takes about 60 bytes of
-memory per entry besides the arrays given, so a genome's entries are best
-written a chromosome at a time, as above.
+``write_sparse`` takes entries, one nonzero base each: a chromosome, a position, a
+track and a value. That is the form of fragment files, of a sparse matrix's
+triplets and of what ``read`` gives with ``sparse=True``. ``figwig bam2fw
+--barcode-column`` writes a file of cells from a fragments file without this code.
 
-``order`` fixes the layout when the writer is made, since it decides the
-index and the chunks. ``'positions'`` (or ``'csc'``) is the tile layout
-above; ``'tracks'`` (or ``'csr'``) stores each track's nonzero bases in
-blocks of up to 65,536 per chromosome, uncompressed unless ``level`` is
-given, since a window read over many tracks decodes a block of each. Both
-orders take the same ``write`` and ``write_sparse``, return the same arrays
-from ``read``, and differ in what is fast: ``figwig reorder`` rewrites a
-file in the other order. A tile whose few tracks have values is stored as
-a matrix chunk, whose size grows with the values rather than with the
-tracks, in an uncompressed file, and in a compressed one when the sparse
-chunk's count per track, mostly zero, would not deflate to less, as with
-100,000 cells in one group.
+No two entries may name one base of one track, so sum duplicates first. Entries
+come after a group's earlier items on a chromosome, and in position order the
+windows and entries of one tile must come in one call. A call takes about 60 bytes
+of memory per entry besides the arrays given, so write a chromosome at a time.
 
-Converting
-----------
+``order="tracks"`` (or ``"csr"``) stores each track's nonzero bases in blocks,
+uncompressed unless ``level`` is given. Both orders take the same calls and return
+the same arrays, and ``figwig reorder`` rewrites a file in the other.
 
-:doc:`converters` describes the commands: ``figwig bw2fw`` writes bigWigs
-as the tracks of one figwig file, with a metadata table for their names
-and attributes, or adds them to a file with ``--append``; ``figwig fw2bw``
-writes a figwig file's tracks back as bigWigs, with that table; ``figwig
-bam2fw`` counts reads or fragments as ``figwig bam2bw`` does, one pair of
-tracks per input file, or one track per cell of a fragments file with
-``--barcode-column``; ``figwig reorder`` writes a figwig file in the
-other order; ``figwig merge`` writes the tracks of several files into one,
-copying their chunks; and ``figwig info`` prints what a file holds. A
-bigWig's values read from the figwig file as ``read_bigwig`` gives them
-with ``missing=0.0`` and ``keep_nan=True``, and ``bw2fw --missing nan``
-keeps the bases no interval covers apart from 0, for tracks where the two
-differ.
+Adding tracks to a file
+^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: python
+
+    with FigWigWriter("k562.fw", None, [{"name": "h3k27ac", "assay": "ChIP-seq"}],
+            append=True) as fw:
+        for chrom, starts, values in batches:
+            fw.write(chrom, starts, values)
+
+    with FigWigWriter("all.fw", chrom_sizes, None, tile=16384) as fw:
+        fw.add_file("k562.fw")
+        fw.add_file("hepg2.fw")
+
+``append=True`` adds tracks to the file at the path, in place, in new groups after
+its own. The new chunks go after the file's end and the header is written last, so
+until the writer closes the file reads as it did, and a writer that fails or is
+killed leaves it readable. The file's chromosomes, tile, level and order are kept,
+and ``attributes`` adds to the file's. A second writer appending at the same time is
+refused (on Windows, which has no such lock, do not start one), and a reader already
+open must be opened again once the append closes. Each append writes the tables and
+the whole index again and leaves the old ones behind as unused bytes, so add many
+tracks in one append rather than one at a time; ``figwig merge`` of the file into a
+new path drops the unused bytes.
+
+``add_file`` copies every track of another file with the same chromosomes, tile,
+level and order, without decoding it. ``write`` cannot write to tracks that came
+from a file, and ``write_sparse`` adds entries to them only in tiles their group
+does not hold, or in track order after each track's last base.
+
+Checksums
+^^^^^^^^^
+
+The tables and indexes are checked against their CRC-32 when they are read, and
+compressed chunks against their zlib checksum. ``FigWigReader(path, verify=True)``
+also checks each chunk against its own CRC-32, for uncompressed files and for the
+rare damage that zlib's checksum misses. ``sums`` then reads every chunk under its
+intervals, where it otherwise takes whole tiles from the tile sums.
 
 .. _reads-cells-channels:
 
 Reads, cells and channels as tracks
 -----------------------------------
 
-A dimension that is not a track in the bigWig sense, such as the reads of
-a Fiber-seq experiment with a methylation call and a base quality per
-base, or the cells of a single-cell experiment with a count and a
-fragment-end flag, is stored as tracks with attributes that name the
-dimension: a record per read and channel, ``{"name": "r17.m6a", "read":
-"r17", "channel": "m6a", "strand": "+"}``, so that ``select(channel="m6a")``
-or ``select(read="r17")`` picks a slice. ``read(..., channels="channel",
-items="read")`` arranges the tracks read by item and channel into
-(windows, reads, channels, width), items and channels in the order of
-their first appearance among the tracks read, each item needing every
-channel once; ``bins`` and ``sums`` arrange the same way, into (windows,
-reads, channels, bins) and (intervals, reads, channels). The arrangement
-is a reshape of the ordinary read and changes no bytes of a file: a
-channel is an attribute like any other. ``figwig fiberbam2fw`` writes a
-Fiber-seq BAM in this layout, five channels per read (:doc:`converters`).
+A dimension that is not a track in the bigWig sense is stored as tracks whose
+attributes name it: a Fiber-seq experiment is a track per read and channel,
+``{"name": "r17.m6a", "read": "r17", "channel": "m6a", "strand": "+"}``.
+``select(channel="m6a")`` or ``select(read="r17")`` picks a slice, and ``read(...,
+channels="channel", items="read")`` arranges the tracks into (windows, reads,
+channels, width), with items and channels in the order of their first appearance.
+Each item needs every channel once. ``bins`` and ``sums`` arrange the same way.
+``figwig fiberbam2fw`` writes a Fiber-seq BAM in this layout (:doc:`converters`).
 
-Group the tracks by channel over runs of consecutive reads, not by read:
-the reads sorted by start and cut into groups of about a thousand, so that
-each group's chunks cover one stretch of the genome and a window decodes
-the few chunks of the groups whose reads overlap it. A chunk holds fewer
-than 2**29 values (tracks times tile), which rules out one group of every
-read, and a group per read costs a planning step per group on every read.
-On the m6A calls of 90,543 Fiber-seq reads in groups of 1,024 (position
-order, tile 16,384, 62 MB), summing every read over 8,192 windows of
-2,048 bases took 0.21 s on one thread and listing the calls in 1,024
-windows 0.14 s, against 3.8 s and 3.5 s at best from a scipy CSR matrix
-per chromosome held in memory, and 0.24 s and 0.22 s from the same file in
-track order;
-``sums(..., paired=True)`` gives each read's total over its own span,
-0.80 s for the 90,543 reads against 5.8 s from the matrix
-(:doc:`benchmarks`). A read may also be its own "chromosome", of its
-length, with one track per channel, which gives (reads, channels, length)
-in one call, with the genome coordinates kept in the file's attributes.
+Group the tracks by channel over runs of consecutive reads, sorted by start, about
+a thousand to a group, so that a window decodes only the groups whose reads overlap
+it. A chunk holds fewer than 2**29 values, tracks times tile, which rules out one
+group of every read, and a group per read costs a planning step per group on every
+read. A read may also be its own "chromosome", of its length, with one track per
+channel and its genome coordinates in the file's attributes.
 
-Versions
---------
+Limits
+------
 
-The header names the format's version, 1, which :doc:`format` specifies
-and freezes, and a reader refuses a file of a later version with a
-message that says a newer figwig wrote it. The version changes only when the layout changes in a way
-an older reader would misread; an addition an older reader could ignore is
-marked instead in the header's ``optional`` bits, and one it must know in
-its ``required`` bits, which a reader refuses when it does not know them.
-Within a version, a file written by any figwig reads in any later figwig,
-and a rebuild from the same inputs with the same options is
-byte-identical, which is why the file carries no timestamp.
+- A figwig file has no "no data": a base that was not written and a base written as
+  0 are the same. ``bw2fw --missing nan`` keeps them apart, as a float32 track.
+- Values are at most float64. There are no string or categorical tracks.
+- The reader does not read over HTTP. A viewer that does can use the :doc:`view
+  index <view_index>`. For a genome browser that reads bigWigs, use ``figwig fw2bw
+  -z 10``.
+- For one track of sparse, low-depth counts a figwig file can be larger than the
+  bigWig figwig writes. It is smaller for dense floats, deep counts and coverage,
+  and for many tracks in one file.
+- A file of thousands of groups, all read at once, holds an index for each, 4.0 MB
+  for hg38 at the default tile. Use larger groups, or track order.
 
-What the format is for, and what it is not
-------------------------------------------
-
-The format is built for per-base signal read in windows across many tracks
-at once: counts and pileups, fold change and p-values, conservation and
-mappability, predictions, and cells. Measured on 60 bigWigs of the kinds
-the genomics test collection holds, a figwig file of one track is smaller
-than the bigWig figwig's own writer makes of it for dense per-base floats
-(a tenth to four fifths of the size), deep counts and coverage, and tracks
-of a few runs of one value, and larger for sparse low-depth counts, where a
-chunk of a few bases has a fixed cost that a bigWig's varStep item does
-not. The gain in size over a directory of bigWigs comes mostly from the
-tracks being in one file and in the narrowest type: six count tracks that
-are 971 MB as ENCODE's bigWigs are 408 MB as bigWigs figwig writes and 227
-MB as one figwig file. The gain in reading comes from the tile grid: a
-window's chunks are found by division, each is decoded once for every track
-in it, and the values arrive as uint8 or uint16, half or a quarter of the
-bytes of float32 (:doc:`benchmarks`).
-
-A figwig file has no "no data". A base that was not written, a base an
-interval of 0 covers and a base outside every interval are the same 0, so
-a bigWig whose zeros mean something other than its gaps, as a methylation
-track's 0% sites do against its unsequenced sites, or a conservation
-track's unaligned bases, loses that distinction through ``bw2fw`` unless
-``--missing nan`` is given, which writes the uncovered bases as NaN and the
-track as float32. The tile sums, and the zoom levels a file is written
-with, stand in for a bigWig's zoom levels down to the tile's resolution:
-a summary at 1 Mb bins is a reshape of them, and a summary finer than a
-tile decodes the chunks under it, through ``bins``, which took 0.05 s on
-8 threads for one track's 100 bp bins over chr22 where pyBigWig's ``stats``
-took 9.8 s on one (:doc:`benchmarks`); a genome browser needs the tracks written back with
-``fw2bw -z``. Every value is at
-most float64, and there are no string or categorical tracks. A read from a
-remote file needs most of the group's index before its first chunk, 200 to
-650 KB for the genome-wide tracks measured at the default tile, unless it has the :doc:`view
-index <view_index>` that :ref:`figwig view-index <figwig-view-index>` writes beside it; the reader here does not
-read over HTTP. The format is little-endian, and read and written by this package
-alone; the layout below is complete enough to read it without it.
-
-The layout
-----------
-
-The format is specified byte by byte on :doc:`format`, which is the
-page for writing another reader or writer: the 128-byte header, the
-chromosome, statistics and metadata tables, the index of runs, live tiles
-and blocks with its summaries and zoom levels, the five chunk kinds and
-nine element types, what a reader must check, and the limits. The
-specification is tested against the files this package writes by a reader
-written from it alone, and comes with a Kaitai Struct definition for other
-languages. In short: a file is a 128-byte header, the chunks or blocks as
-they were written, the chromosome table, a table of each track's sum,
-nonzero bases, and minimum and maximum over its nonzero bases, the metadata
-as a JSON document, and
-the index; every integer is little-endian, and every structure is found by
-an offset, so a file appended to in place keeps its old tables and index
-as unused bytes between its chunks.
-
-The position-order index on disk holds the tiles with values, so a group
-with little data costs a few bytes; in memory a group's index is 21 bytes
-per tile of the genome, 4.0 MB for hg38 at the default tile, kept from a
-group's first read on, so a file of thousands of groups read all at once
-holds thousands of those, and wants larger groups or track order.
+The header names the format's version, 1, whose layout is frozen. A later figwig
+reads every file an earlier one wrote, and a reader refuses a file of a later
+version with a message that says so.

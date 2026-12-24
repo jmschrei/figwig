@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "figwig"
 dynamic = ["version"]
-description = "A fast, multithreaded reader and writer of bigWig files, into and out of numpy."
+description = "Fast, multithreaded readers and writers of bigWig and figwig files, into and out of numpy."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -14,6 +14,9 @@ authors = [{ name = "Jacob Schreiber", email = "jmschreiber91@gmail.com" }]
 keywords = [
     "genomics",
     "bigwig",
+    "single-cell",
+    "hi-c",
+    "fiber-seq",
     "bioinformatics",
     "machine-learning",
 ]

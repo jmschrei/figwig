@@ -141,7 +141,8 @@ level: `cooler.Cooler(path)` raises `KeyError` and
 `cooler.Cooler(path + '::' + name)`.
 
 A pseudobulk window from the first layout, `cells` its reader and
-`cell_type` one label per cell:
+`cell_type` one label per cell (`names`, `n_bins`, `c`, `s` and `k` as under
+Reading):
 
 ```python
 size = int(n_bins[c])

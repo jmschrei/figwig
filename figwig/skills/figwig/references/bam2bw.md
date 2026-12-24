@@ -1,7 +1,8 @@
 # figwig bam2bw
 
-bam2bw 0.5.1's command with the same flags, outputs and messages, and
-faster readers. Needs the `bam2bw` extra; Linux and macOS.
+bam2bw 0.5.1's command with the same flags, outputs and messages, and faster
+readers. New here: `-c`, CRAM input, `-p` as a number of cores, and warnings on
+stderr about reads on chromosomes the sizes do not list. Needs the `bam2bw` extra; Linux and macOS.
 
 ```bash
 figwig bam2bw my.bam -s hg38.chrom.sizes -n sample -p 8                   # sample.+.bw, sample.-.bw

@@ -126,8 +126,7 @@ on a chromosome the file does not have      raises, or ``missing`` with
 
 The first four rows are what pybigtools' ``values(chrom, start, end,
 missing=missing, oob=oob)`` gives, cast to float32, and the tests check
-figwig against it bit for bit. pybigtools raises for a chromosome the file
-does not have. pyBigWig's ``values()`` gives NaN for a base that no interval covers, which
+figwig against it bit for bit. pyBigWig's ``values()`` gives NaN for a base that no interval covers, which
 ``missing=numpy.nan`` matches, and raises for a window that runs past the end
 of its chromosome or is on a chromosome the file does not have.
 
@@ -283,12 +282,10 @@ Each item is a whole batch, read in one call: the ``BatchSampler`` hands
 ``__getitem__`` a new mix of indices each epoch. A ``BigWigReader`` can be
 pickled, carrying its index if it has read it, so it can go to DataLoader
 workers under any start method; reading once in the main process, as
-``__init__`` does here, saves each worker from reading the index again and
-compiles the kernels before the workers start, which would otherwise
-compile them into numba's cache at the same time (:doc:`threads`). The
-workers already read in parallel, so each reads its batch on one thread;
-:doc:`threads` has the numbers behind that choice. For several tracks, keep a
-list of readers and call ``read_bigwig`` with it.
+``__init__`` does here, saves each worker from reading the index again and from
+compiling the kernels (:doc:`threads`). The workers already read in parallel, so
+each reads its batch on one thread. For several tracks, keep a list of readers and
+call ``read_bigwig`` with it.
 
 When every window fits in memory, reading all of them once is faster still,
 and ``torch.from_numpy`` wraps the result without a copy: 88,971 windows of
@@ -346,18 +343,10 @@ ISA-L decompression
 -------------------
 
 Data blocks are inflated by ISA-L, Intel's inflate, when the ``isal`` package
-is installed (``pip install figwig[isal]``, which needs python-isal 1.8 or
-later, which the ``bam2bw`` extra installs too), and by
-zlib otherwise. ``engine='zlib'`` or ``engine='isal'`` on ``read`` and
+is installed (the ``isal`` or ``bam2bw`` extra), and by zlib otherwise. ``engine='zlib'`` or ``engine='isal'`` on ``read`` and
 ``read_bigwig`` chooses one. Both give the same values, and ISA-L reads 1.3 to
 1.6 times faster on 1 to 8 threads (:doc:`benchmarks`).
 
-figwig calls ISA-L through two functions that python-isal's extension module
-exports, from numba and without the GIL, so no compiler is needed. The
-kernel writes the fields it uses of ISA-L's inflate state at the offsets
-they have in ISA-L 2.31.1 and 2.32.1, the versions python-isal 1.8 and 1.9
-bundle, on 64-bit platforms, and before the first read it inflates one
-known block that way and compares the bytes with zlib's. With another ISA-L
-version, or when that check fails, ``'auto'`` reads with zlib, and
-``engine='isal'`` goes through python-isal's Python API, one call per block,
-which is slower than zlib on several threads.
+figwig knows the ISA-L versions that python-isal 1.8 and 1.9 bundle, 2.31.1 and
+2.32.1, on 64-bit platforms. With another version ``'auto'`` reads with zlib, and
+``engine='isal'`` is slower than zlib on several threads.

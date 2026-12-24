@@ -2,9 +2,13 @@ Benchmarks
 ==========
 
 Every measurement on this page was taken on one machine, 2x AMD EPYC 9575F
-(256 cores), with Python 3.13.5, numpy 2.5.3 and numba 0.68. ``benchmarks/compare_readers.py`` and
-``benchmarks/compare_writers.py`` in the repository run the reader and writer
-comparisons on any bigWigs and BED files.
+(256 cores), with Python 3.13.5, numpy 2.5.3 and numba 0.68, while other jobs kept
+its load at up to 96. figwig's times for reading, writing, count tracks,
+conversions, compression levels, sums, regional summaries and
+dense float tracks are of commit 891cd88 (2026-11-06, between 0.2.0 and 0.3.0). The
+other figwig times, and every other tool's, are from when the comparison was first
+made. The scripts in ``benchmarks/`` in the repository run the comparisons on any
+files.
 
 Reading
 -------
@@ -34,44 +38,30 @@ pybbi 0.4.2, ``stackup``                     9.61 s          9.48 s           10
 figwig, ISA-L (the default engine)           0.57 s          **0.103 s**      1.15 s           **0.191 s**
 ===========================================  ==============  ===============  ===============  ================
 
-figwig's row was measured again on 891cd88 on 2026-11-06; the other
-libraries' rows are from the first run. With ``engine='zlib'`` figwig read in
-0.83, 0.134, 1.87 and 0.272 s, within 3 percent of figwig 0.1.0's. On one
-thread figwig took 0.57 s to pybigtools' 1.25 s on the ATAC file, and 1.15 s
-to 1.98 s on the denser DNase file, and on 8 threads its reads run in
-parallel.
+With ``engine='zlib'`` figwig read in 0.83, 0.134, 1.87 and 0.272 s.
 
 ISA-L decompression
 ~~~~~~~~~~~~~~~~~~~
 
-The reader above, with ``engine='auto'`` where python-isal 1.8 is installed
-(the ``isal`` extra), against ``engine='zlib'`` on the same branch and the
-reader before the engines were added, on 167,750 random windows of 1,000
-bases on the chromosomes longer than 1 Mb, from tmpfs, so these times are
-not the Reading table's. Every setting ran in its own process, five times,
-alternating, reading the windows three times; the table gives the median of
-the reads after the first, and the last
-column the first read, which includes loading the compiled kernels and
-ISA-L's one-block self-check. The "zlib, before" column is from the first
-run, at a load of 58 to 62 of 256 cores; the others were measured again on
-891cd88 on 2026-11-06, with 91 to 96 percent of the cores idle. Every run
-gave the same values.
+The reader with ``engine='auto'`` where python-isal 1.8 is installed (the ``isal``
+extra), against ``engine='zlib'``, on 167,750 random windows of 1,000 bases on the
+chromosomes longer than 1 Mb, from tmpfs, so these times are not the table's above.
+Five processes per setting, three
+reads each: the median of the reads after the first, and the first read, which includes loading
+the compiled kernels. Every run gave the same values.
 
-======  =======  ============  =================  ===========  =============  ===============================
-bigWig  threads  zlib, before  zlib               ISA-L        ISA-L speedup  first read, zlib / ISA-L
-======  =======  ============  =================  ===========  =============  ===============================
-ATAC    1        1.067 s       1.033 s            **0.714 s**  1.45x          1.118 s / 0.800 s
-ATAC    2        0.562 s       0.543 s            **0.380 s**  1.43x          0.632 s / 0.473 s
-ATAC    4        0.297 s       0.293 s            **0.211 s**  1.39x          0.380 s / 0.304 s
-ATAC    8        0.176 s       0.168 s            **0.128 s**  1.32x          0.260 s / 0.224 s
-DNase   1        2.030 s       2.062 s            **1.281 s**  1.61x          2.156 s / 1.372 s
-DNase   2        1.066 s       1.059 s            **0.668 s**  1.58x          1.141 s / 0.765 s
-DNase   4        0.561 s       0.555 s            **0.362 s**  1.53x          0.648 s / 0.463 s
-DNase   8        0.311 s       0.303 s            **0.222 s**  1.36x          0.395 s / 0.312 s
-======  =======  ============  =================  ===========  =============  ===============================
-
-ISA-L inflates bigWig blocks 1.3 to 1.6 times faster than zlib, more at
-fewer threads; the zlib engine itself is unchanged. On a first read the gain is 1.2 to 1.6x.
+======  =======  =======  ===========  =============  ========================
+bigWig  threads  zlib     ISA-L        ISA-L speedup  first read, zlib / ISA-L
+======  =======  =======  ===========  =============  ========================
+ATAC    1        1.033 s  **0.714 s**  1.45x          1.118 s / 0.800 s
+ATAC    2        0.543 s  **0.380 s**  1.43x          0.632 s / 0.473 s
+ATAC    4        0.293 s  **0.211 s**  1.39x          0.380 s / 0.304 s
+ATAC    8        0.168 s  **0.128 s**  1.32x          0.260 s / 0.224 s
+DNase   1        2.062 s  **1.281 s**  1.61x          2.156 s / 1.372 s
+DNase   2        1.059 s  **0.668 s**  1.58x          1.141 s / 0.765 s
+DNase   4        0.555 s  **0.362 s**  1.53x          0.648 s / 0.463 s
+DNase   8        0.303 s  **0.222 s**  1.36x          0.395 s / 0.312 s
+======  =======  =======  ===========  =============  ========================
 
 Writing
 -------
@@ -102,8 +92,7 @@ figwig, libdeflate, 1 thread      1.01 s      4.68 s                 1.68 s     
 figwig, libdeflate, 8 threads     **0.14 s**  **0.70 s**             **0.21 s**  **0.45 s**
 ================================  ==========  =====================  ==========  =====================
 
-figwig's rows were measured again on 891cd88 on 2026-11-06; pyBigWig's and
-pybigtools' are from the first run. figwig's files were the size of
+figwig's files were the size of
 pyBigWig's: 35.7 and 107.1 MB without zoom levels, against 35.8 and 108.0 MB,
 and 214.0 and 126.5 MB with them, against 213.9 and 127.4 MB. pybigtools
 chooses its zoom levels differently, and wrote 96.4 and 162.2 MB. Building
@@ -111,37 +100,6 @@ zoom levels took from a quarter to four fifths of figwig's time. For the
 counts, its peak memory was above pyBigWig's without zoom levels, 503 MB
 against 354 MB on one thread, and below it with them, 753 MB on 8 threads
 against 1,089 MB.
-
-The batch pipeline
-~~~~~~~~~~~~~~~~~~
-
-``compare_writers.py`` again, figwig only, before and after the writer
-started planning each batch on a thread of its own and encoding and
-compressing it on the pool, on the counts and signal tracks above and on
-the ATAC-seq and DNase-seq bigWigs of the reading benchmark (41.7 and 110.0
-million intervals). Three repeats each, the median, at a load of 57 to 63 of
-256 cores; the arrow goes from before to after. Every file written was byte
-for byte the one written before.
-
-===================  =========================  =======================  =========================  =========================
-track                libdeflate, 1 thread       libdeflate, 8 threads    zlib, 1 thread             zlib, 8 threads
-===================  =========================  =======================  =========================  =========================
-counts               1.11 s → 1.03 s (1.08x)    0.21 s → 0.14 s (1.54x)  4.35 s → 4.29 s (1.01x)    0.53 s → 0.54 s (0.99x)
-counts, zoom levels  4.90 s → 4.82 s (1.02x)    0.76 s → 0.68 s (1.12x)  12.16 s → 12.14 s (1.00x)  1.65 s → 1.64 s (1.00x)
-signal               1.79 s → 1.74 s (1.03x)    0.32 s → 0.22 s (1.47x)  6.32 s → 6.20 s (1.02x)    0.81 s → 0.78 s (1.04x)
-signal, zoom levels  3.18 s → 3.12 s (1.02x)    0.53 s → 0.45 s (1.19x)  8.20 s → 8.05 s (1.02x)    1.07 s → 1.07 s (1.00x)
-ATAC                 3.32 s → 3.19 s (1.04x)    0.64 s → 0.42 s (1.51x)  15.67 s → 15.38 s (1.02x)  1.99 s → 1.94 s (1.03x)
-ATAC, zoom levels    12.66 s → 12.70 s (1.00x)  2.08 s → 1.90 s (1.09x)  35.94 s → 36.06 s (1.00x)  4.80 s → 4.75 s (1.01x)
-DNase                9.61 s → 9.04 s (1.06x)    1.67 s → 1.19 s (1.40x)  49.14 s → 48.34 s (1.02x)  6.23 s → 6.10 s (1.02x)
-DNase, zoom levels   27.83 s → 27.86 s (1.00x)  4.37 s → 3.97 s (1.10x)  90.68 s → 89.72 s (1.01x)  11.97 s → 11.70 s (1.02x)
-===================  =========================  =======================  =========================  =========================
-
-With libdeflate and no zoom levels the calling thread, which laid out every
-block itself, was the limit on 8 threads, and the pipeline takes 1.4 to 1.5
-times less there. Elsewhere the compressor (zlib) or the zoom pass sets the
-time, and the gain is 0 to 19%. Peak memory is 3 to 12% lower without zoom
-levels, since a threaded writer takes batches of 786,432 items instead of
-1,048,576, and within 6% either way with them.
 
 figwig bam2bw
 -------------
@@ -158,9 +116,8 @@ call on a tiny input and with the input in the page cache, with
 process and its children, sampled every 50 ms. The table gives figwig's
 median of five runs at ``-p 2`` and one run at ``-p 8``, and one run of
 bam2bw, which reads one file in one process whatever ``-p`` is. pysam was
-0.24.1, and the files were on a disk rather than tmpfs. figwig's ``-p 8`` row
-was measured again on 891cd88 on 2026-11-06; the other rows are from the
-first run.
+0.24.1, and the files were on a disk rather than tmpfs. The rows but figwig's ``-p 8``
+are from the earlier run.
 
 =======================  ==========  ==========  ================  ======================  ===================
 \                        BAM         fragments   peak memory, BAM  peak memory, fragments  bigWigs, both calls
@@ -188,7 +145,7 @@ command                               threads   time      peak RSS  output
 ``figwig bam2bw -c -u``               1         11.3 s    1.5 GB    193 MB
 ``figwig bam2bw -c -u``               8         1.6 s     0.54 GB   193 MB
 ``figwig bam2bw -c -u``               32        1.05 s    2.4 GB    193 MB
-``figwig bam2fw -c -u``               1         22.7 s    1.7 GB    79 MB
+``figwig bam2fw -c -u``               1         22.7 s    0.20 GB   79 MB
 ``figwig bam2fw -c -u``               8         4.9 s     0.63 GB   79 MB
 ``figwig bam2fw -c -u``               32        2.3 s     1.7 GB    79 MB
 ``bamCoverage --binSize 1``           1         46.2 s    1.3 GB    249 MB
@@ -197,8 +154,9 @@ command                               threads   time      peak RSS  output
 
 figwig's rows are medians of three runs with ``/usr/bin/time``'s peak RSS;
 deepTools' are one run each at a load of 38 to 40, with the peak memory of the process
-tree sampled every 50 ms. On one thread figwig keeps two events per aligned
-block of every read and sorts them, as for ``-f``; from ``-p 8`` it reads
+tree sampled every 50 ms. ``bam2fw``'s memory on one thread is of commit b78a6cf,
+which counts a sorted BAM in a sliding window. On one thread ``bam2bw`` keeps two
+events per aligned block of every read and sorts them, as for ``-f``; from ``-p 8`` it reads
 this sorted, indexed BAM a region at a time on every core (:doc:`bam2bw`),
 so that its peak is the regions in flight rather than the whole file's
 events, and grows with ``-p``. The figwig file is a runs chunk per tile,
@@ -265,9 +223,7 @@ processes:
      - 0.59 s, 0.14 GB / 0.32 s, 0.21 GB
      - 9.5 s, 1.0 GB / 4.3 s, 3.7 GB
 
-figwig's times were measured again once ``-c`` read large indexed BAMs a
-region at a time: medians of three runs with GNU time's peak RSS;
-deepTools' are the single runs above. On the five BAMs of 0.9 GB or more figwig was 3.6 to 4.4
+On the five BAMs of 0.9 GB or more figwig was 3.6 to 4.4
 times faster than deepTools on one thread and 7 to 11 times on eight, which
 read these five a region at a time (:doc:`bam2bw`); deepTools' processes
 each hold their own copy of the work and the small files are bound by its
@@ -313,10 +269,11 @@ Where bam2bw's peak was under 250 MB, ``figwig bam2bw``'s start-up held about
 55 MB more, numba and its compiled kernels: a median of 98 MB against 43 MB.
 On the 10 GB BAM its peak was 4.3 GB against bam2bw's 11.6 GB, and 7.5 GB
 against 20.2 GB with ``-u -f``; with ``--mate_pairs``, read by pysam's loop in
-both, the two were the same (6.6 and 6.7 GB). These runs were made before
-``figwig bam2bw`` dropped the keys it had counted while still reading a BAM,
-which lowers its peak on BAM files: on the 10 GB BAM at ``-p 1``, run one at a
-time, it is now 2.9 GB, and 4.9 GB with ``-u -f``, in the same time.
+both, the two were the same (6.6 and 6.7 GB). These runs
+are of figwig before its first release. The released command, which drops the keys
+it has counted while it still reads the BAM, peaked at 2.9 GB on the 10 GB BAM at ``-p 1``, and at 4.9 GB
+with ``-u -f``.
+
 
 figwig files
 ------------
@@ -341,11 +298,7 @@ jobs kept the machine's load at 55 to 70. Reads are the median of up to
 five repeats after a warm-up that compiles the kernels and opens the
 files; writes the best of two, or one run from 128 tracks. In every configuration each reader's
 output was checked against the others' (one SHA-256 per read), and they
-agreed. figwig's rows were measured again on 891cd88 on 2026-11-06, with
-93 to 96 percent of the cores idle, and every read gave the first run's
-SHA-256; the other formats' rows are from the first run. figwig's
-position-order writes of 6 and 48 tracks on 8 and 32 threads are from a
-later run, given below the count tracks' table.
+agreed.
 
 Count tracks, 1 to 1,024, over chr1
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -464,10 +417,6 @@ stays under 8 GB. Seconds at 1 / 8 / 32 threads:
      - 7.2 / 7.0 / 5.9, 23.9 GB
      - not run
      - not run
-
-The figwig file's position-order writes of 6 and 48 tracks on 8 and 32
-threads were measured on 2026-11-06 with the vectorized copy of a call's
-values (see :doc:`whats_new`), the median of five processes.
 
 .. image:: figures/format-scaling.png
    :alt: Write and read time against threads for 1 to 1,024 count tracks in each format, log scales
@@ -602,10 +551,8 @@ Conversions, genome-wide
 genome-wide this time, and the rolled copies past six, written as bigWigs
 by figwig: ``figwig bw2fw`` wrote the figwig file of each set in groups of
 8 tracks at a tile of 16,384 bases and level 6, and ``figwig fw2bw`` wrote
-it back, on tmpfs. The sizes are from the first run, one run each at a load
-of 74 to 82, and 891cd88 writes the same bytes; the times were measured
-again on 891cd88 on 2026-11-06, the median of three runs at a load of 12
-to 16:
+it back, on tmpfs. The times are the
+median of three runs, the sizes of one:
 
 ======  ==========  ===========  =============================  =============================
 tracks  bigWigs     figwig file  ``bw2fw``, 1 / 8 / 32 threads  ``fw2bw``, 1 / 8 / 32 threads
@@ -631,20 +578,18 @@ pass that refuses an infinite value before any of a piece is written.
 on one thread per track.
 
 ``figwig bam2fw`` and ``figwig bam2bw`` converted the 2.4 GB ATAC-seq BAM
-ENCFF877LRY, on tmpfs, to one figwig file of two tracks and to two bigWigs.
-The times were measured again on 891cd88 on 2026-11-06, the median of three
-runs; the sizes are the first run's:
+ENCFF877LRY, on tmpfs, to one figwig file of two tracks and to two bigWigs,
+the median of three runs:
 
 =================  =======  =======  ========  =======
 command            1 core   8 cores  32 cores  output 
 =================  =======  =======  ========  =======
 ``figwig bam2bw``  9.29 s   1.55 s   1.53 s    73.9 MB
-``figwig bam2fw``  10.17 s  1.94 s   1.94 s    47.4 MB
+``figwig bam2fw``  10.17 s  1.94 s   1.94 s    48.7 MB
 =================  =======  =======  ========  =======
 
-Both read the BAM the same way, and ``figwig bam2fw`` writes its counts as
-entries on the same cores; it took longer at every core count, 9% on one
-and a quarter on 8 and 32.
+``figwig bam2fw``'s output size is of commit b78a6cf, which peaked at 0.24, 0.46 and
+0.73 GB on 1, 8 and 32 cores, against 0.82, 0.91 and 1.1 GB for ``figwig bam2bw``.
 
 Fragments files to cells
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -653,58 +598,43 @@ Fragments files to cells
 fragments file of the 10x PBMC experiment above (257,638,540 fragments,
 2.64 GB of BGZF, 573,156 barcodes of which 10,246 are called cells) to one
 uint8 track per called cell, against the other ways of making a per-cell
-file from it: the pandas recipe the skill used to give (chunks of
+file from it: a pandas recipe (chunks of
 ``read_csv``, numpy composite keys, ``FigWigWriter.write_sparse``), pandas
 into a scipy CSR matrix of positions by cells per chromosome saved with
-``save_npz`` (the representation of the single-cell table above), and
+``save_npz`` (the representation of the single-cell table below), and
 SnapATAC2 2.10.0's ``pp.import_fragments`` with the same cells as its
 whitelist, which stores each cell's fragments rather than per-base
 counts. Each ran in its own process on tmpfs with the peak resident
 memory of the process tree sampled every 50 ms, one run each, at a load
-of 31 to 44; figwig's rows were measured again on 891cd88 on 2026-11-06,
-the median of three runs at a load of 12 to 16. Every output holds the
+of 31 to 44, and three of figwig. Every output holds the
 same 491,845,610 fragment ends of the called cells.
 
 =====================================================  =======  ========  ========  ========
 conversion of the 10x PBMC fragments file              threads  time      peak RSS  output
 =====================================================  =======  ========  ========  ========
-``figwig bam2fw --barcode-column 4 --cells``           1        59.7 s    15.8 GB   1.11 GB
-``figwig bam2fw --barcode-column 4 --cells``           8        8.3 s     18.8 GB   1.11 GB
-``figwig bam2fw --barcode-column 4 --cells``           32       3.9 s     22.1 GB   1.11 GB
-``figwig bam2fw --barcode-column 4``, every barcode    8        35.2 s    20.4 GB   1.26 GB
+``figwig bam2fw --barcode-column 4 --cells``           1        65.0 s    0.47 GB   1.11 GB
+``figwig bam2fw --barcode-column 4 --cells``           8        7.9 s     1.2 GB    1.11 GB
+``figwig bam2fw --barcode-column 4 --cells``           32       4.6 s     2.4 GB    1.11 GB
+``figwig bam2fw --barcode-column 4``, every barcode    8        36.5 s    6.0 GB    1.26 GB
 pandas + ``write_sparse``                              8        140.3 s   23.7 GB   1.11 GB
 pandas + scipy CSR, ``save_npz``                       1        125.1 s   12.4 GB   29.1 GB
 SnapATAC2 ``import_fragments``                         8        217.4 s   8.1 GB    1.02 GB
 =====================================================  =======  ========  ========  ========
 
-The command is 15 times faster than the recipe it replaces and takes
-less memory, and 24 times faster than SnapATAC2, which holds less memory
-but writes fragments, from which counts over windows or peaks are still
-to be computed, where the figwig file's pseudobulks and per-cell windows
-read as the single-cell table above shows. The scan of the file runs on
-the threads (28 s on one, 4.2 s on 8, 1.1 s on 32, on its own), each
-chromosome's keys are merged, counted and decoded on them, the writer
-encodes, compresses and checksums on them, and what stays on one thread
-is the reading of the file's units, the writer's own thread and
-start-up, about 3 s in all, so the whole gains 7.2 times on 8 threads
-and 15 times on 32. The peak is four to six times the 8 bytes per
-fragment end the keys take. Every barcode of the file, 573,156 tracks
-in 18 groups of 32,767, costs four times as long, since each unit of
-the file then scans a copy of the barcode table and the barcodes it
-finds are numbered afterwards, for a file 13% larger. On the
-1,001,098-fragment ``large`` file of the called cells, the figwig
-command took 0.64 s on 8 threads and 1.05 s on one (891cd88, medians of
-five), the recipe 1.9 and 6 s, SnapATAC2 1.9 and 2 to 7 s, and the scipy
-matrix 16 s (medians of two, at a load of 89 to 96), at 0.18 to 0.23 GB for the figwig command,
-0.3 GB for SnapATAC2 and 3.3 GB for scipy.
+figwig's rows are the medians of three runs of commit b78a6cf on 2026-12-24 (every
+barcode one run), with GNU time's peak memory. They also keep the fragment ends in
+files under ``TMPDIR`` while they run, 8 bytes each, 3.9 GB here for the called
+cells. The command is 18 times faster than pandas with ``write_sparse`` in a
+twentieth of its memory, and 28 times faster than SnapATAC2, which writes fragments,
+from which counts over windows or peaks are still to be computed. Every barcode of
+the file, 573,156 tracks in 18 groups of 32,767, takes four to five times as long,
+for a file 13% larger.
 
 Compression levels and codecs
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The six tracks were written at each libdeflate level, and read as 8,192
-windows of 2,114 bases, on one and eight threads. The times were measured
-again on 891cd88 on 2026-11-06, at a load of 12 to 16, and the files had
-the first run's sizes:
+windows of 2,114 bases, on one and eight threads:
 
 =====  ========  ===================  ========  =========
 level  file      ``bw2fw -p 8``       1 thread  8 threads
@@ -760,9 +690,7 @@ Sums over intervals of any length
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The 172,732 IDR peaks of the set, which differ in length, summed over
-the six tracks, on tmpfs, median of three at load about 60 (pyBigWig's
-row one run); figwig's rows
-were measured again on 891cd88 on 2026-11-06, at a load of 14:
+the six tracks, on tmpfs, the median of three, pyBigWig's one run:
 
 =========================================================  ========  ========
 method                                                     seconds   peak RSS
@@ -785,8 +713,8 @@ tile sums when the track holds integers whose sums those keep exactly. The
 coverage of ATAC-seq BAM ENCFF877LRY, as ``figwig bam2fw -c -u`` writes it,
 and the fold change of ENCODE's ENCFF932UQM (float32), each one track,
 summed over the 100,548 replicated peaks of K562 ATAC-seq (ENCFF827JWX)
-and the 78,733 gene bodies of GENCODE v50's basic annotation, on tmpfs,
-median of three, on 891cd88 on 2026-11-06:
+and the 78,733 gene bodies of GENCODE v50's basic annotation, on tmpfs, the median
+of three:
 
 =================================  ==========  ==========
 track, intervals                   1 thread    8 threads
@@ -805,8 +733,7 @@ The same reads of the same 64 integer tracks, written without and with
 chromosomes of 200, 80 and 20 Mb, half of the tiles of 1,024 bases nonzero in
 each track, 8 tracks per group and 6 zoom levels, in position order and in track
 order. One thread, a new reader for each read, the minimum of 15, in
-milliseconds, on 891cd88 on 2026-11-06, the
-median of five such processes:
+milliseconds, the median of five such processes:
 
 =======================================  ==========  ==========  ==========  ==========
 read                                     position,   position,   track,      track,
@@ -831,85 +758,31 @@ Raw reads are the same, and the files are 1.9% and 3.1% larger.
 Dense float tracks and the layout
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The defaults, a tile of 16,384 and groups of 8, suit count tracks, whose
-chunks are mostly zero. Dense float tracks are the other case: three
-conservation tracks over chr22, phyloP100way, Zoonomia phyloP and
-phastCons100way (651 MB as bigWigs; 71%, 71% and 45% of bases nonzero),
-were written from float32 arrays in calls of 4 Mb and read as 8,192 random
-windows of 2,048 bp over every track, and whole, at the defaults and at
-``-t 1024 --groups 1``, against their bigWigs through ``read_bigwig``, on
-1, 8 and 32 threads at a load of 26 of 256 cores; the median of 3 after a
-warm-up. "Before" is the reader and writer before the runs decoder filled
-a window's row in place and batches were sized per thread. The other rows
-were measured again on 891cd88 on 2026-11-06, at a load of 30.
+The defaults, a tile of 16,384 and groups of 8, suit count tracks, whose chunks are
+mostly zero. Dense float tracks are the other case. Three conservation tracks over
+chr22, phyloP100way, Zoonomia phyloP and phastCons100way (651 MB as bigWigs; 71%,
+71% and 45% of bases nonzero), were read as 8,192 random windows of 2,048 bp over
+every track, against their bigWigs through ``read_bigwig``, the median of three after a
+warm-up:
 
-.. list-table::
-   :header-rows: 1
-   :widths: 40 12 12 12 12 12
+=====================================  ======  ==========  ===========  ============  ===========
+layout                                 file    1 thread    8 threads    32 threads    vs bigWigs
+=====================================  ======  ==========  ===========  ============  ===========
+three bigWigs                          651 MB  0.79 s      0.12 s       0.097 s       1.0x
+tile 16,384, groups of 8, the default  181 MB  0.51 s      0.069 s      0.029 s       1.6-3.3x
+tile 1,024, groups of 1                233 MB  **0.36 s**  **0.049 s**  **0.017 s**   2.2-5.6x
+=====================================  ======  ==========  ===========  ============  ===========
 
-   * - 8,192 windows of 2,048 bp
-     - file
-     - 1 thread
-     - 8 threads
-     - 32 threads
-     - vs bigWigs
-   * - three bigWigs, ``read_bigwig``
-     - 651 MB
-     - 0.79 s
-     - 0.12 s
-     - 0.097 s
-     - 1.0x
-   * - tile 16,384, groups of 8, before
-     - 181 MB
-     - 1.95 s
-     - 0.42 s
-     - 0.21 s
-     - 0.3-0.5x
-   * - tile 16,384, groups of 8
-     - 181 MB
-     - **0.51 s**
-     - **0.069 s**
-     - **0.029 s**
-     - 1.6-3.3x
-   * - tile 1,024, groups of 1, before
-     - 233 MB
-     - 0.80 s
-     - 0.13 s
-     - 0.056 s
-     - 0.9-1.7x
-   * - tile 1,024, groups of 1
-     - 233 MB
-     - 0.36 s
-     - 0.049 s
-     - 0.017 s
-     - 2.2-5.6x
-
-The whole chromosome, 152 million values into float32, read in 0.57, 0.087
-and 0.037 s at the defaults (1.78, 0.38 and 0.17 s before), and 0.90,
-0.12 and 0.038 s at the small tile. The three tracks were written in 4.1,
-0.54 and 0.19 s on 1, 8 and 32 threads at the defaults (4.1, 0.67 and 0.39
-s before) and 3.7, 0.52 and 0.22 s at the small tile; on one thread
-libdeflate's level 6 is 88% of the write, and a dense float chunk
-compresses by 2.4.
-
-Two things made the difference. The writer stores a tile whose values
-hold for a base or two, as conservation scores do, as a runs chunk, a
-change at every base or two; its decoder took the window's row and called
-the per-run kernel at each change, 70 ns a change, where it now fills the
-row in place at 3 ns. And a chromosome of 196 KB chunks was one batch of
-32 MB after another, 13 for chr22, so 32 threads split each batch's
-windows and inflated its chunks again; batches now hold at least two per
-thread, and a write call's dense tiles are cut into up to one task per
-thread of at least 4 MB where they were two tasks whatever the pool's
-size. A 2 kb window from a 16,384-base tile still decodes 16 kb of float32
-per track, and every track of its group with it, which is what the small
-tile and single groups save; count tracks go the other way,
-since a sparse chunk's other tracks are stepped over by their byte counts,
-and 8 of 48 count tracks read in short windows from one group of 48 in a
-fifth to three fifths of the time from 48 groups of one, on 8 threads.
-One of the tracks, phyloP100way, read in 100 bp bins over the whole of
-chr22 in 0.05 s on 8 threads from a small-tile file, against 9.8 s for
-pyBigWig's ``stats`` on one.
+The whole chromosome, 152 million values into float32, read in 0.57, 0.087 and
+0.037 s at the defaults, and in 0.90, 0.12 and 0.038 s at the small tile. The three
+tracks were written in 4.1, 0.54 and 0.19 s at the defaults and 3.7, 0.52 and 0.22 s
+at the small tile. A window of 2 kb from a tile of 16,384 bases decodes 16 kb per
+track, and every track of its group with it, which is what the small tile and
+single groups save. Count tracks go the other way, since a sparse chunk's other
+tracks are stepped over: 8 of 48 count tracks read in short windows from one group
+of 48 in a fifth to three fifths of the time from 48 groups of one, on 8 threads.
+phyloP100way in 100 bp bins over the whole of chr22 took 0.05 s on 8 threads from a
+small-tile file, against 9.8 s for pyBigWig's ``stats`` on one.
 
 Single cells
 ~~~~~~~~~~~~
@@ -961,9 +834,7 @@ cell, and the file is a sixteenth of the matrix's size; a tile of cut sites whos
 are all 1 stores no values. Track order sums 10,246 tracks one block task
 at a time, and at 16 and 32 threads its per-thread output copies pass the
 8 GiB guard, so it is refused there. The scipy writer only sorts and
-saves, and its 16 GB are loaded before any read. The track order's write
-and size, which include each cell's tile sums compressed by libdeflate,
-were measured again on 2026-11-07, the rest of the table before.
+saves, and its 16 GB are loaded before any read.
 
 Windows as a sparse matrix
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1078,8 +949,6 @@ threads, the paired sums over integer reads are one read, each read's span
 with its own blocks, and the sparse values gain little from threads, since
 each read touches few chunks. Track order, which plans every read's windows
 at once, takes 1.1 to 2.9 times as long as position order on these reads.
-The track order's write and size, which include each read's tile sums,
-were measured again on 2026-11-07, the rest of the table before.
 
 Fiber-seq BAM to a figwig file
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1232,6 +1101,78 @@ cells over 8,192 windows arrive in 0.048 s against 0.25 s, since the bus
 carries at most 0.025 percent of the bases as entries instead of 8.6 GB of
 zeros.
 
+Viewing a region
+~~~~~~~~~~~~~~~~
+
+The time a viewer that starts with nothing takes to draw a region of four hg38
+tracks at the default tile, in Chromium with a reader in JavaScript, on a link
+slowed to 250 ms a request and 350 KB/s, at the median of 5 regions of chr1: an
+ATAC-seq fold change (ENCFF093IIW, 975 MB), the ends (147 MB) and the coverage
+(182 MB) of 114 million ATAC-seq fragments from ``bam2fw``, and the methylation of 28
+million CpGs with NaN between them (GSM5649520, 165 MB). Each has the time without
+the index, where the viewer reads the group's index as far as it is needed, and the
+tile sums for views of 5 Mb and more, and then with it.
+
+=============  ================  ================  ================  ================
+view           fold change       read ends         coverage          methylation
+=============  ================  ================  ================  ================
+40 kb          3.0 s, 0.9 s      2.7 s, 0.8 s      2.8 s, 0.8 s      2.7 s, 0.8 s
+250 kb         3.4 s, 1.3 s      2.7 s, 0.9 s      2.8 s, 0.9 s      2.8 s, 0.9 s
+1 Mb           4.3 s, 0.6 s      2.9 s, 0.6 s      3.0 s, 0.6 s      2.9 s, 0.6 s
+5 Mb           3.5 s, 0.6 s      2.7 s, 0.6 s      3.3 s, 0.6 s      3.5 s, 0.6 s
+50 Mb          3.5 s, 0.6 s      2.7 s, 0.6 s      3.3 s, 0.6 s      3.5 s, 0.6 s
+=============  ================  ================  ================  ================
+
+The viewer read 580 to 1,150 KB for a view without the index and 17 to 200 KB with
+it, in 3 or 4 requests and in 2, or 3 for bases. On a link of 850 ms a request and
+920 KB/s the same views took 4.1 to 4.7 s without, and with it 2.6 to 2.8 s for bases
+and 1.7 s for bins. A pan took as long with the index as without up to 250 kb, and no
+request at 1 Mb of these four tracks. At 5 and 50 Mb it took one request, where a viewer without
+the index has read the sums of the whole genome by then and needs none. From the
+same machine, with nothing slowed, a view took 2 to 9 ms with the index and 6 to 26 ms
+without.
+
+Many files drawn at once share the link, half of them of all the fragments and half
+of a hundredth, ends and coverage in turn, with a single run each without the index:
+
+=============  ====================  ====================  ====================  ====================
+files          40 kb, without        40 kb, with           1 Mb, without         1 Mb, with
+=============  ====================  ====================  ====================  ====================
+8              12 s                  1.1 s                 12 s                  1.1 s
+40             56 s                  2.5 s                 58 s                  2.5 s
+100            139 s                 5.8 s                 145 s                 5.8 s
+=============  ====================  ====================  ====================  ====================
+
+The size of an index follows the genome more than the file, so it is a small part of
+a deep track and a larger one of a shallow track: 0.2 to 3 MB in wide bins and 6 to
+10 MB in fine ones for the human tracks measured. Of 67 tracks of under 15 MB as bigWigs
+the largest share was 48%, of a file of 0.5 MB. Writing it, on 1 and 8 threads, with the
+peak memory:
+
+=============================  ==========  ================  ================  ================
+file                           size        index             1 thread          8 threads
+=============================  ==========  ================  ================  ================
+ATAC-seq fold change           975 MB      8.5 MB (0.9%)     4.3 s, 145 MB     0.9 s, 228 MB
+coverage, 114M fragments       182 MB      8.1 MB (4.5%)     1.9 s, 134 MB     0.7 s, 138 MB
+methylation, 28M CpGs          165 MB      9.6 MB (5.8%)     5.5 s, 152 MB     1.1 s, 258 MB
+read ends, 114M fragments      147 MB      5.9 MB (4.0%)     1.8 s, 134 MB     0.7 s, 136 MB
+8 coverage tracks, 1.4M each   82 MB       11.9 MB (14.6%)   2.0 s, 158 MB     1.1 s, 152 MB
+coverage, 11M fragments        38 MB       2.0 MB (5.2%)     0.8 s, 124 MB     0.5 s, 124 MB
+RNA-seq coverage               38 MB       0.9 MB (2.3%)     0.7 s, 118 MB     0.5 s, 126 MB
+read ends, 11M fragments       31 MB       1.4 MB (4.5%)     0.7 s, 122 MB     0.4 s, 124 MB
+coverage, 1.1M fragments       8.9 MB      1.4 MB (15.8%)    0.5 s, 120 MB     0.4 s, 120 MB
+read ends, 1.1M fragments      7.0 MB      0.8 MB (11.7%)    0.6 s, 120 MB     0.4 s, 118 MB
+csRNA-seq, values below 0      6.9 MB      0.9 MB (12.4%)    0.5 s, 120 MB     0.5 s, 118 MB
+=============================  ==========  ================  ================  ================
+
+The first run after an installation also compiles, on one core whatever ``-p`` is,
+3 to 4 s here. About 0.4 s of each time is starting the command, so many files are
+best given to one: 40 files of 7 to 38 MB took 2.7 s and 230 MB on 8 cores, and 1.1 s
+and 680 MB on 32. With 8 cores or more it reads several files at a
+time, on a process for every 4 cores. A file that cannot have an index is named at
+the end, and the others get theirs, unless a process is killed for want of memory,
+which stops those not yet written and names them.
+
 Thread scaling
 --------------
 
@@ -1243,11 +1184,9 @@ through ``compare_writers.py`` on the counts and signal tracks, three times;
 and ``figwig bam2bw`` on the BAM and the fragments, three times, with
 GNU time's maximum resident set size as its peak memory. Each figure is a
 median. Every run of each input gave the same values, and ``figwig bam2bw``
-the same bytes, whatever the number of threads. The reader and writer
-tables were measured again on 891cd88 on 2026-11-06, the reader with its
-default engine, ISA-L, with 91 to 96 percent of the cores idle; the
-``figwig bam2bw`` table is from the first run but for the BAM at
-``-p 16``, measured again then.
+the same bytes, whatever the number of threads. The reader ran
+with its default engine, ISA-L. The ``figwig bam2bw`` table is from the earlier run,
+but for the BAM at ``-p 16``.
 
 .. image:: figures/thread-scaling.png
    :alt: Wall time against threads for reading, writing and figwig bam2bw, log scales
