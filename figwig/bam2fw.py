@@ -555,6 +555,7 @@ def _check_bam_headers(filenames, chrom_sizes):
 	"""
 
 	from .bam2bw import _ALIGNMENT_EXTENSIONS
+	from .bam2bw import _open_alignments
 	from .bam2bw import _quiet_cram
 
 	lengths = dict(chrom_sizes)
@@ -562,9 +563,7 @@ def _check_bam_headers(filenames, chrom_sizes):
 	for filename in filenames:
 		if not filename.endswith(_ALIGNMENT_EXTENSIONS):
 			continue
-		import pysam
-		with _quiet_cram(filename), pysam.AlignmentFile(filename, check_sq=False
-				) as handle:
+		with _quiet_cram(filename), _open_alignments(filename) as handle:
 			header = list(zip(handle.references, handle.lengths))
 		if len(header) == 0:
 			continue

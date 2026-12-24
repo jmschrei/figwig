@@ -6,6 +6,17 @@ Release History
 ===============
 
 
+Unreleased
+==========
+
+Fixes
+-----
+
+	- ``figwig bam2bw``, ``bam2fw`` and ``fiberbam2fw`` given a BAM compressed with plain gzip rather than BGZF say so and how to recompress it. They ended in a traceback.
+
+	- The source distribution holds files from the root of the repository alone. A ``README.md`` in any folder was matched too, so one built from a folder with untracked files could carry them.
+
+
 Version 0.4.0
 =============
 
