@@ -1,7 +1,7 @@
 # __init__.py
 # Contact: Jacob Schreiber <jmschreiber91@gmail.com>
 
-__version__ = '0.3.2'
+__version__ = '0.4.0'
 
 from .bigwig import BigWigReader
 from .bigwig import read_bigwig

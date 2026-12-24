@@ -6,169 +6,131 @@ Release History
 ===============
 
 
-Unreleased
-==========
+Version 0.4.0
+=============
 
-These changes read bigWigs and figwig files into any integer type, float16, float32 or float64, storing each value in that type as it is decoded, read bigWigs onto a GPU, and fix cases that wrote or read wrong data without an error. A read that succeeds gives the same values as in 0.3.2. Some calls and commands that succeeded in 0.3.2 now raise; see Upgrading from 0.3 below, and Fixes.
+figwig 0.4.0 reads bigWigs and figwig files into any integer type, float16, float32 or float64, reads bigWigs onto a GPU, converts large BAM and fragments files in much less memory, and fixes calls that wrote or read wrong data without an error. It is not fully backward compatible: see Upgrading from 0.3. Timings are on an AMD EPYC 9575F.
 
 Upgrading from 0.3
 ------------------
 
 These changes are not backward compatible. Each is a line to change:
 
-	- A window on a chromosome a bigWig does not have raises, as it does for a figwig file, where it was ``missing`` with a warning. Pass ``absent="zero"`` to read it as ``missing``, for files that leave out chromosomes without data and loci on contigs a file lacks. A name in another scheme (``1`` for ``chr1``) now raises too.
+	- A window on a chromosome a bigWig does not have raises, as it does for a figwig file, where it was ``missing`` with a warning. Pass ``absent="zero"`` to read it as ``missing``. A name in another scheme (``1`` for ``chr1``) now raises too.
 
-	- Everything after ``width`` is keyword-only in ``BigWigReader.read``, ``read_bigwig``, ``FigWigReader.read`` and ``read_figwig``, whose third arguments differed. Write ``reader.read(chroms, starts, 1000, tracks=[...])``, ``out=out`` and ``n_jobs=4``.
+	- Everything after ``width`` is keyword-only in ``BigWigReader.read``, ``read_bigwig``, ``FigWigReader.read`` and ``read_figwig``: write ``reader.read(chroms, starts, 1000, tracks=[...])``, ``out=out`` and ``n_jobs=4``.
 
 	- ``figwig bw2fw``, ``fw2bw``, ``merge`` and ``reorder`` no longer take ``-f`` for ``--force``, since ``-f`` means ``--fragments`` in ``bam2bw`` and ``bam2fw``. Write ``--force``.
 
-	- ``bam2fw -m`` applies a ``dtype`` column that it ignored. Remove the column to keep the dtypes it chose.
+	- ``figwig bam2fw -m`` applies a ``dtype`` column that it ignored, over ``--dtype``. Remove the column to keep the dtypes it chose.
+
+Some calls that lost or damaged data without an error now raise; they are under Fixes.
 
 Reading
 -------
 
-	- ``BigWigReader.read`` and ``read_bigwig`` take ``device=``, which gives the output as a ``cupy.ndarray`` on that GPU, as figwig reads do. See :doc:`reading`.
+	- ``BigWigReader.read``, ``read_bigwig``, ``FigWigReader.read`` and ``read_figwig`` take ``dtype``, ``cast`` and ``return_counts``. Each value is stored in the output's type as it is decoded, with no float copy on the way. A type that does not hold every value raises unless ``cast="round"``, which caps each value to the type's range and rounds it, and ``return_counts=True`` also returns how many bases were capped and rounded. An integer read of a bigWig needs ``cast="round"``. See :doc:`reading` and :doc:`figwig`.
 
-	- Figwig reads of a few large chunks use more threads: one per 128 KB of chunks before compression where that is more than one per 64 chunks. On 8 threads, 64 windows of 2,114 bp over 48 tracks in one group take 3.8 ms instead of 18.9 ms, and 16 windows over groups of 8 take 1.7 ms instead of 5.6 ms.
+	- ``BigWigReader.read`` and ``read_bigwig`` take ``device=``, which gives the output as a ``cupy.ndarray`` on that GPU, as figwig reads do.
 
-	- BigWig reads of a few hundred windows are cut into enough tasks for their threads. On 8 threads, 128 windows of 2,114 bp take 2.5 ms instead of 5.4 ms from an ENCODE ATAC bigWig and 3.0 ms instead of 6.6 ms from a phyloP one. Some reads of a few dozen windows from files of small blocks, or from many files on many threads, take up to a few ms longer.
+	- ``FigWigReader.read`` and ``read_figwig`` take ``sparse="csr"``, which reads a scipy CSR matrix with a row per window straight from the file, and ``SparseWindows.to_scipy()`` makes one from a ``sparse=True`` read. Both need scipy, which the new ``scipy`` extra installs.
 
-	- ``BigWigReader.read``, ``read_bigwig``, ``FigWigReader.read`` and ``read_figwig`` take ``dtype``, ``cast`` and ``return_counts``, with the same rules for both kinds of file. Each value is stored in the output's type as it is decoded, so a uint8 or float16 read takes no more memory than its output, with no float32 or float64 copy on the way. An integer type that does not hold every value raises unless ``cast="round"``, which caps each value to the type's range and rounds it to the nearest integer, ties to even; a bigWig holds float32 values, so an integer read of one needs ``cast="round"``. float16 rounds each value to the nearest float16 and raises for one beyond +-65504 unless ``cast="round"`` caps it. ``return_counts=True`` also returns the number of bases capped and the number rounded. See :doc:`reading` and :doc:`figwig`.
+	- Small reads use their threads better: on 8 threads, 64 windows of 2,114 bp over 48 figwig tracks take 3.8 ms instead of 18.9 ms, and 128 windows of an ENCODE ATAC bigWig 2.5 ms instead of 5.4 ms. Some reads of a few dozen windows from bigWigs of small blocks, or from many files on many threads, take up to a few ms longer.
 
-	- ``FigWigReader.read`` takes float16 for a read of values, where it raised. Sums per label or bin still refuse it.
-
-	- ``SparseWindows.to_scipy()`` gives the entries of ``FigWigReader.read(..., sparse=True)`` as a scipy CSR matrix with one row per window, the dense read reshaped to (windows, tracks x width), without building the dense array. It needs scipy, which the new ``scipy`` extra installs. See :doc:`figwig`.
-
-	- ``FigWigReader.read`` and ``read_figwig`` take ``sparse="csr"``, which reads that matrix straight from the file. Against ``read(..., sparse=True).to_scipy()`` on 8 threads it takes about half the time and a tenth of the memory for 1,024 windows of 10,246 cells (63 ms and 47 MB, for a matrix of 34 MB). See :doc:`benchmarks`.
-
-	- A read of many bigWigs that number their chromosomes alike sorts its windows once rather than once per file.
-
-	- A read of distinct tracks from a file in position order no longer builds a dict of them, which took about half of a small read of 100,000 tracks.
+	- Reads of many bigWigs that number their chromosomes alike, and small reads of many distinct tracks of a figwig file, do less work before they start.
 
 Writing
 -------
 
-	- ``BigWigWriter`` no longer cuts windows with a few percent of their bases missing into a block every few dozen bases. Writing 30 million bases of which 5% are 0 takes 0.56 s on 8 threads instead of 16.5 s, and the file is 209 MB instead of 252 MB; at 3% it takes 0.55 s instead of 10.3 s. Windows with 0.5% to 2% of their bases missing, whose files are cut as before, are written faster too: 0.70 s instead of 3.2 s at 1%.
-
-	- ``figwig bam2fw`` counts BED/tsv files of fragments whose lines are grouped by chromosome a chromosome at a time, with or without ``-c``, and ``--barcode-column`` keeps a large file's keys in ``TMPDIR``, where ``figwig bam2fw`` held every fragment until the file ended, about 47 bytes each at the peak at ``-p 8``. On 200 million fragments at ``-p 8``, peak memory is 1.7 GB instead of 9.2 GB and the run takes 5.1 s instead of 7.3 s; with ``-c``, 2.3 GB instead of 9.8 GB in about the same time. Without ``--barcode-column``, a ``-s`` of more than 5,000 sequences is read as before, as are other inputs.
-
-	- ``figwig bam2fw`` also counts BAM files and BED/tsv fragments files sorted by chromosome and start in a window that slides along each chromosome, counts several of them at once, and with ``--barcode-column`` counts and writes 4 Mb of the genome at a time, so that memory no longer grows with the reads. ``figwig bam2fw`` and ``figwig bam2bw`` inflate BGZF fragments files with libdeflate, on one thread too, and where they read such a file whole, give the freed memory back to the system once its keys are joined (Linux). A 12 GB BAM at ``-p 8`` peaks at 0.62 GB instead of 3.7 GB; six BAMs at ``-p 8`` take 3.9 s and 0.91 GB instead of 4.5 s and 2.4 GB; 200 million fragments with ``-f --barcode-column`` at ``-p 8`` peak at 1.1 GB instead of 3.9 GB (14.7 GB in 0.3.2). On one thread, six BAMs take 28 s instead of 26 s. The values and messages are the same; the files' bytes may differ.
+	- ``BigWigWriter`` writes windows with a few percent of their bases missing faster and smaller: 30 million bases of which 5% are 0 take 0.56 s on 8 threads instead of 16.5 s, in 209 MB instead of 252 MB.
 
 Converters and commands
 -----------------------
 
-	- ``figwig bam2bw`` and ``figwig bam2fw`` warn on stderr when lines of a BED/tsv file, or mapped reads of a BAM, SAM or CRAM file, are on chromosomes the sizes do not list, with their number, their share of the file and the chromosomes that have the most of them, and say when the sizes name those the other way (``1`` against ``chr1``, ``MT`` against ``chrM``). Before, only ``-v`` listed their names, and the commands ended as if they had worked. A 10x fragments file of 10.9 million fragments, converted with the sizes of Ensembl's FASTA index (``1`` where the file has ``chr1``), kept the 2,595 fragments on the GenBank contigs both name alike and exited 0 without a word; a BAM was checked only for sharing no chromosome at all with the sizes, which one such contig satisfies. The files written are the same to the byte. Thanks @odessiarose!
+	- ``figwig bam2fw`` counts sorted BAM and fragments files in memory that no longer grows with the reads, several of them at once, and fragments files grouped by chromosome one chromosome at a time. At ``-p 8``, a 12 GB BAM peaks at 0.62 GB instead of 3.7 GB, and 200 million fragments with ``--barcode-column`` at 1.1 GB instead of 14.7 GB. On one thread, six BAMs take 28 s instead of 26 s. The values are the same; the files' bytes may differ. ``--barcode-column`` keeps a large file's keys in ``TMPDIR``.
 
-	- ``figwig bam2fw`` refuses a file when none of its lines or mapped reads is on a chromosome of the sizes, as it refuses a BAM whose header shares none with them. With ``--barcode-column`` the message replaces ``no fragment of X is on a chromosome of SIZES``. ``figwig bam2bw`` warns and goes on, as bam2bw 0.5.1 would. Thanks @odessiarose!
+	- ``figwig bam2bw`` and ``bam2fw`` take CRAM files, with every option they take for a BAM and without a reference genome. pysam reads them, so a BAM is faster.
 
-	- ``figwig bam2bw`` and ``figwig bam2fw`` take CRAM files, with every option they take for a BAM, and write what a BAM of the same reads gives. No reference genome is needed or looked for, since the reads' sequences are not decoded. pysam reads them, so a BAM is faster.
+	- ``figwig bam2bw`` and ``bam2fw`` warn when lines or mapped reads are on chromosomes the sizes do not list, with their number and share, and say when the sizes name those the other way (``1`` against ``chr1``). ``bam2fw`` refuses a file with nothing on a chromosome of the sizes. Thanks @odessiarose!
 
-	- The per-line loop that reads BED/tsv files the fast readers decline now closes its file.
+	- ``figwig view-index`` writes an optional index beside a figwig file (``atac.fw.fwi``), with which a viewer reads any region over HTTP in 2 or 3 requests: 38 KB for 40 kb of a genome-wide ATAC-seq track instead of 680 KB. The figwig format does not change. See :doc:`view_index`. Thanks @grandrews7! (#69)
 
-	- The commands that take chromosome sizes from a FASTA file, ``bam2bw``, ``bam2fw`` and ``bw2fw`` among them, close it once they have read the lengths. It stayed open until Python's garbage collector ran, which on Python 3.14 could warn of an unclosed file.
+	- ``figwig fw2bw`` converts a group of more than 512 tracks, which it refused, and takes less memory: 200 sparse tracks in one group peak at under 2 GB instead of 6.8 GB. The bigWigs are the same to the byte, and are moved into place together once the last is complete, so a conversion that fails leaves the ones that were there.
 
-	- ``figwig view-index`` writes an optional index beside a figwig file, ``atac.fw.fwi`` for ``atac.fw``, for viewers that read one region at a time, over HTTP or from a disk. The figwig format and its files do not change. Finding one region's chunks took most of its group's index, 648 KB for a genome-wide ATAC-seq track, and there was nothing between a base and a tile. With the index a viewer reads any region in 2 or 3 requests, 38 KB for 40 kb of that track in place of 680 KB, and has the sum, the largest and smallest value and the number of bases with data in bins of 1,024 bases and coarser. The index takes 0.9% of that track's size, and a larger share of a small file, up to 48% of the 67 small tracks measured, for one of 0.5 MB. One command indexes many files at a time. The layout is on :doc:`view_index`, and in ``docs/figwig_view_index.ksy``. Thanks @grandrews7! (#69)
-
-	- ``figwig fw2bw`` reads a group of many tracks in smaller pieces and writes at most 512 of its bigWigs at a time. 200 sparse tracks in one group peak at under 2 GB instead of 6.8 GB, and a group of more than 512 tracks, such as the cells of ``bam2fw --barcode-column``, is converted where it was refused. The bigWigs are the same to the byte, and are moved into place together once the last is complete, so that a conversion that fails leaves the ones that were there.
-
-	- ``figwig view-index`` takes any negative ``-p``, counted back from the number of CPUs, as the other commands do.
+	- ``figwig bw2fw``, ``fw2bw`` and ``reorder`` take a negative ``-p``, counted back from the number of CPUs, and ``bam2bw`` and ``bam2fw`` take ``-ps -3`` as well as ``-ps=-3``, and ``-ns`` likewise.
 
 Documentation
 -------------
 
-	- The guide pages, the README and the bundled skill are shorter, describe the current behavior, and no longer repeat each other. Run ``figwig install-skill --force`` to update an installed copy of the skill.
-
-Platforms
----------
-
-	- figwig's kernels check each entry they load from numba's on-disk cache, and compile again any whose code is for another signature, writing the right code over it. numba saves an entry with no lock between processes, so two processes that compiled two signatures of one kernel at once, on an empty cache, could file one signature with the other's code; a later read that compiled a kernel calling it failed with a numba ``TypingError``, and a call of it with "can't unbox array", until the cache was cleared. A cache already holding such an entry is repaired the first time the entry is loaded.
+	- The guide pages, the README and the bundled skill are shorter and describe the current behavior. Run ``figwig install-skill --force`` to update an installed copy of the skill.
 
 Tests
 -----
 
-	- CI compiles the slowest kernels once each, on every core, before the tests start, where pytest's workers compiled many of them twice, and runs the tests of reads with ``cast`` as a job of their own beside the rest. A change to one file of kernels compiles again only that file's kernels and those of the files that import it, and a run whose tests fail keeps what it compiled. ``tests/kernel_cache.py`` does this, and ``python tests/kernel_cache.py compile rest`` before ``uv run pytest -n 8`` does the same on an empty cache elsewhere. ``write_sparse`` is now tested in every element type and kind of chunk.
-	- The tests of ``bam2bw`` are tables of flags and the counts they give, checked on every chromosome and strand, and tests that repeated a stricter one are gone. Damaged headers are now tested past their own checksum, each for the message that refuses it, and so is a file cut short while it is being read.
+	- CI compiles the slowest kernels once each before the tests start, as ``python tests/kernel_cache.py compile rest`` does elsewhere, and runs the tests of reads with ``cast`` as a job of their own.
 
-	- The writer's comparison with pyBigWig's fixedStep files passes with pyBigWig 0.3.29 and later, which no longer put the end of each call's last block 6 bases past its last item. figwig never did, so there the whole files are now compared, and are the same bytes. ``uv.lock`` moves to pyBigWig 0.3.30, and CI's job with the lowest dependencies stays on 0.3.26.
+	- The comparison with pyBigWig's fixedStep files passes with pyBigWig 0.3.29 and later, whose files are now the same bytes as figwig's.
 
-Fixes
------
+Fixes to reading
+----------------
 
-	- A track named twice in a figwig sum, by ``sums`` or by ``read`` with ``bins``, gave 0 the second time for every dtype but float64, so also for float32 tracks by default.
+	- A track named twice in a figwig sum gave 0 the second time for every dtype but float64.
 
-	- ``nan='skip'`` and ``nan='count'`` were ignored for bins of one base and for ``sums`` whose longest interval is one base: a NaN stayed in the sum, and the count was 1 less the base's value.
+	- ``nan='skip'`` and ``nan='count'`` were ignored for bins and intervals of one base.
 
-	- ``FigWigReader.sums(paired=True)`` without a ``dtype`` took that of the first tracks it read, so sums of integer tracks beside float32 ones could be rounded to float32. The sums are float64 when any track is an integer or float64 track, as without ``paired``.
+	- ``FigWigReader.sums(paired=True)`` of integer tracks beside float32 ones could round sums to float32. They are float64 when any track is an integer or float64 track.
 
-	- ``read(sparse='csr')`` of a damaged uncompressed figwig file whose offsets repeat never returned, and other reads dropped a base. A chunk with a repeated offset raises a ``ValueError``.
-
-	- ``read(sparse=True, dtype='float16')`` raised ``NotImplementedError`` where no window held an entry, and a long window summed per bin into an integer type could be refused for bins past its end, depending on ``n_jobs``.
-
-	- ``FigWigReader.read(absent='zero')`` with a window on an absent chromosome checks ``out`` and the starts as any other read does. ``tile_sums`` of a level past 12, sums into a ``dtype`` in the other byte order, and ``zooms`` of a file with a damaged index raise a ``ValueError``, and ``tracks`` may be a generator in ``sums``.
-
-	- Figwig reads with ``device=`` from several threads on one reader shared a pinned buffer, and returned other threads' values.
-
-	- ``FigWigWriter.write_sparse`` kept a float64 array of sorted entries after returning, so that changing the array changed what was written.
-
-	- A figwig file in position order whose chromosomes were written out of order, such as ``chr1``, ``chr3``, ``chr2``, or that had entries written on both sides of, or between, tiles it already held, was saved and could not be opened.
+	- Figwig reads with ``device=`` from several threads on one reader returned other threads' values, and ``paired=True`` sums and some ``absent="zero"`` reads came back on the current GPU whatever ``device=`` named.
 
 	- A ``BigWigReader`` whose file had been replaced or rewritten returned values from the wrong places. It now raises.
 
-	- A write that failed partway, as on a full disk, left the writer usable, and ``close`` then saved a broken or partial file. The writer now closes, ``close`` raises, and nothing is saved.
+	- A ``BigWigReader`` opened by a relative path failed after a ``chdir``.
 
-	- ``BigWigWriter`` and ``write_bigwig``, and so ``figwig bam2bw``, write beside the path and move the file into place when it is complete, as ``FigWigWriter`` does. They emptied the path first, so a refused argument or a failed write destroyed the file that was there. The folder must be writable, and a file without write permission is still refused. The new file has the mode of the one it replaces, in figwig files too, but a hard link to the old one keeps the old values.
+	- A process forked while another thread was reading an index or starting the shared thread pool hung at its next read.
 
-	- An output path that is a symbolic link stays one, and the file it leads to is replaced, where a figwig file replaced the link.
+	- Processes that compiled figwig's kernels at the same time on an empty numba cache could save one kernel's code under another's signature, after which reads failed with a numba ``TypingError`` or "can't unbox array". figwig now checks each entry it loads and repairs a bad one.
 
-	- ``figwig bw2fw`` refuses an output that is one of its inputs, which ``--force`` wrote over. A metadata table (``-m``) with more than one row for a file, repeated or of the same base name, raises, where the last or the first was taken. ``figwig install-skill`` into the package's own folder is a message rather than a traceback.
+	- Damaged files, a ``dtype`` in the other byte order, ``bins`` that do not divide the width, and out-of-range ``tile_sums`` levels raise a ``ValueError``, where some hung, dropped a base or raised another error.
+
+Fixes to writing
+----------------
+
+	- ``BigWigWriter``, ``write_bigwig`` and ``figwig bam2bw`` emptied the output path before writing, so a refused argument or a failed write destroyed the file that was there. They now write beside it and move the file into place when it is complete, as ``FigWigWriter`` does. The folder must be writable, and a hard link to the old file keeps the old values.
+
+	- An output path that is a symbolic link stays one, and the file it leads to is replaced. A replaced file's mode is kept.
+
+	- A write that failed partway, as on a full disk, could leave a broken or partial file that ``close`` saved as if it had worked. Nothing is saved now, and ``close`` raises.
+
+	- Two ``FigWigWriter(..., append=True)`` on one file could both succeed and lose the first one's tracks; the second now raises. An append that failed as it closed could leave the file unreadable or not cut back.
+
+	- A figwig file in position order whose chromosomes were written out of order, or that had entries written around tiles it already held, and one in track order with a window starting near 2**63, was saved and could not be opened.
+
+	- ``FigWigWriter.write_sparse`` kept a float64 array of sorted entries after returning, so that changing the array changed what was written.
+
+	- A track kept in track order stored a value that float32 rounds to 0, such as 1e-60, as a nonzero base of value 0.
+
+	- The zoom levels of a figwig file whose tiles were each written in several pieces differed from the sums of its tile sums in about the seventh digit.
 
 	- ``write_bigwig`` given one path twice kept only the last channel. It now raises.
 
-	- ``figwig merge`` kept the first file's ``missing`` attribute, by which ``fw2bw`` then wrote every track. It now refuses files that record different values, and ``bw2fw --append`` writes the new tracks by the file's value and refuses another.
+	- A ``FigWigWriter`` opened by a relative path wrote its file in the directory it was closed from, warned of an overflow when a tile's sum passed float32's range, and refused a directory as its path only at ``close``.
 
-	- ``figwig fw2bw`` could give two tracks one file name, and ``figwig bw2fw --missing`` with a nonzero number failed where a chromosome a bigWig lacks is not a multiple of 65,536 bases long.
+Fixes to the commands
+---------------------
+
+	- ``figwig bw2fw --force`` wrote over an input that was also its output. It now refuses it, and a metadata table with more than one row for a file. Two files of one base name, ``d1/x.bw`` and ``d2/x.bw``, are matched to their rows by path first.
+
+	- ``figwig merge`` kept the first file's ``missing`` attribute for every track. It now refuses files that record different values, and ``bw2fw --append`` does likewise.
+
+	- ``figwig fw2bw`` could give two tracks one file name, and ``figwig bw2fw --missing`` with a nonzero number failed for some bigWigs that lack a chromosome.
 
 	- ``figwig bam2fw -c --summary-index`` wrote no index for large BAMs.
 
-	- A window starting near 2**63 was accepted by a track-order writer, which saved an unreadable file.
+	- ``figwig fiberbam2fw`` read a numeric modification code in an MM tag, such as ``C+21839`` for 4mC, as one code per digit, and gave the m6A and 5mC calls after it the wrong probabilities. It never ended when given ``-t 0``.
 
-	- Figwig ``paired=True`` sums, and reads with ``absent="zero"`` of windows on chromosomes the file lacks, returned arrays on the current GPU whatever ``device=`` named.
+	- ``figwig bam2fw`` and ``bam2bw`` warn of a BGZF fragments file without the empty block that ends one, as one cut short is, and ``bam2fw`` stops at a full disk without reading the input again.
 
-	- A process forked while another thread was reading a ``BigWigReader``'s or ``FigWigReader``'s index, or starting the shared thread pool, hung at its next read.
-
-	- A ``BigWigReader`` opened by a relative path failed after a ``chdir``, and a ``FigWigWriter`` opened by one wrote its file in the directory it was closed from.
-
-	- ``figwig bam2bw`` and ``figwig bam2fw`` take ``-ps -3``, and ``-ns`` likewise, where only ``-ps=-3`` worked. With ``-c``, neither prints that 0 entries fell outside the chromosomes, and a CRAM file without an index no longer prints an htslib error.
-
-	- A chromosome named twice in the sizes given to ``figwig bam2fw``, and a gzip file cut short given to it or to ``bam2bw``, are messages rather than tracebacks.
-
-	- A ``dtype`` in the other byte order to a read, such as ``">f4"`` on x86, and ``bins`` that do not divide the width on a read with ``device=``, raise a ``ValueError`` that says so.
-
-	- The tests of the README's table run from the source distribution.
-
-	- ``figwig bw2fw``, ``fw2bw`` and ``reorder`` take a negative ``-p``, counted back from the number of CPUs, as ``bam2bw`` does.
-
-	- Two ``FigWigWriter(..., append=True)`` on one file, the second opened as the first closed, could both succeed and lose the first one's tracks, or leave a file that did not open if the second then failed. The second now raises.
-
-	- An append that failed as its new header was written cut the file back under that header, which left it unreadable; one that ran out of disk as it closed was not cut back; and one refused for its arguments kept the file locked while its exception was held, as in a notebook.
-
-	- ``BigWigWriter.close`` returned as if it had worked when the last bytes of the file could not be written. It now raises, and so does every later ``close`` of a writer of either kind whose ``close`` failed.
-
-	- ``figwig fiberbam2fw`` read a numeric modification code in an MM tag, such as ``C+21839`` for 4mC, as one code per digit, and gave the m6A and 5mC calls after it the wrong probabilities. It also never ended when given ``-t 0``.
-
-	- A metadata table with rows for two files of one base name, ``d1/x.bw`` and ``d2/x.bw``, gave ``./d2/x.bw``, or its absolute path, the row of ``d1/x.bw``. It is now matched by its path first.
-
-	- A track kept in track order stored a value that float32 rounds to 0, such as 1e-60, as a nonzero base of value 0, counted in ``stats`` and returned by sparse reads.
-
-	- The zoom levels of a figwig file whose tiles were each written in several pieces are now the sums of the tile sums the file holds, as :doc:`format` says; they differed in about the seventh digit.
-
-	- A ``FigWigWriter`` with several threads warned of an overflow, and failed where warnings are errors, when a tile's sum passed float32's range. It refuses a directory as its path before writing rather than at ``close``, and says that ``groups`` is a list of lists when given a list of names.
-
-	- ``figwig bam2fw`` and ``figwig bam2bw`` warn of a BGZF fragments file without the empty block that ends one, as a file cut short between two blocks is, whose counts are only of what is left; ``--barcode-column`` refused it already. A damaged gzip file is a message rather than a traceback, and so is an output folder that does not exist, which is found before the input is read. ``bam2fw`` stops at a full disk, where it read the input again up to twice before saying so.
-
-	- ``figwig fw2bw`` ended in a ``KeyError`` when a bigWig could not be opened or its ``-l`` or ``-z`` was out of range, and ``figwig bw2fw -s genome.fa`` in a ``ModuleNotFoundError`` without the ``bam2bw`` extra. Both are messages.
-
-	- ``figwig bam2fw -m`` ignored a ``dtype`` column, which now sets the dtype of its file's tracks over ``--dtype``, as it does for ``bw2fw`` and ``bam2fw --cells``. A table that holds one now gives tracks of that dtype.
+	- Damaged or cut gzip files, a chromosome named twice in the sizes, an output folder that does not exist, a bigWig that cannot be opened, ``-l`` or ``-z`` out of range and a missing ``bam2bw`` extra are messages rather than tracebacks.
 
 
 Version 0.3.2
