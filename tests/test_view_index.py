@@ -258,7 +258,7 @@ def test_bins_are_wider_where_the_bases_take_few_bytes(tmp_path):
 		values *= numpy.random.default_rng(1).random(1 << 20) < density
 		with FigWigWriter(path, {'chr1': 1 << 20}, ['a'], tile=tile) as writer:
 			writer.write('chr1', [0], values)
-		main(['view-index', str(path), '-f'])
+		main(['view-index', str(path), '--force'])
 		return view_of(path).bin
 
 	assert [bin_of(1), bin_of(0.0001), bin_of(0.0001, 64), bin_of(0.0001, 32),
@@ -358,7 +358,7 @@ def test_a_reader_passes_over_fields_it_does_not_know():
 def test_the_bytes_do_not_depend_on_threads(path):
 	digests = set()
 	for cores in ('1', '2', '7'):
-		main(['view-index', str(path), '-f', '-p', cores])
+		main(['view-index', str(path), '--force', '-p', cores])
 		digests.add(hashlib.sha256(beside(path).read_bytes()).digest())
 	assert len(digests) == 1
 
@@ -373,7 +373,7 @@ def test_an_append_makes_the_index_stale(tmp_path):
 	with FigWigWriter(path, None, ['late'], append=True) as writer:
 		writer.write('tiny', [0], numpy.ones((1, 1, 700)))
 	assert view_of(path).header != path.read_bytes()[:128]
-	main(['view-index', str(path), '-f'])
+	main(['view-index', str(path), '--force'])
 	assert view_of(path).header == path.read_bytes()[:128]
 	bins = view_of(path, 3).bins('tiny', 0, 700)[1]
 	assert [field.tolist() for field in bins] == [[[700]], [[1]], [[0]], [[700]]]
@@ -429,8 +429,8 @@ def test_what_cannot_have_a_view_index_is_refused(tmp_path):
 	refused('-p must', '-p', '0')
 	main(['view-index', path, '-v'])
 	present = ['in.fw', 'in.fw.fwi']
-	refused('in.fw.fwi exists; -f writes over it')
-	main(['view-index', path, '-f'])
+	refused('in.fw.fwi exists; --force writes over it')
+	main(['view-index', path, '--force'])
 	assert sorted(os.listdir(tmp_path)) == present
 
 
@@ -441,7 +441,7 @@ def test_a_write_that_fails_leaves_the_index_that_was_there(path, monkeypatch):
 	present, before = sorted(os.listdir(path.parent)), beside(path).read_bytes()
 	monkeypatch.setattr('figwig.view_index.os.replace', fail)
 	with pytest.raises(SystemExit, match='the disk is full'):
-		main(['view-index', str(path), '-f'])
+		main(['view-index', str(path), '--force'])
 	assert sorted(os.listdir(path.parent)) == present
 	assert beside(path).read_bytes() == before
 
@@ -474,14 +474,14 @@ def test_many_files_are_indexed_at_once(tmp_path, capfd):
 				1, (1, 1, 50_000)))
 	indexes = []
 	for cores in ('1', '3', '9'):
-		main(['view-index', *paths, '-p', cores, '-f'])
+		main(['view-index', *paths, '-p', cores, '--force'])
 		indexes.append([beside(tmp_path / '{}.fw'.format(k)).read_bytes() for k in
 			range(5)])
 	assert indexes[0] == indexes[1] == indexes[2]
 
-	with pytest.raises(SystemExit, match='0.fw.fwi exists; -f writes over it'):
+	with pytest.raises(SystemExit, match='0.fw.fwi exists; --force writes over it'):
 		main(['view-index', *paths])
-	with pytest.raises(SystemExit, match='0.fw.fwi exists; -f writes over it'):
+	with pytest.raises(SystemExit, match='0.fw.fwi exists; --force writes over it'):
 		main(['view-index', paths[0], paths[0] + '.fwi'])
 	for path in paths:
 		os.remove(path + '.fwi')
@@ -489,7 +489,7 @@ def test_many_files_are_indexed_at_once(tmp_path, capfd):
 		handle.truncate(1000)
 	for cores in ('1', '8'):
 		with pytest.raises(SystemExit) as failure:
-			main(['view-index', *paths, '-p', cores, '-f'])
+			main(['view-index', *paths, '-p', cores, '--force'])
 		assert '1.fw' in str(failure.value) and '1 of 5 files have no new index.' in \
 			str(failure.value)
 		assert sorted(name for name in os.listdir(tmp_path) if name.endswith('.fwi')

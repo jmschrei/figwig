@@ -161,4 +161,4 @@ values are below 0, its bases that are not NaN; bins of 1,024 bp, or 4,096 in a 
 file, and coarser), one more its chunks. For a mean over the bases with data
 (methylation, splice sites), convert with `bw2fw --missing nan`. Write the input
 with `--groups 1`; groups over 64 tracks and track order are refused. An append
-makes the `.fwi` stale: run it last, or again with `-f`.
+makes the `.fwi` stale: run it last, or again with `--force`.
