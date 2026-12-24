@@ -2170,7 +2170,24 @@ def _scan_units(filename, compressed, scan, table, mode, args, bar, threads):
 		bar, threads, missing, tables))
 
 	keys = numpy.concatenate(parts) if parts else numpy.empty(0, dtype=numpy.int64)
+	del parts
+	_release_freed_memory()
 	return keys, list(dict.fromkeys(missing)), _tally(tables)
+
+
+def _release_freed_memory():
+	"""Have glibc give the pages of freed memory back to the system. It keeps
+	those of the units' freed keys, several GB over 200 million fragments read
+	at -p 2 or more with libdeflate inflating."""
+
+	if not sys.platform.startswith('linux'):
+		return
+
+	import ctypes
+
+	trim = getattr(ctypes.CDLL(None), 'malloc_trim', None)
+	if trim is not None:
+		trim(0)
 
 
 def _interval_setup(args, chroms):
