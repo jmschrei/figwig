@@ -93,8 +93,9 @@ def _drawn(kept):
 	"""The codes of the SUM, LARGEST and SMALLEST of `kept`, as `_bins` returns
 	it. A bin of NaN alone, whose infinities say so there, has 0 here."""
 
-	values = kept[:MISSING]
-	return _codes(numpy.where(numpy.isinf(values), 0, values))
+	values = kept[:MISSING].copy()
+	values[LARGEST:][numpy.isinf(values[LARGEST:])] = 0
+	return _codes(values)
 
 
 def _page(codes, missing, widths, kinds=(), sizes=(), offsets=()):

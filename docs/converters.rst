@@ -460,8 +460,9 @@ files          40 kb, without        40 kb, with           1 Mb, without        
 =============  ====================  ====================  ====================  ====================
 
 The size of an index follows the genome more than the file, so it is a small part of
-a deep track and a larger one of a shallow track: about 1 to 2 MB in wide bins and 6
-to 10 MB in fine ones for a human track. Writing it, on 1 and 8 threads, with the
+a deep track and a larger one of a shallow track: 0.2 to 3 MB in wide bins and 6 to
+10 MB in fine ones for the human tracks measured. Of 67 tracks of under 15 MB as bigWigs
+the largest share was 48%, of a file of 0.5 MB. Writing it, on 1 and 8 threads, with the
 peak memory:
 
 =============================  ==========  ================  ================  ================

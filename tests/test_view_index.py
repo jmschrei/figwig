@@ -23,6 +23,7 @@ from figwig.view_index import MAX_GROUP_TRACKS
 from figwig.view_index import _LIKE
 from figwig.view_index import _bins
 from figwig.view_index import _codes
+from figwig.view_index import _drawn
 from figwig.view_index import _keep_chunks
 
 from . import format_reference
@@ -237,6 +238,14 @@ def test_codes_round_to_the_nearest():
 	assert (numpy.abs(read[:10] - near) <= numpy.abs(near) * 2 ** -8).all()
 	assert numpy.isfinite(read).all()
 	assert (numpy.abs(read[10:]) > 3.38e38).all()
+
+
+def test_a_sum_past_every_float_is_the_largest():
+	"""Infinities stand for no value in the largest and smallest alone."""
+
+	kept = numpy.array([[[numpy.inf, 0]], [[1.7e308, -numpy.inf]], [[0,
+		numpy.inf]], [[0, 1024]]])
+	assert _drawn(kept)[:, 0].tolist() == [[0x7f7f, 0], [0x7f7f, 0], [0, 0]]
 
 
 def test_bins_are_wider_where_the_bases_take_few_bytes(tmp_path):
