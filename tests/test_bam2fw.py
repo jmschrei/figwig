@@ -3376,3 +3376,15 @@ def test_a_missing_output_folder_is_named_before_reading(tmp_path, sizes,
 		with pytest.raises(SystemExit, match="absent does not exist"):
 			run_command([command, path, "-s", sizes, "-n", str(tmp_path / "absent"
 				/ "x")])
+
+
+@pytest.mark.parametrize('command', ['bam2bw', 'bam2fw'])
+def test_a_gzip_file_with_a_wrong_checksum_is_named(tmp_path, command):
+	data = bytearray(gzip.compress(b'chr1\t10\t20\n' * 50))
+	data[-6] ^= 1
+	path, sizes = tmp_path / 'bad.tsv.gz', tmp_path / 'sizes.txt'
+	path.write_bytes(data)
+	sizes.write_text('chr1\t1000\n')
+	with pytest.raises(SystemExit, match='bad.tsv.gz cannot be decompressed'):
+		main([command, str(path), '-s', str(sizes), '-f', '-n', str(tmp_path /
+			'out')])

@@ -20,6 +20,7 @@ Code skill (see `figwig.install_skill`).
 import os
 import sys
 import argparse
+import gzip
 import importlib.util
 import zlib
 
@@ -109,12 +110,12 @@ def _main(argv=None, fast_exit=True):
 					print("figwig bam2bw: warning: {}".format(problem),
 						file=sys.stderr)
 			bam2bw.main(argv[1:], prog='figwig bam2bw', fast_exit=fast_exit)
+		except (gzip.BadGzipFile, zlib.error) as e:
+			raise SystemExit("figwig bam2bw: {}".format(bam2bw._corrupt_gzip(
+				args.filename, e)))
 		# gzip raises EOFError for a file that is cut short.
 		except (ValueError, TypeError, OSError, EOFError) as e:
 			raise SystemExit("figwig bam2bw: {}".format(e))
-		except zlib.error as e:
-			raise SystemExit("figwig bam2bw: {}".format(bam2bw._corrupt_gzip(
-				args.filename, e)))
 		return
 	if len(argv) > 0 and argv[0] == 'bam2fw':
 		from . import bam2fw
