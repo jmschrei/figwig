@@ -14,6 +14,10 @@ list until it reaches them. A key behind what has been written, or a
 chromosome that comes back, raises `_NotSorted`, and the caller counts the
 files the other way, with nothing written: the result never depends on the
 file having been sorted.
+
+With --coverage the ring holds changes of depth, written as runs
+(`_CoverageWindow`). Several large files are each counted into a figwig file
+of their own, beside each other, and then copied into the output.
 """
 
 import collections
@@ -37,9 +41,8 @@ _MARGIN = 1 << 20
 _STEP = 256
 # Entries gathered before a call to the writer.
 _BATCH = 1 << 20
+# The most keys of a chromosome that no count of the uint32 ring can pass.
 _LIMIT = (1 << 32) - 1
-
-
 # Bytes of input from which several files are counted apart from each other:
 # below it, writing and copying the parts costs more than counting at once
 # saves.
@@ -58,15 +61,16 @@ def _add_keys(keys, i, ring, bits, far, n_far, lo, size, slot, shift, bias,
 		stranded, margin, step, slice_size):
 	"""Count keys[i:] into ring, a (strands, window) array holding the bases
 	from `lo` of chromosome `slot`, marking each base counted in the bitmap
-	`bits`, until the keys end, the next key is of
-	another chromosome, `far` is full, or the ring's lowest slice can be
-	written. A key at or past the window's end is appended to `far`.
+	`bits`, until the keys end, the next key is of another chromosome, `far`
+	is full, or the ring's lowest slice can be written. A key at or past the
+	window's end is appended to `far`.
 
 	The keys are taken `step` at a time. Nothing still to come lies far below
-	the least position of the keys at hand, in a sorted file, so a slice that
-	ends `margin` bases below it is done. A shorter step says nothing, since a
-	few keys may all lie far ahead, as one read's last block does: the loop stops before counting them
-	with that limit in `ready`, which is -1 otherwise.
+	the least position of a full step's keys, in a sorted file, so a slice
+	that ends `margin` bases below it is done: the loop then stops before
+	counting them, with that limit in `ready`, which is -1 otherwise. A
+	shorter step says nothing, since a few keys may all lie far ahead, as one
+	read's last block does.
 
 	Returns (i, n_far, lost, behind, high, ready): the next key, the keys in
 	`far`, those outside the chromosome, whether one fell before `lo`, the
@@ -347,8 +351,8 @@ class _Window:
 	def _add(self, keys, i, margin):
 		"""`_add_keys` of this window; returns (i, ready)."""
 
-		i, self.n_far, lost, behind, high, ready = self.add(keys, i, self.ring, self.bits,
-			self.far, self.n_far, self.lo, self.sizes[self.slot], self.slot,
+		i, self.n_far, lost, behind, high, ready = self.add(keys, i, self.ring,
+			self.bits, self.far, self.n_far, self.lo, self.sizes[self.slot], self.slot,
 			self.shift, self.bias, self.stranded, margin, _STEP, _SLICE)
 		if behind:
 			raise _NotSorted(self.chroms[self.slot])

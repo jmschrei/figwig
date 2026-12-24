@@ -91,9 +91,10 @@ warning: exit status 0 does not mean most of the file was kept. Needs the
 
 Sort BAM and fragments files by chromosome and start: they are then counted in a
 sliding window whose memory does not grow with the reads (a 12 GB BAM at `-p 8`
-in under 600 MB). Unsorted files, SAM, CRAM, `-r` and `-mp` hold much more.
-Several sorted files of 256 MiB or more in all are counted at once, through temporary files beside the
-output, which needs about twice the output's size free.
+in about 0.6 GB). Unsorted files, SAM, CRAM, `-r` and `-mp` hold much more.
+Several sorted files of 256 MiB or more in all are counted at once, through
+temporary files beside the output, whose folder needs about twice the output's
+size free.
 
 `--barcode-column 4` (the column, from 1; 4 in a Cell Ranger fragments
 file) writes a fragments file as one track per cell, named by its barcode,
@@ -108,8 +109,7 @@ out (`-v` counts them). Use `-f` to count both ends, as for any fragments
 file. Past 33 million fragment ends the keys go to `TMPDIR` (8 bytes each), so
 memory stops growing with the reads: with `-f`, 1.1 GB for 200 million
 fragments of 10,246 cells at `-p 8` and 2.3 GB at `-p 32`, and more with several
-groups. Several files give `<name>.<barcode>` tracks, a
-group per file.
+groups. Several files give `<name>.<barcode>` tracks, a group per file.
 
 ## fiberbam2fw
 

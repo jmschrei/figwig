@@ -530,7 +530,7 @@ def _inflate_blocks(inflate, data, spans):
 
 
 # The keys held in memory, over every file, before they go to disk: 8 bytes
-# each, and about 40 while they are counted.
+# each, and up to about 30 while they are counted.
 _HELD_KEYS = 1 << 25
 # The bases whose keys are counted and written at a time, or one tile where a
 # tile is longer.
@@ -581,9 +581,9 @@ class _Keys:
 			self.parts = []
 
 	def _write(self, keys):
-		slot = int(keys.min()) >> self.shift
-		if slot == int(keys.max()) >> self.shift:
-			self._append(slot, keys)
+		bucket = int(keys.min()) >> self.shift
+		if bucket == int(keys.max()) >> self.shift:
+			self._append(bucket, keys)
 			return
 
 		# A unit in several buckets, which sorting cuts apart.
@@ -592,15 +592,15 @@ class _Keys:
 		for a, b in _buckets(keys, self.shift):
 			self._append(int(keys[a]) >> self.shift, keys[a:b])
 
-	def _append(self, slot, keys):
-		path = os.path.join(self.directory, str(slot))
+	def _append(self, bucket, keys):
+		path = os.path.join(self.directory, str(bucket))
 		try:
 			# Not tofile, which loses a failed last flush without an error.
 			with open(path, "ab") as handle:
 				handle.write(numpy.ascontiguousarray(keys))
 		except OSError as e:
 			raise OSError(e.errno, e.strerror, path)
-		self.sizes[slot] += len(keys)
+		self.sizes[bucket] += len(keys)
 
 
 def _buckets(keys, shift):

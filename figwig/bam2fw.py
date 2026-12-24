@@ -608,11 +608,8 @@ def main(argv=None, prog='figwig bam2fw'):
 	# Sorted BAM and fragments files are counted in a window that slides along
 	# each chromosome, in memory that does not grow with the reads.
 	from ._window import bam2fw_window
-	try:
-		lines = bam2fw_window(args, chrom_sizes, cores, tracks, groups)
-	except ValueError as e:
-		raise _exit(prog, e)
-	if lines:
+	lines = bam2fw_window(args, chrom_sizes, cores, tracks, groups)
+	if lines is not None:
 		_warn_left_out(args, prog, chrom_sizes, lines)
 		return
 
