@@ -1,7 +1,8 @@
 # figwig bam2bw
 
-bam2bw 0.5.1's command with the same flags, outputs and messages, and
-faster readers. Needs the `bam2bw` extra; Linux and macOS.
+bam2bw 0.5.1's command with the same flags, outputs and messages, and faster
+readers. New here: `-c`, CRAM input, `-p` as a number of cores, and warnings on
+stderr about reads on chromosomes the sizes do not list. Needs the `bam2bw` extra; Linux and macOS.
 
 ```bash
 figwig bam2bw my.bam -s hg38.chrom.sizes -n sample -p 8                   # sample.+.bw, sample.-.bw
@@ -53,7 +54,8 @@ figwig bam2bw fragments.tsv.gz -s hg38.chrom.sizes -n sample -p 8 -f -u   # samp
 - BAM, and BED/tsv that is uncompressed or BGZF, are read on the `-p`
   threads. A plain-gzip `.tsv.gz` is inflated in order on one core:
   recompress it with `bgzip` under the same name. SAM, CRAM, `-mp` and URLs
-  go through bam2bw's pysam loop on one core, as slowly as bam2bw.
+  go through bam2bw's pysam loop on one core, as slowly as bam2bw; a CRAM is
+  decoded on up to four threads beside it.
 - A CRAM needs no reference FASTA (sequences are not decoded) and gives a
   BAM's output, several times slower: use the BAM when there is one.
 - `-p` is cores, not processes: fast files are read one after another on

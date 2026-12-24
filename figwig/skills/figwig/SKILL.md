@@ -60,7 +60,7 @@ say.
 ## Install
 
 `pip install "figwig[fast]"` (libdeflate: faster writes, faster `.fw` reads);
-`"figwig[bam2bw]"` for `figwig bam2bw`/`bam2fw` (Linux and macOS);
+`"figwig[bam2bw]"` for `figwig bam2bw`/`bam2fw`/`fiberbam2fw` (Linux and macOS);
 `"figwig[scipy]"` for `read(..., sparse="csr")`;
 `"figwig[cuda]"` for `device="cuda"` (cupy for CUDA 12; `cupy-cuda13x` or
 `cupy-cuda11x` otherwise). Python 3.10+.
@@ -69,7 +69,7 @@ say.
 
 | The task is… | Read |
 |---|---|
-| read windows from one bigWig or several; reuse readers; a Dataset or DataLoader over bigWigs | `references/reading.md` |
+| read windows from one bigWig or several; integer, float16 or GPU output; reuse readers; a Dataset or DataLoader over bigWigs | `references/reading.md` |
 | write model predictions, intervals or per-base counts to bigWigs; a genome-wide track a batch at a time; files identical to pyBigWig's | `references/writing.md` |
 | BAM, SAM, CRAM, BED or fragment files → bigWig count tracks | `references/bam2bw.md` |
 | bigWigs ↔ figwig file (`bw2fw`, `fw2bw`), reads → figwig tracks (`bam2fw`), a Fiber-seq BAM → a track per read and channel (`fiberbam2fw`), `reorder`, `merge`, `info`, `view-index` for viewers over HTTP, the metadata table, `--missing nan` | `references/converters.md` |

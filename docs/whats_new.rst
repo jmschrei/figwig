@@ -73,6 +73,11 @@ Converters and commands
 
 	- ``figwig view-index`` takes any negative ``-p``, counted back from the number of CPUs, as the other commands do.
 
+Documentation
+-------------
+
+	- The guide pages, the README and the bundled skill are shorter, describe the current behavior, and no longer repeat each other. Run ``figwig install-skill --force`` to update an installed copy of the skill.
+
 Platforms
 ---------
 
