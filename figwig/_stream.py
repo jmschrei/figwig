@@ -39,6 +39,7 @@ caller reads the files as before, with nothing written.
 """
 
 import collections
+import importlib.util
 import os
 import shutil
 import tempfile
@@ -293,7 +294,10 @@ def _iter_keys(filename, scan, table, mode, args, bar, threads, missing,
 			compressed, segments))
 		return
 
-	if threads > 1:
+	# Blocks inflate with libdeflate, which beats the stream reader on one
+	# thread too.
+	if threads > 1 or (compressed and importlib.util.find_spec('deflate') is
+			not None):
 		units = _iter_units(filename, compressed, scan, table, mode, args, bar,
 			threads, missing, tables)
 		try:

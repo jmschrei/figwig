@@ -34,6 +34,7 @@ whatever the number of threads.
 """
 
 import collections
+import itertools
 import os
 import shutil
 import tempfile
@@ -529,9 +530,12 @@ def _inflate_blocks(inflate, data, spans):
 
 
 # The keys held in memory, over every file, before they go to disk: 8 bytes
-# each, and about 40 while they are counted.
-_HELD_KEYS = 1 << 26
-# The chromosomes of keys on disk counted before they are asked for, at most.
+# each, and up to about 30 while they are counted.
+_HELD_KEYS = 1 << 25
+# The bases whose keys are counted and written at a time, or one tile where a
+# tile is longer.
+_BUCKET_BITS = 22
+# The buckets counted before they are asked for, at most.
 _AHEAD = 3
 
 
@@ -545,8 +549,8 @@ class _Held:
 class _Keys:
 	"""The keys of one file's units. They stay in memory while every file's
 	are no more than `_HELD_KEYS`; past that, this file's are appended to a
-	file per chromosome in a temporary directory, under TMPDIR, so that the
-	memory does not grow with the fragments."""
+	file per bucket, the key's bits from `shift` up, in a temporary directory,
+	under TMPDIR, so that the memory does not grow with the fragments."""
 
 	def __init__(self, held, shift, presorted):
 		self.held = held
@@ -577,75 +581,121 @@ class _Keys:
 			self.parts = []
 
 	def _write(self, keys):
-		slot = int(keys.min()) >> self.shift
-		if slot == int(keys.max()) >> self.shift:
-			self._append(slot, keys)
+		bucket = int(keys.min()) >> self.shift
+		if bucket == int(keys.max()) >> self.shift:
+			self._append(bucket, keys)
 			return
 
-		# A unit on several chromosomes, which sorting cuts apart.
+		# A unit in several buckets, which sorting cuts apart.
 		if not self.presorted:
 			keys = numpy.sort(keys)
-		slots = keys >> self.shift
-		edges = numpy.flatnonzero(slots[1:] != slots[:-1]) + 1
-		for a, b in zip([0, *edges], [*edges, len(keys)]):
-			self._append(int(slots[a]), keys[a:b])
+		for a, b in _buckets(keys, self.shift):
+			self._append(int(keys[a]) >> self.shift, keys[a:b])
 
-	def _append(self, slot, keys):
-		path = os.path.join(self.directory, str(slot))
+	def _append(self, bucket, keys):
+		path = os.path.join(self.directory, str(bucket))
 		try:
 			# Not tofile, which loses a failed last flush without an error.
 			with open(path, "ab") as handle:
 				handle.write(numpy.ascontiguousarray(keys))
 		except OSError as e:
 			raise OSError(e.errno, e.strerror, path)
-		self.sizes[slot] += len(keys)
+		self.sizes[bucket] += len(keys)
 
 
-class _SpilledCounts:
-	"""The counts `_finish` gives, for keys on disk, each chromosome's file
-	removed once it is read. Asking for one also starts counting the ones
-	after it in the order of the sizes, which is the order they are written
-	in, on up to `ahead` threads."""
+def _buckets(keys, shift):
+	"""The bounds of each run of the sorted `keys` with equal bits from
+	`shift` up."""
 
-	def __init__(self, keys, chroms, cell_bits, tile_bits, ahead):
-		self.keys = keys
-		self.slots = {chroms[slot]: slot for slot in sorted(keys.sizes)}
+	buckets = keys >> shift
+	edges = numpy.flatnonzero(buckets[1:] != buckets[:-1]) + 1
+	return zip([0, *edges.tolist()], [*edges.tolist(), len(keys)])
+
+
+class _Counts:
+	"""One file's counts, a bucket of the genome at a time in the order of the
+	sizes. Iterating gives (chrom, positions, cells, counts): the distinct
+	(position, cell) pairs with fragment ends and how many each has, as int64,
+	int64 and float64 arrays sorted by tile, then cell, then position, the
+	order `FigWigWriter.write_sparse` encodes in when the cells are one group,
+	in the types it takes without a copy. A tile is never cut. Up to
+	`threads` buckets are counted ahead of the one asked for. It can be
+	iterated once."""
+
+	def __init__(self, keys, chroms, cell_bits, tile_bits, threads):
+		self.chroms = chroms
 		self.cell_bits = cell_bits
 		self.tile_bits = tile_bits
-		self.ahead = ahead
-		self.waiting = list(self.slots)
-		self.counting = {}
-		self.pool = None
+		self.ahead = max(1, min(threads, _AHEAD))
+		self.threads = threads
 		# Every key is one count.
 		self.total = keys.n
+		self.keys = keys
 
-	def __contains__(self, chrom):
-		return chrom in self.slots
+	def __iter__(self):
+		keys, self.keys = self.keys, None
+		if keys.directory is None:
+			buckets = self._cut(keys)
+		else:
+			buckets = [(bucket, os.path.join(keys.directory, str(bucket))) for
+				bucket in sorted(keys.sizes)]
+		buckets = collections.deque(buckets)
+		chrom_shift = _POSITION_BITS + self.cell_bits - keys.shift
 
-	def __getitem__(self, chrom):
-		if self.ahead < 2:
-			return self._count(chrom)
+		pool = ThreadPoolExecutor(self.ahead)
+		counting = collections.deque()
+		try:
+			while buckets or counting:
+				while buckets and len(counting) < self.ahead:
+					bucket, source = buckets.popleft()
+					counting.append((bucket, pool.submit(self._count, source)))
+					del source
+				bucket, future = counting.popleft()
+				yield (self.chroms[bucket >> chrom_shift], *future.result())
+				del future
+		finally:
+			pool.shutdown(wait=True, cancel_futures=True)
 
-		if self.pool is None:
-			self.pool = ThreadPoolExecutor(self.ahead)
-		if chrom not in self.counting:
-			self.waiting.remove(chrom)
-			self.counting[chrom] = self.pool.submit(self._count, chrom)
-		while self.waiting and len(self.counting) <= self.ahead:
-			following = self.waiting.pop(0)
-			self.counting[following] = self.pool.submit(self._count, following)
+	def _cut(self, keys):
+		"""Each bucket's pieces of the keys held in memory. A unit's array is
+		dropped once every bucket it holds a piece of is counted."""
 
-		counts = self.counting.pop(chrom).result()
-		if not self.waiting and not self.counting:
-			self.pool.shutdown()
-		return counts
+		parts, keys.parts = keys.parts, []
 
-	def _count(self, chrom):
-		path = os.path.join(self.keys.directory, str(self.slots[chrom]))
-		keys = numpy.fromfile(path, dtype=numpy.int64)
-		os.remove(path)
-		keys.sort()
-		return _finish_slot(keys, self.cell_bits, self.tile_bits)
+		def cut(part):
+			if not keys.presorted:
+				part.sort()
+			return [(int(part[a]) >> keys.shift, part[a:b]) for a, b in
+				_buckets(part, keys.shift)]
+
+		pieces = collections.defaultdict(list)
+		with ThreadPoolExecutor(self.threads) as pool:
+			for found in pool.map(cut, parts):
+				for bucket, piece in found:
+					pieces[bucket].append(piece)
+		return sorted(pieces.items())
+
+	def _count(self, source):
+		"""Sort and count one bucket's keys, a list of arrays or the path of
+		its file, which is removed."""
+
+		if isinstance(source, str):
+			keys = numpy.fromfile(source, dtype=numpy.int64)
+			os.remove(source)
+		else:
+			keys = numpy.concatenate(source)
+			source.clear()
+		return _finish_bucket(keys, self.cell_bits, self.tile_bits)
+
+
+def _by_chromosome(counts):
+	"""`counts`' buckets joined to one piece a chromosome. A writer of several
+	groups does work for every group at every call, so buckets cost it time
+	and file size."""
+
+	for chrom, pieces in itertools.groupby(counts, key=lambda piece: piece[0]):
+		columns = list(zip(*[piece[1:] for piece in pieces]))
+		yield (chrom, *(numpy.concatenate(column) for column in columns))
 
 
 def _scan_file_units(state, compressed, bar, threads, sink):
@@ -688,7 +738,9 @@ def _scan_file_units(state, compressed, bar, threads, sink):
 		keys, n_keys, n_lines = state.scan_lines(numpy.frombuffer(text,
 			dtype=numpy.uint8), start, end, keys, 0, table, cells, names,
 			new_cells, dropped, skipped)
-		keys = keys[:n_keys]
+		# A view would keep the whole array where many fragments are left out.
+		keys = keys[:n_keys].copy() if 4 * n_keys < 3 * len(keys) else \
+			keys[:n_keys]
 		if not state.keep_all:
 			# Sorted here, on the thread, so that each chromosome's keys are
 			# runs the final sort merges; with barcodes still being numbered
@@ -741,7 +793,7 @@ def _scan_file_units(state, compressed, bar, threads, sink):
 				# out, taken here on the thread that also adds to it.
 				cells = state.cells.copy() if state.keep_all else None
 				pending.append(pool.submit(work, unit, k == 0, cells))
-				if len(pending) > 2 * threads:
+				if len(pending) > threads + 2:
 					collect(pending.popleft().result())
 
 			while pending:
@@ -794,88 +846,55 @@ def _scan_file_stream(state, compressed, bar, sink):
 				break
 
 
-def _finish_slot(keys, cell_bits, tile_bits):
-	"""One chromosome's keys, sorted and counted: (positions, cells,
-	counts) as int64, int64 and float64, the form the writer takes without
-	a copy. The keys come as sorted runs, one per unit of the file, which
-	the stable sort merges in about one pass."""
+def _decode_keys(keys, cells, counts, cell_bits, tile_bits):
+	"""Count the runs of equal keys in the sorted `keys`, which are not
+	negative: run m's position goes to keys[m], its cell to cells[m] and its
+	length to counts[m]. Returns the number of runs. Compiled with numba by
+	_decoder."""
+
+	low_mask = (1 << tile_bits) - 1
+	cell_mask = (1 << cell_bits) - 1
+	tile_mask = _POSITION_MASK >> tile_bits
+	previous = -1
+	m = -1
+	for i in range(keys.shape[0]):
+		key = keys[i]
+		if key == previous:
+			counts[m] += 1.0
+			continue
+
+		previous = key
+		m += 1
+		cells[m] = (key >> tile_bits) & cell_mask
+		counts[m] = 1.0
+		keys[m] = (((key >> (tile_bits + cell_bits)) & tile_mask) << tile_bits) | (
+			key & low_mask)
+
+	return m + 1
+
+
+_decoder_cache = []
+
+def _decoder():
+	"""_decode_keys compiled with numba."""
+
+	if not _decoder_cache:
+		_decoder_cache.append(_jit(_decode_keys))
+
+	return _decoder_cache[0]
+
+
+def _finish_bucket(keys, cell_bits, tile_bits):
+	"""One bucket's keys, sorted and counted: (positions, cells, counts). The
+	keys come as sorted runs, one per unit of the file, which the stable sort
+	merges in about one pass, and are overwritten by the positions. The pages
+	of the other two arrays past the number of runs are never touched."""
 
 	keys.sort(kind='stable')
-	n = len(keys)
-	first = numpy.empty(n, dtype=bool)
-	first[0] = True
-	numpy.not_equal(keys[1:], keys[:-1], out=first[1:])
-	starts = numpy.flatnonzero(first)
-	del first
-	distinct = keys[starts]
-	counts = numpy.diff(starts, append=n).astype(numpy.float64)
-	del starts
-	cells = (distinct >> tile_bits) & ((1 << cell_bits) - 1)
-	positions = (distinct >> (tile_bits + cell_bits)) & (_POSITION_MASK >>
-		tile_bits)
-	positions <<= tile_bits
-	positions |= distinct & ((1 << tile_bits) - 1)
-	return positions, cells, counts
-
-
-def _join_and_finish(pieces, cell_bits, tile_bits):
-	return _finish_slot(numpy.concatenate(pieces), cell_bits, tile_bits)
-
-
-def _finish(parts, presorted, chroms, cell_bits, tile_bits, threads):
-	"""The counts of every chromosome from the units' keys: each unit's
-	keys are cut at the chromosomes' edges (sorted first where they are
-	not), and each chromosome's pieces are joined, merged with a stable
-	sort, counted and decoded on `threads` threads, largest first, numpy's
-	sorts, copies and ufuncs running without the GIL. A unit's array is
-	dropped once every chromosome it holds a piece of is done, so the keys
-	are not held whole beside the decoded arrays."""
-
-	from concurrent.futures import ThreadPoolExecutor
-	from concurrent.futures import as_completed
-
-	shift = _POSITION_BITS + cell_bits
-	edges = numpy.arange(1, len(chroms), dtype=numpy.int64) << shift
-	pool = ThreadPoolExecutor(threads)
-	try:
-		def cut(keys):
-			if not presorted:
-				keys.sort()
-			# The last chromosome's edge, len(chroms) << shift, is 2**63 when
-			# len(chroms) is a power of two and wraps in int64, so it ends at
-			# len(keys): every key's slot is below len(chroms).
-			return numpy.concatenate(([0], numpy.searchsorted(keys, edges),
-				[len(keys)]))
-
-		bounds = list(pool.map(cut, parts))
-		pieces = [[] for _ in chroms]
-		owners = [[] for _ in chroms]
-		users = [0] * len(parts)
-		for i, (keys, b) in enumerate(zip(parts, bounds)):
-			for slot in numpy.flatnonzero(b[1:] > b[:-1]).tolist():
-				pieces[slot].append(keys[b[slot]:b[slot + 1]])
-				owners[slot].append(i)
-				users[i] += 1
-		del bounds
-
-		order = sorted((slot for slot in range(len(chroms)) if pieces[slot]),
-			key=lambda slot: -sum(len(piece) for piece in pieces[slot]))
-		futures = {}
-		for slot in order:
-			futures[pool.submit(_join_and_finish, pieces[slot], cell_bits,
-				tile_bits)] = slot
-			pieces[slot] = None
-		counts = {}
-		for future in as_completed(futures):
-			slot = futures[future]
-			counts[chroms[slot]] = future.result()
-			for i in owners[slot]:
-				users[i] -= 1
-				if users[i] == 0:
-					parts[i] = None
-		return {chroms[slot]: counts[chroms[slot]] for slot in order}
-	finally:
-		pool.shutdown(wait=True)
+	cells = numpy.empty(len(keys), dtype=numpy.int64)
+	counts = numpy.empty(len(keys), dtype=numpy.float64)
+	n = _decoder()(keys, cells, counts, cell_bits, tile_bits)
+	return keys[:n], cells[:n], counts[:n]
 
 
 def _is_bgzf(filename):
@@ -937,14 +956,9 @@ def _read_cells(filename, args, chrom_sizes, field, barcodes, threads, idx=0,
 
 	Returns
 	-------
-	counts: dict or _SpilledCounts
-		Chromosome name -> (positions, cells, counts), the distinct
-		(position, cell) pairs with fragment ends and how many each has, as
-		int64, int64 and float64 arrays, sorted by tile, then cell, then
-		position: the order `FigWigWriter.write_sparse` encodes in when the
-		cells are one group, in the types it takes without a copy. A file of
-		more keys than are held in memory gives a `_SpilledCounts`, which
-		counts a chromosome when it is asked for.
+	counts: _Counts
+		The counts, computed a bucket of the genome at a time as they are
+		iterated.
 
 	barcodes: list of str
 		The barcodes kept, cell number i being barcodes[i].
@@ -997,7 +1011,9 @@ def _read_cells(filename, args, chrom_sizes, field, barcodes, threads, idx=0,
 	bar = _tqdm(args.verbose)(disable=not args.verbose, position=idx,
 		desc=filename.split('/')[-1])
 	held = _Held() if held is None else held
-	shift = cell_bits + _POSITION_BITS
+	# A key's bits from `shift` up are its chromosome and, within it, a stretch
+	# of whole tiles.
+	shift = cell_bits + tile_bits + max(_BUCKET_BITS - tile_bits, 0)
 	try:
 		sink = None
 		if threads > 1 and (not compressed or bgzf):
@@ -1020,13 +1036,7 @@ def _read_cells(filename, args, chrom_sizes, field, barcodes, threads, idx=0,
 	finally:
 		bar.close()
 
-	if sink.directory is None:
-		counts = _finish(sink.parts, sink.presorted, chroms, cell_bits, tile_bits,
-			threads)
-		sink.parts = []
-	else:
-		counts = _SpilledCounts(sink, chroms, cell_bits, tile_bits,
-			min(threads, _AHEAD))
+	counts = _Counts(sink, chroms, cell_bits, tile_bits, threads)
 
 	if barcodes is None:
 		table = state.cells

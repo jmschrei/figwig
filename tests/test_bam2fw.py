@@ -12,6 +12,7 @@ import argparse
 import gzip
 import os
 import sys
+import time
 import subprocess
 
 from pathlib import Path
@@ -900,6 +901,7 @@ def test_coverage_mixes_runs_and_windows(tmp_path, sizes, monkeypatch):
 	in as runs, each stretch in one call, and the others as windows; the
 	file is the one a single thread writes as intervals, byte for byte."""
 
+	monkeypatch.setattr(figwig._window, "bam2fw_window", lambda *args: None)
 	reads = []
 	for piece in range(15):
 		if piece % 4 == 2:
@@ -2299,6 +2301,7 @@ def test_crams_are_shared_among_processes(tmp_path):
 ## Fragments counted a chromosome at a time (`figwig._stream`)
 
 import figwig._stream  # noqa: E402
+import figwig._window  # noqa: E402
 
 STREAM_SIZES = [("chrB", 1000), ("chrA", 700), ("chrC", 90), ("chrD", 5000)]
 
@@ -2344,6 +2347,8 @@ def spy(monkeypatch):
 
 	record = {"calls": 0, "emitted": []}
 	original = figwig._stream.count_chromosomes
+	# The sliding window takes sorted files before this path does.
+	monkeypatch.setattr(figwig._window, "bam2fw_window", lambda *args: None)
 
 	def wrapper(filename, args, chroms, sizes, idx, name, threads, emit):
 		record["calls"] += 1
@@ -2370,6 +2375,7 @@ def whole_file_path(tmp_path, filenames, sizes, monkeypatch, *flags):
 	"""The file the whole-file reader writes."""
 
 	with monkeypatch.context() as patch:
+		patch.setattr(figwig._window, "bam2fw_window", lambda *args: None)
 		patch.setattr(figwig._stream, "bam2fw_counts", lambda *args: False)
 		return bam2fw(tmp_path / "whole", filenames, sizes, *flags)
 
@@ -2463,6 +2469,7 @@ def test_chromosomes_written_in_slices(tmp_path, stream_sizes, monkeypatch,
 
 
 def test_dense_counts_turn_into_64_bit(tmp_path, stream_sizes, monkeypatch):
+	monkeypatch.setattr(figwig._window, "bam2fw_window", lambda *args: None)
 	monkeypatch.setattr(figwig._stream, "_SPARSE_BASES", 10**9)
 	monkeypatch.setattr(figwig._stream, "_LIMIT", 50)
 	path = str(write_intervals(tmp_path / "rows.tsv", stream_rows(2)))
@@ -3019,3 +3026,230 @@ def test_the_metadata_dtype_column_sets_each_files_dtype(tmp_path, flags):
 		'uint16'] * per_file
 	assert all('dtype' not in track or track['dtype'] in ('float32', 'uint16')
 		for track in tracks)
+
+
+def window_reads(rng, sorted_reads):
+	"""Reads on STREAM_SIZES's chromosomes, a few of them spliced far ahead."""
+
+	rows = []
+	for tid, (_, size) in enumerate(STREAM_SIZES):
+		for _ in range(int(rng.choice([0, 3, 200]))):
+			start = int(rng.integers(size))
+			length = int(rng.integers(2, 40))
+			reverse = bool(rng.random() < 0.5)
+			cigar = [(0, length)]
+			if rng.random() < 0.2:
+				cigar = [(0, 1), (3, int(rng.integers(1, 3000))), (0, length - 1)]
+			rows.append((tid, start, length, reverse, cigar))
+
+	if sorted_reads:
+		rows.sort(key=lambda row: row[:2])
+	else:
+		rng.shuffle(rows)
+	return [(STREAM_SIZES[tid][0], start, length, reverse, cigar) for tid, start,
+		length, reverse, cigar in rows]
+
+
+@pytest.mark.parametrize("flags", [(), ("-u",), ("-c",), ("-c", "-u", "-sf",
+	"2.5"), ("-ps", "-12", "-ns", "11"), ("-c", "-ps", "18", "-ns", "-12")])
+@pytest.mark.parametrize("kind", ["bam", "bed"])
+@pytest.mark.parametrize("sorted_reads", [True, False])
+def test_sliding_window_matches_the_whole_file_reader(tmp_path, stream_sizes,
+		monkeypatch, flags, kind, sorted_reads):
+	"""With slices and a window far smaller than a chromosome, so that keys
+	wait ahead of the window and runs cross slices, the values are the
+	whole-file reader's, whether or not the file is sorted."""
+
+	monkeypatch.setattr(figwig._window, "_SLICE", 64)
+	monkeypatch.setattr(figwig._window, "_WINDOW", 256)
+	monkeypatch.setattr(figwig._window, "_MARGIN", 200)
+	monkeypatch.setattr(figwig._window, "_STEP", 64)
+
+	used = []
+	original = figwig._window.bam2fw_window
+
+	def spy_window(*args):
+		lines = original(*args)
+		used.append(lines is not None)
+		return lines
+
+	for seed in range(5):
+		rng = numpy.random.default_rng(seed)
+		reads = window_reads(rng, sorted_reads)
+		if kind == "bam":
+			path = str(write_bam(tmp_path / "r{}.bam".format(seed), STREAM_SIZES,
+				reads))
+		else:
+			path = str(write_intervals(tmp_path / "r{}.bed".format(seed), [(chrom,
+				start, start + length) for chrom, start, length, _, _ in reads]))
+
+		args = flags + ("-t", "64", "-p", "3")
+		monkeypatch.setattr(figwig._window, "bam2fw_window", spy_window)
+		window = bam2fw(tmp_path / "window{}".format(seed), [path], stream_sizes,
+			*args)
+		monkeypatch.setattr(figwig._window, "bam2fw_window", original)
+		whole = whole_file_path(tmp_path / str(seed), [path], stream_sizes,
+			monkeypatch, *args)
+		assert_same_values(window, whole)
+
+	if sorted_reads:
+		assert used == [True] * 5
+
+
+@pytest.mark.parametrize("flags", [(), ("-c",)])
+def test_files_counted_beside_each_other_give_the_same_bytes(tmp_path,
+		stream_sizes, monkeypatch, flags):
+	"""Several files give the same figwig file at every -p, the values of the
+	whole-file reader, and no temporary folder is left behind."""
+
+	paths = [str(write_bam(tmp_path / "r{}.bam".format(seed), STREAM_SIZES,
+		window_reads(numpy.random.default_rng(seed), True))) for seed in range(4)]
+
+	used = []
+	original = figwig._window.bam2fw_window
+
+	def spy_window(*args):
+		lines = original(*args)
+		used.append(lines is not None)
+		return lines
+
+	monkeypatch.setattr(figwig._window, "_APART", 0)
+	written = []
+	for cores in ("1", "4", "8"):
+		monkeypatch.setattr(figwig._window, "bam2fw_window", spy_window)
+		out = bam2fw(tmp_path / "p{}".format(cores), paths, stream_sizes, *flags,
+			"-t", "64", "-p", cores)
+		written.append(out)
+	monkeypatch.setattr(figwig._window, "bam2fw_window", original)
+
+	assert used == [True] * 3
+	assert not list(tmp_path.rglob(".figwig-parts-*"))
+	contents = []
+	for path in written:
+		with open(path, "rb") as handle:
+			contents.append(handle.read())
+	first, *rest = contents
+	assert all(other == first for other in rest)
+	whole = whole_file_path(tmp_path / "whole", paths, stream_sizes, monkeypatch,
+		*flags, "-t", "64", "-p", "4")
+	assert_same_values(written[-1], whole)
+
+
+@pytest.mark.parametrize("groups", [(), ("--groups", "3")])
+@pytest.mark.parametrize("listed", [True, False])
+@pytest.mark.parametrize("held", [1 << 25, 100])
+def test_barcode_counts_a_stretch_at_a_time(tmp_path, stream_sizes, monkeypatch,
+		groups, listed, held):
+	"""Counting the cells a few tiles at a time, from memory or from disk,
+	writes the values that whole chromosomes at a time do."""
+
+	import figwig._cells
+
+	rng = numpy.random.default_rng(0)
+	rows = []
+	for chrom, size in STREAM_SIZES:
+		starts = numpy.sort(rng.integers(0, size - 20, 500))
+		rows.extend((chrom, int(start), int(start) + 10, "cell{}".format(cell), 1)
+			for start, cell in zip(starts, rng.integers(0, 8, len(starts))))
+	path = str(write_intervals(tmp_path / "f.tsv.gz", rows))
+
+	flags = ["-f", "--barcode-column", "4", "-t", "64", "-p", "3", *groups]
+	if listed:
+		table = tmp_path / "cells.tsv"
+		table.write_text("barcode\n" + "".join("cell{}\n".format(k) for k in
+			range(8)))
+		flags += ["--cells", str(table)]
+
+	whole = bam2fw(tmp_path / "whole", [path], stream_sizes, *flags)
+	monkeypatch.setattr(figwig._cells, "_BUCKET_BITS", 7)
+	monkeypatch.setattr(figwig._cells, "_HELD_KEYS", held)
+	parts = bam2fw(tmp_path / "parts", [path], stream_sizes, *flags)
+	assert_same_values(whole, parts)
+
+
+@pytest.mark.parametrize("flags", [(), ("-c",)])
+def test_files_counted_at_once_on_a_cold_start_use_the_window(tmp_path,
+		stream_sizes, monkeypatch, flags):
+	"""Two files whose threads both reach the kernels first are still counted
+	in the window."""
+
+	paths = [str(write_intervals(tmp_path / "f{}.bed".format(k), stream_rows(k)))
+		for k in range(2)]
+	monkeypatch.setattr(figwig._window, "_APART", 0)
+	monkeypatch.setattr(figwig._window, "_compiled", [])
+	jit = figwig._window._jit
+
+	def slow_jit(func):
+		time.sleep(0.05)
+		return jit(func)
+
+	monkeypatch.setattr(figwig._window, "_jit", slow_jit)
+
+	used = []
+	original = figwig._window.bam2fw_window
+
+	def spy_window(*args):
+		lines = original(*args)
+		used.append(lines is not None)
+		return lines
+
+	monkeypatch.setattr(figwig._window, "bam2fw_window", spy_window)
+	bam2fw(tmp_path, paths, stream_sizes, "-t", "64", "-p", "4", *flags)
+
+	assert used == [True]
+
+
+def test_entries_left_out_are_listed_in_the_order_first_met(tmp_path,
+		stream_sizes, capsys):
+	"""A BAM's chromosomes are listed by the first strand that lost an entry,
+	as the whole-file reader lists them, not in the order of the sizes."""
+
+	path = str(write_bam(tmp_path / "r.bam", STREAM_SIZES, [("chrB", 900, 50,
+		True, [(0, 50)]), ("chrA", 650, 50, False, [(0, 50)])]))
+	bam2fw(tmp_path, [path], stream_sizes, "-ps", "100", "-ns", "100")
+
+	assert "discarded (chrA: 1, chrB: 1)" in capsys.readouterr().out
+
+
+def test_coverage_bytes_do_not_depend_on_the_threads(tmp_path):
+	"""Slices of many runs are written as windows at -p 1 too. It takes two
+	strands and more than one slice for the two ways to lay out the file
+	differently."""
+
+	size = 3_000_000
+	rng = numpy.random.default_rng(0)
+	reads = [("chr1", int(start), 50, bool(reverse), [(0, 50)]) for start,
+		reverse in zip(numpy.sort(rng.integers(0, size - 100, 20000)),
+		rng.random(20000) < 0.5)]
+	path = str(write_bam(tmp_path / "r.bam", [("chr1", size)], reads))
+	sizes = tmp_path / "s.sizes"
+	sizes.write_text("chr1\t{}\n".format(size))
+	written = []
+	for cores in ("1", "4"):
+		out = bam2fw(tmp_path / "p{}".format(cores), [path], str(sizes), "-c",
+			"-p", cores)
+		with open(out, "rb") as handle:
+			written.append(handle.read())
+
+	assert written[0] == written[1]
+
+
+def test_a_value_refused_names_the_track_of_the_whole_chromosome(tmp_path,
+		stream_sizes, monkeypatch, capsys):
+	"""Counting a few tiles at a time, a value that does not fit --dtype is
+	reported for the first such track of the chromosome, not of the stretch."""
+
+	import figwig._cells
+
+	monkeypatch.setattr(figwig._cells, "_BUCKET_BITS", 7)
+	path = str(write_intervals(tmp_path / "f.tsv", [("chrD", start, start + 10,
+		cell, 1) for start, cell in [(100, "late")] * 3 + [(900, "early")] * 3]))
+	table = tmp_path / "cells.tsv"
+	table.write_text("barcode\nearly\nlate\n")
+
+	with pytest.raises(SystemExit) as error:
+		bam2fw(tmp_path, [path], stream_sizes, "--barcode-column", "4", "--cells",
+			str(table), "--dtype", "uint8", "-sf", "100", "-t", "64")
+
+	message = str(error.value) + capsys.readouterr().err
+	assert "early" in message and "late" not in message

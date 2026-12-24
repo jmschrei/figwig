@@ -18,8 +18,10 @@ as one track per cell instead, named by its barcode, the cells listed by
 import argparse
 import collections
 import importlib.util
+import itertools
 import os
 import sys
+import tempfile
 
 import numpy
 
@@ -398,9 +400,9 @@ def _cells_main(args, prog, cores, chrom_sizes):
 	"""`figwig bam2fw --barcode-column`: each fragments file as one track per
 	cell."""
 
+	from ._cells import _by_chromosome
 	from ._cells import _Held
 	from ._cells import _read_cells
-	from ._cells import _SpilledCounts
 	from .bam2bw import _left_out
 
 	try:
@@ -470,28 +472,52 @@ def _cells_main(args, prog, cores, chrom_sizes):
 					bool(numpy.isfinite(args.scale_factor))
 				read_depth = None
 				if args.read_depth:
-					read_depth = counts.total if isinstance(counts,
-						_SpilledCounts) else sum(int(values.sum()) for _, _, values in
-						counts.values())
+					read_depth = counts.total
 					if args.verbose:
 						print("Dividing {} through by a read depth of {}.".format(
 							tracks[offset]['name'] if len(barcodes) > 0 else '',
 							read_depth))
 
-				for chrom, _ in chrom_sizes:
-					if chrom not in counts:
-						continue
-					positions, cell_ids, values = counts[chrom]
-					if args.scale_factor != 1:
-						values *= args.scale_factor
-					if read_depth is not None:
-						values /= read_depth
-					if offset > 0:
-						cell_ids += offset
-					writer.write_sparse(chrom, positions, cell_ids, values)
+				pieces = _scaled(counts if writer._sorted_entries else
+					_by_chromosome(counts), args.scale_factor, read_depth, offset)
+				for piece in pieces:
+					try:
+						writer.write_sparse(*piece)
+					except ValueError:
+						_refuse_chromosome(args, chrom_sizes, tracks, groups, piece,
+							pieces)
+						raise
 				offset += len(barcodes)
 	except (ValueError, TypeError, OSError, EOFError) as e:
 		raise _exit(prog, e)
+
+
+def _scaled(pieces, scale_factor, read_depth, offset):
+	"""`_Counts`' pieces as `write_sparse` takes them: the counts scaled and
+	the cell numbers moved to the file's tracks."""
+
+	for chrom, positions, cell_ids, values in pieces:
+		if scale_factor != 1:
+			values *= scale_factor
+		if read_depth is not None:
+			values /= read_depth
+		if offset > 0:
+			cell_ids += offset
+		yield chrom, positions, cell_ids, values
+
+
+def _refuse_chromosome(args, chrom_sizes, tracks, groups, piece, pieces):
+	"""Raise for the whole of the chromosome whose `piece` was refused, taking
+	the rest of it from `pieces`, so that the message names the track it would
+	with the chromosome written in one call."""
+
+	rest = itertools.takewhile(lambda other: other[0] == piece[0], pieces)
+	columns = list(zip(piece[1:], *[other[1:] for other in rest]))
+	with tempfile.TemporaryDirectory() as folder:
+		with FigWigWriter(os.path.join(folder, 'refused.fw'), chrom_sizes, tracks,
+				tile=args.tile, groups=groups, n_jobs=1) as writer:
+			writer.write_sparse(piece[0], *(numpy.concatenate(column) for column
+				in columns))
 
 
 def _refuse_left_out(args, chrom_sizes, lines):
@@ -608,6 +634,14 @@ def main(argv=None, prog='figwig bam2fw'):
 				return
 		except (ValueError, TypeError, OSError, EOFError) as e:
 			raise _exit(prog, e)
+
+	# Sorted BAM and fragments files are counted in a window that slides along
+	# each chromosome, in memory that does not grow with the reads.
+	from ._window import bam2fw_window
+	lines = bam2fw_window(args, chrom_sizes, cores, tracks, groups)
+	if lines is not None:
+		_warn_left_out(args, prog, chrom_sizes, lines)
+		return
 
 	# Fragments files whose chromosomes each come together are counted a
 	# chromosome at a time, in memory that does not grow with the fragments;

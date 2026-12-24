@@ -1978,6 +1978,9 @@ def _inflate_unit(data, spans):
 	that ends exactly where its header says, with a matching CRC and length;
 	anything else raises _NotBlockGzip."""
 
+	if _unit_engine:
+		return _inflate_unit_kernel(data, spans, _unit_engine[0])
+
 	from isal import isal_zlib
 
 	view = memoryview(data)
@@ -1994,6 +1997,57 @@ def _inflate_unit(data, spans):
 		raise _NotBlockGzip()
 
 	return bytearray().join(parts)
+
+
+# What _inflate_unit inflates with, once _use_libdeflate has found it.
+_unit_engine = []
+
+
+def _use_libdeflate():
+	"""Have `_inflate_unit` inflate with libdeflate, which the `deflate`
+	package bundles, where it can: it takes about 40% less time than isal does
+	here. Called on the reading thread, before the pool's threads inflate."""
+
+	if not _unit_engine and importlib.util.find_spec('deflate') is not None:
+		_unit_engine.append(_inflate_engine())
+
+
+def _inflate_unit_kernel(data, spans, kernel):
+	"""`_inflate_unit` through the BAM reader's block check, which takes the
+	same blocks: one gzip member each, of the length and CRC it gives."""
+
+	raw = numpy.frombuffer(data, dtype=numpy.uint8)
+	offsets, sizes = numpy.array(spans, dtype=numpy.int64).T
+	ends = offsets + sizes
+	lengths = (raw[ends - 4].astype(numpy.int64) | (raw[ends - 3].astype(
+		numpy.int64) << 8) | (raw[ends - 2].astype(numpy.int64) << 16) | (raw[
+		ends - 1].astype(numpy.int64) << 24))
+	if lengths.max() > 1 << 16:
+		raise _NotBlockGzip()
+
+	text = bytearray(int(lengths.sum()))
+	if kernel(raw, offsets, sizes, lengths, numpy.frombuffer(text,
+			dtype=numpy.uint8), 0) != len(text):
+		raise _NotBlockGzip()
+
+	return text
+
+
+class _Inline:
+	"""A pool that runs what it is given on the calling thread."""
+
+	def submit(self, function, *args):
+		from concurrent.futures import Future
+
+		future = Future()
+		try:
+			future.set_result(function(*args))
+		except BaseException as e:
+			future.set_exception(e)
+		return future
+
+	def shutdown(self, wait=True, cancel_futures=False):
+		pass
 
 
 def _text_units(handle):
@@ -2024,6 +2078,8 @@ def _iter_units(filename, compressed, scan, table, mode, args, bar, threads,
 
 	from concurrent.futures import ThreadPoolExecutor
 
+	if compressed:
+		_use_libdeflate()
 	local = threading.local()
 
 	def work(unit, first):
@@ -2078,7 +2134,8 @@ def _iter_units(filename, compressed, scan, table, mode, args, bar, threads,
 			bar.update(n_lines)
 			yield keys
 
-	pool = ThreadPoolExecutor(threads)
+	# With one thread, each unit is read on this one.
+	pool = ThreadPoolExecutor(threads) if threads > 1 else _Inline()
 	try:
 		with open(filename, "rb", buffering=0) as handle:
 			if reorder is not None:
@@ -2089,7 +2146,7 @@ def _iter_units(filename, compressed, scan, table, mode, args, bar, threads,
 			pending = collections.deque()
 			for k, unit in enumerate(units):
 				pending.append(pool.submit(work, unit, k == 0))
-				if len(pending) > 2 * threads:
+				if len(pending) > (2 * threads if threads > 1 else 0):
 					yield from collect(pending.popleft().result())
 
 			while pending:
