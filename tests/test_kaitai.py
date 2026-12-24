@@ -39,14 +39,14 @@ def files(tmp_path_factory, summary_signal):
 	return paths
 
 
-def regenerate(root, outdir):
+def regenerate(root, outdir, ksy=KSY):
 	"""Compile the definition into `outdir` and return the parser's source
 	as the committed file holds it: re-indented with tabs, one symbol per
 	import line."""
 
 	subprocess.run(['kaitai-struct-compiler', '-t', 'python', '--outdir',
-		str(outdir), str(root / KSY)], check=True, capture_output=True)
-	source = (outdir / 'figwig.py').read_text()
+		str(outdir), str(root / ksy)], check=True, capture_output=True)
+	source = (outdir / (pathlib.Path(ksy).stem + '.py')).read_text()
 	source = source[source.index('import kaitaistruct'):]
 	source = source.replace('from kaitaistruct import KaitaiStruct, '
 		'KaitaiStream, BytesIO\n', 'from kaitaistruct import KaitaiStruct\n'
@@ -192,18 +192,21 @@ def compare(parsed, file):
 		assert seen == sum(len(group.live['tile']) for group in file.groups)
 
 
-def test_committed_parser_is_the_compilers_output(tmp_path):
-	"""tests/kaitai_figwig.py is docs/figwig.ksy compiled; a change to the
-	definition regenerates it. Skipped where the compiler is not installed,
+@pytest.mark.parametrize('ksy, generated', [(KSY, GENERATED),
+	('docs/figwig_view_index.ksy', 'tests/kaitai_view_index.py')])
+def test_committed_parser_is_the_compilers_output(tmp_path, ksy,
+	generated):
+	"""Each parser is its definition compiled; a change to the definition
+	regenerates it. Skipped where the compiler is not installed,
 	since it is a Java program; the parser is then still exercised above."""
 
 	if shutil.which('kaitai-struct-compiler') is None:
 		pytest.skip('kaitai-struct-compiler is not on the PATH')
 	root = pathlib.Path(__file__).resolve().parent.parent
-	fresh = regenerate(root, tmp_path)
-	committed = (root / GENERATED).read_text()
+	fresh = regenerate(root, tmp_path, ksy)
+	committed = (root / generated).read_text()
 	body = committed[committed.index('import kaitaistruct'):]
-	assert fresh == body, 'regenerate tests/kaitai_figwig.py from docs/figwig.ksy'
+	assert fresh == body, 'regenerate {} from {}'.format(generated, ksy)
 
 
 def test_definition_is_the_runtime_version_the_parser_needs():

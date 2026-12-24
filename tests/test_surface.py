@@ -214,6 +214,7 @@ def test_every_command_refuses_an_existing_output(tmp_path):
 	b = str(tmp_path / 'b.fw')
 	write_figwig(b, CHROM_SIZES, ['x'], 'chr1', [0], numpy.ones((1, 1, 10)),
 		tile=64)
+	open(b + '.fwi', 'w').close()
 	cases = [
 		(['merge', '-o', b, a], 'exists; --force writes over it'),
 		(['reorder', a, b, '--order', 'tracks'], 'exists; --force writes over it'),
@@ -222,6 +223,7 @@ def test_every_command_refuses_an_existing_output(tmp_path):
 		(['reorder', str(tmp_path / 'none.fw'), str(tmp_path / 'o.fw'),
 			'--order', 'tracks'], 'is not a file'),
 		(['info', str(tmp_path / 'none.fw')], 'is not a file'),
+		(['view-index', b], 'b.fw.fwi exists; -f writes over it'),
 		(['fw2bw', str(tmp_path / 'none.fw'), '-o', str(tmp_path / 'd')],
 			'is not a file'),
 		(['bw2fw', '-o', str(tmp_path / 'c.fw'), str(tmp_path / 'none.bw')],
