@@ -12,7 +12,8 @@ How many threads
 ----------------
 
 ``n_jobs`` is the most threads a call uses, 8 by default in Python, and -1 is one
-per CPU the process may run on. The commands take ``-p``, 1 by default. No result
+per CPU the process may run on. The commands that read or
+write values on threads take ``-p``, 1 by default. No result
 depends on it, except a float sum, which can differ in its last bits.
 
 ======================================  =============================================

@@ -212,7 +212,8 @@ An entry is a window's row, the track's channel, the base's offset in the window
 and its value, sorted by row, channel and offset. ``shape`` is the dense array's. In
 the matrix a row is a window, and base ``b`` of track ``c`` is column ``c * width +
 b``. ``sparse="csr"`` needs the ``scipy`` extra, and is faster than
-``found.to_scipy()``, which gives the same matrix, in about a tenth of the memory.
+``found.to_scipy()``, which gives the same matrix, in a third to a twelfth of the memory
+(:doc:`benchmarks`).
 It takes neither float16 nor ``device=``. A base past the end of its chromosome has
 no entry. For a matrix of positions by tracks, use
 ``scipy.sparse.coo_array((values, (rows * width + offsets, channels)), shape=(n *
@@ -332,7 +333,7 @@ slower, and raw reads do not change (:doc:`benchmarks`). The values are the same
 The index adds a few percent to the file. A level too small to gain from it gets
 none, and so does a file with a group that keeps no sums. It cannot be written with
 ``append=True``, and an append to an indexed file drops the index; ``figwig reorder
---summary-index`` writes it again.
+--order positions --summary-index``, or the order the file has, writes it again.
 
 Writing
 -------
@@ -390,7 +391,7 @@ JSON-serializable attributes; ``group`` is set by the writer, and NaN is not JSO
 A track's ``dtype`` is what ``read`` returns it as. Given, it is checked against
 every value written. Left out, it is set when the writer closes to the narrowest
 type that holds the track's values: an integer type, float32 where a value is not
-an integer, or float64 where an integer lies beyond uint32. Each chunk is stored as
+an integer, or float64 where its integers fit neither int32 nor uint32. Each chunk is stored as
 narrowly as its own values allow either way, so declaring ``uint32`` costs nothing
 on disk. A track that is not float64 rounds its fractions to float32, so a value
 below about 1e-45 becomes 0. Declare a track
@@ -485,7 +486,10 @@ new path drops the unused bytes.
 ``add_file`` copies every track of another file with the same chromosomes, tile,
 level and order, without decoding it. ``write`` cannot write to tracks that came
 from a file, and ``write_sparse`` adds entries to them only in tiles their group
-does not hold, or in track order after each track's last base.
+does not hold, or in track order after each track's last base. It does not carry over
+that file's zoom levels or summary index: the new file has the writer's own ``zooms``
+(0 by default) and ``summary_index``. ``figwig merge`` keeps the first file's, and
+``figwig reorder`` the file's.
 
 Checksums
 ^^^^^^^^^

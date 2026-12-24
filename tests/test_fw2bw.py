@@ -366,3 +366,58 @@ def test_a_large_group_is_read_a_part_at_a_time(tmp_path, monkeypatch, threads):
 	assert max(shape[1] for shape in shapes) == 8
 	assert max(numpy.prod(shape) * 4 for shape in shapes) <= 4 * 128 * 3 * 8
 	assert len(written[0]) == n + 1 and written[0] == written[1]
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason="symbolic links need a "
+	"privilege on Windows")
+def test_outputs_that_are_links_are_written_through(tmp_path):
+	"""A bigWig's and a view index's temporary file is beside the file the
+	link leads to, which may be on another disk, and takes that one's place."""
+
+	for name in ('far', 'near'):
+		(tmp_path / name).mkdir()
+	path = tmp_path / 'near' / 'a.fw'
+	with FigWigWriter(path, {'chr1': 100}, ['x'], groups=1) as writer:
+		writer.write('chr1', [5], [[[3.0]]])
+	links = [tmp_path / 'near' / name for name in ('x.bw', 'a.fw.fwi')]
+	for link in links:
+		(tmp_path / 'far' / link.name).write_bytes(b'old')
+		link.symlink_to(tmp_path / 'far' / link.name)
+	main(['fw2bw', str(path), '-o', str(tmp_path / 'near'), '--force'])
+	main(['view-index', str(path), '--force'])
+	for link in links:
+		assert link.is_symlink() and (tmp_path / 'far' / link.name).read_bytes(
+			) != b'old'
+	assert sorted(os.listdir(tmp_path / 'far')) == ['a.fw.fwi', 'x.bw']
+
+
+@pytest.mark.parametrize('blocked', ['c.bw', 'many.tsv'])
+def test_a_failed_conversion_keeps_the_files_of_every_group(tmp_path,
+		monkeypatch, blocked):
+	"""A folder in the place of one output is refused before any is written,
+	and a failure in the last group leaves the first group's old files."""
+
+	path, out = str(tmp_path / 'many.fw'), tmp_path / 'out'
+	with FigWigWriter(path, {'chr1': 300}, ['a', 'b', 'c'], groups=1) as writer:
+		writer.write('chr1', [0], numpy.ones((1, 3, 300)))
+	out.mkdir()
+	for name in ('a.bw', 'b.bw'):
+		(out / name).write_bytes(b'old')
+	(out / blocked).mkdir()
+	with pytest.raises(SystemExit, match=blocked):
+		main(['fw2bw', path, '-o', str(out), '--force'])
+	assert sorted(os.listdir(out)) == sorted(['a.bw', 'b.bw', blocked])
+
+	(out / blocked).rmdir()
+	read = FigWigReader.read
+
+	def fail(self, *args, **kwargs):
+		if kwargs['tracks'] == [2]:
+			raise OSError('the disk is gone')
+		return read(self, *args, **kwargs)
+
+	monkeypatch.setattr(FigWigReader, 'read', fail)
+	with pytest.raises(SystemExit, match='the disk is gone'):
+		main(['fw2bw', path, '-o', str(out), '--force'])
+	assert sorted(os.listdir(out)) == ['a.bw', 'b.bw']
+	assert all((out / name).read_bytes() == b'old' for name in os.listdir(out))

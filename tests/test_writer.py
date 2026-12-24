@@ -10,6 +10,7 @@ import threading
 import pathlib
 import zlib
 import types
+import warnings
 
 import numpy
 import pytest
@@ -1713,3 +1714,74 @@ def test_a_window_of_many_runs_is_written_as_its_runs_are(tmp_path, n_jobs,
 
 	assert (tmp_path / 'windows.bw').read_bytes() == (tmp_path / 'runs.bw'
 		).read_bytes()
+
+
+def write_value(path, value, kind):
+	"""One base of `value` at `path`, in a file of `kind`."""
+
+	if kind == 'bw':
+		write_bigwig(path, CHROMS, 'chr1', [5], [[value]])
+	else:
+		with figwig.FigWigWriter(path, CHROMS, ['a']) as writer:
+			writer.write('chr1', [5], [[[value]]])
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason="no file modes")
+@pytest.mark.parametrize('kind', ['bw', 'fw'])
+def test_a_rewritten_file_keeps_its_mode(tmp_path, kind):
+	path = tmp_path / ('a.' + kind)
+	write_value(path, 1, kind)
+	for mode in (0o600, 0o664):
+		path.chmod(mode)
+		write_value(path, 2, kind)
+		assert path.stat().st_mode & 0o777 == mode
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason="paths of 260 characters")
+@pytest.mark.parametrize('kind', ['bw', 'fw'])
+def test_the_longest_names_are_written(tmp_path, kind):
+	for name in ('a' * 252, '\u00e9' * 126):
+		path = tmp_path / (name + '.' + kind)
+		write_value(path, 1, kind)
+		assert path.exists()
+
+
+def test_a_path_in_bytes_is_written(tmp_path):
+	path = str(tmp_path / 'a.bw')
+	write = BigWigWriter(os.fsencode(path), CHROMS)
+	write.write('chr1', [5], [[1.0]])
+	write.close()
+	assert BigWigReader(path).read('chr1', [5], 1).item() == 1
+
+
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason="needs os.fork")
+@pytest.mark.filterwarnings('ignore::DeprecationWarning')
+@pytest.mark.parametrize('kind', ['bw', 'fw', 'append'])
+def test_a_forked_process_leaves_the_writer_to_its_parent(tmp_path, kind):
+	"""A child that drops its copy of a writer neither removes the file being
+	written nor cuts back the one appended to."""
+
+	path = tmp_path / 'a'
+	if kind == 'bw':
+		writer = BigWigWriter(path, CHROMS, n_jobs=1)
+		writer.write('chr1', [5], [[1.0]])
+	else:
+		if kind == 'append':
+			write_value(path, 1, 'fw')
+		writer = figwig.FigWigWriter(path, None if kind == 'append' else CHROMS,
+			['b'], append=kind == 'append', n_jobs=1)
+		writer.write('chr1', [5], [[[1.0]]])
+	pid = os.fork()
+	if pid == 0:
+		try:
+			with warnings.catch_warnings():
+				warnings.simplefilter('ignore')
+				writer.__del__()
+			os._exit(0)
+		finally:
+			os._exit(1)
+	assert os.waitpid(pid, 0)[1] == 0
+	writer.close()
+	reader = BigWigReader(str(path)) if kind == 'bw' else figwig.FigWigReader(
+		path)
+	assert (reader.read('chr1', [5], 1) == 1).all()

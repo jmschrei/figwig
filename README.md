@@ -272,7 +272,9 @@ figwig bam2bw fragments.tsv.gz -s hg38.chrom.sizes -n test-run -f -u -p 8  # tes
 ```
 
 `figwig bam2bw` is bam2bw 0.5.1 with the same arguments, output files and messages,
-except that `-p` is a number of cores and that `-c` and CRAM input are new. By default
+except that `-p` is a number of cores, `-c` and CRAM input are new, and it warns of
+inputs that disagree with the sizes or were cut short. The bigWigs hold bam2bw's entries,
+though not its bytes. By default
 it counts the 5' end of every mapped read at each base and writes the two strands to
 two bigWigs. `-u` writes one, `-f` counts both ends of each fragment, `-3p` the 3' ends,
 and `-c` every aligned base of each read, as deepTools' `bamCoverage` does. `-ps`, `-ns`,

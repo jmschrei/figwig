@@ -6,7 +6,9 @@ fragments, into bigWigs of per-base counts. It is `bam2bw
 <https://github.com/jmschrei/bam2bw>`_ 0.5.1 with the same arguments, the same
 output files and the same messages, except that ``-p`` is a number of cores,
 ``-c`` and CRAM input are new, and reads on chromosomes the sizes do not list are
-reported (below). It runs on Linux
+reported (below). A BGZF fragments file without the empty block that ends one gets a
+warning, since it may have been cut short, and a damaged gzip file or an output folder
+that does not exist is a message. It runs on Linux
 and macOS, since pysam does not support Windows, and needs the ``bam2bw``
 extra, which adds pysam, pyfaidx, biopython, tqdm, isal and deflate:
 
@@ -119,12 +121,13 @@ Cores and memory
 file at most. Files are read one after another, each on every core, except those
 that are read on one core whatever ``-p`` is:
 
-- SAM and CRAM files, ``--mate_pairs``, remote files and files with a malformed
-  record or line, which go through bam2bw's own loop so that the result, or the
-  error, is bam2bw's;
+- SAM files, ``--mate_pairs`` and remote files, which go through bam2bw's own loop;
+- CRAM files, which go through the same loop, with up to four threads decoding;
 - gzipped BED/tsv files that are not BGZF. Compress them with ``bgzip`` instead.
 
 These are read by a pool of processes, one per file up to ``-p``, beside the others.
+A file with a malformed record or line is read again by bam2bw's loop, so that the
+result, or the error, is bam2bw's.
 A negative ``-p`` counts back from the number of CPUs, so that ``-1`` is all of them,
 and ``-p 0`` is an error.
 

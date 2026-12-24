@@ -69,7 +69,7 @@ Converters and commands
 
 	- ``figwig view-index`` writes an optional index beside a figwig file, ``atac.fw.fwi`` for ``atac.fw``, for viewers that read one region at a time, over HTTP or from a disk. The figwig format and its files do not change. Finding one region's chunks took most of its group's index, 648 KB for a genome-wide ATAC-seq track, and there was nothing between a base and a tile. With the index a viewer reads any region in 2 or 3 requests, 38 KB for 40 kb of that track in place of 680 KB, and has the sum, the largest and smallest value and the number of bases with data in bins of 1,024 bases and coarser. The index takes 0.9% of that track's size, and a larger share of a small file, up to 48% of the 67 small tracks measured, for one of 0.5 MB. One command indexes many files at a time. The layout is on :doc:`view_index`, and in ``docs/figwig_view_index.ksy``. Thanks @grandrews7! (#69)
 
-	- ``figwig fw2bw`` reads a group of many tracks in smaller pieces and writes at most 512 of its bigWigs at a time. 200 sparse tracks in one group peak at under 2 GB instead of 6.8 GB, and a group of more than 512 tracks, such as the cells of ``bam2fw --barcode-column``, is converted where it was refused. The bigWigs are the same to the byte.
+	- ``figwig fw2bw`` reads a group of many tracks in smaller pieces and writes at most 512 of its bigWigs at a time. 200 sparse tracks in one group peak at under 2 GB instead of 6.8 GB, and a group of more than 512 tracks, such as the cells of ``bam2fw --barcode-column``, is converted where it was refused. The bigWigs are the same to the byte, and are moved into place together once the last is complete, so that a conversion that fails leaves the ones that were there.
 
 	- ``figwig view-index`` takes any negative ``-p``, counted back from the number of CPUs, as the other commands do.
 
@@ -116,7 +116,7 @@ Fixes
 
 	- A write that failed partway, as on a full disk, left the writer usable, and ``close`` then saved a broken or partial file. The writer now closes, ``close`` raises, and nothing is saved.
 
-	- ``BigWigWriter`` and ``write_bigwig``, and so ``figwig bam2bw``, write beside the path and move the file into place when it is complete, as ``FigWigWriter`` does. They emptied the path first, so a refused argument or a failed write destroyed the file that was there. The folder must be writable, and a file without write permission is still refused.
+	- ``BigWigWriter`` and ``write_bigwig``, and so ``figwig bam2bw``, write beside the path and move the file into place when it is complete, as ``FigWigWriter`` does. They emptied the path first, so a refused argument or a failed write destroyed the file that was there. The folder must be writable, and a file without write permission is still refused. The new file has the mode of the one it replaces, in figwig files too, but a hard link to the old one keeps the old values.
 
 	- An output path that is a symbolic link stays one, and the file it leads to is replaced, where a figwig file replaced the link.
 

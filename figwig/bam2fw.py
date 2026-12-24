@@ -16,6 +16,7 @@ as one track per cell instead, named by its barcode, the cells listed by
 """
 
 import collections
+import gzip
 import importlib.util
 import itertools
 import os
@@ -676,10 +677,10 @@ def main(argv=None, prog='figwig bam2fw'):
 	try:
 		reads, lines = read_files(args, chrom_sizes, cores)
 		_refuse_left_out(args, chrom_sizes, lines)
+	except (gzip.BadGzipFile, zlib.error) as e:
+		raise _exit(prog, _corrupt_gzip(args.filename, e))
 	except (ValueError, TypeError, OSError, EOFError) as e:
 		raise _exit(prog, e)
-	except zlib.error as e:
-		raise _exit(prog, _corrupt_gzip(args.filename, e))
 	if args.verbose:
 		print("\n" * len(args.filename))
 	_warn_left_out(args, prog, chrom_sizes, lines)

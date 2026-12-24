@@ -127,7 +127,9 @@ with FigWigWriter("pbmc.fw", chrom_sizes, tracks, groups=len(tracks), level=0) a
   the append closes.
 - `writer.add_file(path)` copies every track of another file written with
   the same chromosomes, tile, level and order, chunks and all; `figwig
-  merge` is that from the shell. `write` cannot write to tracks that came
+  merge` is that from the shell. Zoom levels and the summary index are not
+  copied: the writer's own `zooms=` (0) and `summary_index=` hold. `merge`
+  keeps the first file's. `write` cannot write to tracks that came
   from a file (by `append=True` or `add_file`); `write_sparse` adds entries
   to them only in tiles their group does not hold, and in track order only
   after each track's last base.
