@@ -3113,6 +3113,7 @@ def test_files_counted_beside_each_other_give_the_same_bytes(tmp_path,
 		used.append(lines is not None)
 		return lines
 
+	monkeypatch.setattr(figwig._window, "_APART", 0)
 	written = []
 	for cores in ("1", "4", "8"):
 		monkeypatch.setattr(figwig._window, "bam2fw_window", spy_window)
@@ -3174,6 +3175,7 @@ def test_files_counted_at_once_on_a_cold_start_use_the_window(tmp_path,
 
 	paths = [str(write_intervals(tmp_path / "f{}.bed".format(k), stream_rows(k)))
 		for k in range(2)]
+	monkeypatch.setattr(figwig._window, "_APART", 0)
 	monkeypatch.setattr(figwig._window, "_compiled", [])
 	jit = figwig._window._jit
 

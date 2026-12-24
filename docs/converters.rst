@@ -167,8 +167,8 @@ mapped reads or more are read a region at a time on every core when ``-p``
 is 8 or more, as :doc:`bam2bw` describes, into tracks of the same values.
 BAM files and BED/tsv files of fragments that are sorted by chromosome and
 start are counted in a window of 4 Mb that slides along each chromosome, so that
-memory does not grow with their reads. Several such files are counted at once,
-each into a temporary figwig file beside the output that is then copied into it,
+memory does not grow with their reads. Several such files of 256 MiB or more in
+all are counted at once, each into a temporary figwig file beside the output that is then copied into it,
 so the output's folder needs about twice the output's size while the command
 runs. A file that turns out not to be sorted, and any run with ``-r``, ``-mp``, a
 SAM or CRAM file, or a shift of 262,144 bases or more, is counted as follows

@@ -91,7 +91,7 @@ warning: exit status 0 does not mean most of the file was kept. Needs the
 Sort BAM and fragments files by chromosome and start: they are then counted in a
 sliding window whose memory does not grow with the reads (a 12 GB BAM at `-p 8`
 in under 600 MB). Unsorted files, SAM, CRAM, `-r` and `-mp` hold much more.
-Several sorted files are counted at once, through temporary files beside the
+Several sorted files of 256 MiB or more in all are counted at once, through temporary files beside the
 output, which needs about twice the output's size free.
 
 `--barcode-column 4` (the column, from 1; 4 in a Cell Ranger fragments

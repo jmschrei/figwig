@@ -40,6 +40,12 @@ _BATCH = 1 << 20
 _LIMIT = (1 << 32) - 1
 
 
+# Bytes of input from which several files are counted apart from each other:
+# below it, writing and copying the parts costs more than counting at once
+# saves.
+_APART = 1 << 28
+
+
 class _NotSorted(Exception):
 	"""A position came after its part of the file had been written."""
 
@@ -479,6 +485,10 @@ class _CoverageWindow(_Window):
 		self.ring = self.ring.astype(numpy.int32)
 		self.depth = [0] * len(self.ring)
 		self.last = [0] * len(self.ring)
+		# Each strand's runs of sparse slices not yet written, and their
+		# number: a write call costs far more than a short slice's runs.
+		self.sparse = [[] for _ in self.ring]
+		self.n_sparse = [0] * len(self.ring)
 		# A run per event of a slice and one more at most.
 		self.room = tuple(numpy.empty(_SLICE + 1, dtype=numpy.int64) for _ in
 			range(3))
@@ -510,18 +520,31 @@ class _CoverageWindow(_Window):
 
 		# The event one past the chromosome's end opens no run inside it.
 		values = values.astype(numpy.float64) * self.scale
-		name, chrom = [self.names[strand]], self.chroms[self.slot]
 		if self.writer.n_jobs == 1 or len(starts) * _RUN_SPACING < _SLICE:
-			self._submit(self.writer.write, chrom, starts, values[:, None],
-				ends=ends, tracks=name)
+			self.sparse[strand].append((starts, ends, values))
+			self.n_sparse[strand] += len(starts)
+			if self.n_sparse[strand] >= _BATCH:
+				self._write_sparse_runs(strand)
 			return
 
+		self._write_sparse_runs(strand)
 		a = self.lo
-		self._submit(self.writer.write, chrom, [a], _dense_runs(starts - a,
-			ends - a, values, int(ends[-1]) - a)[None, None], tracks=name)
+		self._submit(self.writer.write, self.chroms[self.slot], [a], _dense_runs(
+			starts - a, ends - a, values, int(ends[-1]) - a)[None, None],
+			tracks=[self.names[strand]])
+
+	def _write_sparse_runs(self, strand):
+		if self.n_sparse[strand] == 0:
+			return
+		starts, ends, values = (numpy.concatenate(parts) for parts in zip(
+			*self.sparse[strand]))
+		self.sparse[strand], self.n_sparse[strand] = [], 0
+		self._submit(self.writer.write, self.chroms[self.slot], starts,
+			values[:, None], ends=ends, tracks=[self.names[strand]])
 
 	def _write(self):
-		pass
+		for strand in range(len(self.ring)):
+			self._write_sparse_runs(strand)
 
 	def _leave(self):
 		super()._leave()
@@ -746,10 +769,11 @@ def bam2fw_window(args, chrom_sizes, cores, tracks, groups):
 					lost[chrom] = lost.get(chrom, 0) + n
 
 	try:
-		if n_files == 1:
+		# By size alone, so that the bytes do not depend on -p.
+		if n_files == 1 or sum(map(os.path.getsize, args.filename)) < _APART:
 			with open_writer(args.name + '.fw', cores, tracks=tracks,
 					groups=groups) as writer:
-				tally([count_file(writer, 0, cores)])
+				tally([count_file(writer, k, cores) for k in range(n_files)])
 		else:
 			# Each file is written on its own, then copied into the output in
 			# the files' order, so the bytes do not depend on which ends first.
