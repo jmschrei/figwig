@@ -418,7 +418,7 @@ less than fine bins would add to every file. A value is kept to within 1/256, wh
 is enough to draw. Each page holds every track of a group, so a file for a viewer
 is best written with ``--groups 1``, and groups of more than 64 tracks are refused,
 as is a file in track order. After an append the ``.fwi`` file is stale, which a
-viewer sees from the header it holds; run the command again with ``-f``.
+viewer sees from the header it holds; run the command again with ``--force``.
 
 The time a viewer that starts with nothing takes to draw a region of four hg38
 tracks at the default tile, in Chromium with a reader in JavaScript, on a link
@@ -494,4 +494,4 @@ The layout is on :doc:`view_index`, with what a viewer can do to read it fast, a
 
 .. code-block:: text
 
-    usage: figwig view-index [-h] [-p PARALLEL] [-f] [-v] figwig [figwig ...]
+    usage: figwig view-index [-h] [-p PARALLEL] [--force] [-v] figwig [figwig ...]
