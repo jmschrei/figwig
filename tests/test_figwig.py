@@ -6207,8 +6207,7 @@ def test_tile_sums_beyond_float32_do_not_warn(tmp_path, n_jobs):
 			) as writer:
 		writer.write('chr1', [0, 50_000], numpy.array([[3e38], [1.0]]), ends=[
 			50_000, 100_000])
-	assert FigWigReader(path).read('chr1', [10], 5).tolist() == [[[numpy.float32(
-		3e38)] * 5]]
+	assert FigWigReader(path).read('chr1', [10], 5).tolist() == [[[3e38] * 5]]
 
 
 @pytest.mark.parametrize('order', ['positions', 'tracks'])
